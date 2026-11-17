@@ -163,7 +163,7 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 	}
 
 	// Rule or task
-	if isTask, keep, fingerprint, depsFormat, scan, scanFormat, writes, reads, targets, prereqs, orderOnly, ok := parseRuleHeader(trimmed); ok {
+	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, targets, prereqs, orderOnly, ok := parseRuleHeader(trimmed); ok {
 		recipe := p.parseRecipe()
 		return Rule{
 			Targets:          targets,
@@ -172,6 +172,7 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 			Recipe:           recipe,
 			IsTask:           isTask,
 			Keep:             keep,
+			Once:             once,
 			Fingerprint:      fingerprint,
 			DepsFormat:       depsFormat,
 			Scan:             scan,
@@ -424,7 +425,7 @@ func parseAppend(line string) (string, string, bool) {
 	return "", "", false
 }
 
-func parseRuleHeader(line string) (isTask, keep bool, fingerprint, depsFormat, scan, scanFormat, writes, reads string, targets, prereqs, orderOnlyPrereqs []string, ok bool) {
+func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads string, targets, prereqs, orderOnlyPrereqs []string, ok bool) {
 	if strings.HasPrefix(line, "!") {
 		isTask = true
 		line = line[1:]
@@ -448,14 +449,14 @@ func parseRuleHeader(line string) (isTask, keep bool, fingerprint, depsFormat, s
 	}
 found:
 	if colonIdx < 0 {
-		return false, false, "", "", "", "", "", "", nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", nil, nil, nil, false
 	}
 
 	targetStr := strings.TrimSpace(line[:colonIdx])
 	prereqStr := strings.TrimSpace(line[colonIdx+1:])
 
 	if targetStr == "" {
-		return false, false, "", "", "", "", "", "", nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", nil, nil, nil, false
 	}
 
 	// Extract [fingerprint: ...] annotation
@@ -521,6 +522,12 @@ found:
 		targetStr = strings.TrimSpace(targetStr[:idx] + targetStr[idx+len("[keep]"):])
 	}
 
+	// Check for [once] annotation
+	if idx := strings.Index(targetStr, "[once]"); idx >= 0 {
+		once = true
+		targetStr = strings.TrimSpace(targetStr[:idx] + targetStr[idx+len("[once]"):])
+	}
+
 	targets = strings.Fields(targetStr)
 
 	// Split prereqs on | for order-only prerequisites
@@ -532,7 +539,7 @@ found:
 		orderOnlyPrereqs = strings.Fields(s)
 	}
 
-	return isTask, keep, fingerprint, depsFormat, scan, scanFormat, writes, reads, targets, prereqs, orderOnlyPrereqs, true
+	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, targets, prereqs, orderOnlyPrereqs, true
 }
 
 func parseInclude(line string, lineNum int) (Node, error) {

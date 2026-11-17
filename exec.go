@@ -171,7 +171,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 	// Check staleness (only normal prereqs affect staleness)
 	recipeText := e.expandRecipe(rule)
 	fingerprint := e.expandFingerprint(rule)
-	if !rule.isTask && !e.force && !e.state.IsStale(rule.targets, rule.prereqs, recipeText, fingerprint, e.cache) {
+	if rule.tracksState() && !e.force && !e.state.IsStale(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, e.cache) {
 		if e.verbose {
 			e.outputMu.Lock()
 			fmt.Fprintf(os.Stderr, "cv: %q is up to date\n", rule.target)
@@ -388,8 +388,8 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 	}
 
 	// Record successful build for all outputs
-	if !rule.isTask {
-		e.state.Record(rule.targets, rule.prereqs, recipeText, fingerprint, discovered, discoveredOutputs, e.cache)
+	if rule.tracksState() {
+		e.state.Record(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, discovered, discoveredOutputs, e.cache)
 	}
 
 	return nil

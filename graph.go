@@ -37,6 +37,7 @@ type resolvedRule struct {
 	recipe           []string
 	isTask           bool
 	keep             bool   // [keep] annotation — don't delete on error
+	once             bool   // [once] annotation — task recorded as done per input state
 	fingerprint      string // [fingerprint: command] for non-file artifacts
 	depsFormat       string // [deps: <format>] — gcc, makefile, ...
 	scan             string // [scan: <command>] — pre-pass producing schedulable soft edges
@@ -44,6 +45,13 @@ type resolvedRule struct {
 	writes           string // [writes: <spec>] — dynamic outputs (manifest path, trace, ...)
 	reads            string // [reads: <glob>…] — declared read envelope
 	stem             string // first capture value from pattern match
+}
+
+// tracksState reports whether the rule's runs are recorded in the build
+// database: every file rule, and tasks marked [once]. A plain task always
+// runs and leaves no record.
+func (r *resolvedRule) tracksState() bool {
+	return !r.isTask || r.once
 }
 
 // WhyRebuild returns human-readable reasons why the target needs rebuilding,
@@ -75,7 +83,10 @@ func (g *Graph) WhyRebuild(target string) ([]string, error) {
 	if fingerprint != "" {
 		fingerprint = vars.Expand(fingerprint)
 	}
-	return g.state.WhyStale(rule.targets, rule.prereqs, recipeText, fingerprint, NewHashCache()), nil
+	if rule.isTask && !rule.once {
+		return []string{"task: always runs"}, nil
+	}
+	return g.state.WhyStale(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, NewHashCache()), nil
 }
 
 type patternRule struct {
@@ -288,6 +299,13 @@ func (g *Graph) addRule(r Rule) error {
 		}
 	}
 
+	// [once] means "no file is produced, on purpose", which only a task
+	// can say. On a file rule it would hide a recipe that failed to write
+	// its output.
+	if r.Once && !r.IsTask {
+		return fmt.Errorf("line %d: [once] applies to tasks only; write !%s [once]:", r.Line, strings.Join(r.Targets, " "))
+	}
+
 	// Check if any target is a pattern
 	isPattern := false
 	for _, t := range expandedTargets {
@@ -340,6 +358,7 @@ func (g *Graph) addRule(r Rule) error {
 			recipe:           r.Recipe,
 			isTask:           r.IsTask,
 			keep:             r.Keep,
+			once:             r.Once,
 			fingerprint:      r.Fingerprint,
 			depsFormat:       r.DepsFormat,
 			scan:             r.Scan,

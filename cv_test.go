@@ -1245,7 +1245,7 @@ func TestWhyStale(t *testing.T) {
 	state := &BuildState{Targets: make(map[string]*TargetState)}
 
 	// No previous build
-	reasons := state.WhyStale([]string{"foo"}, []string{"bar"}, "recipe", "", NewHashCache())
+	reasons := state.WhyStale([]string{"foo"}, []string{"bar"}, "recipe", "", false, NewHashCache())
 	if len(reasons) != 1 || reasons[0] != "foo: no previous build recorded" {
 		t.Errorf("WhyStale = %v, want [foo: no previous build recorded]", reasons)
 	}

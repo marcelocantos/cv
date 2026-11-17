@@ -180,6 +180,29 @@ position, tasks are referenced by name without `!`:
 !test-dist: test test:dist
 ```
 
+### Tasks done once
+
+```
+!deploy [once]: build/app.img
+    docker push myapp:latest
+
+!smoke [once]: deploy
+    ./run-smoke
+```
+
+`[once]` makes a task remember that it succeeded. It is up to date when
+it has run successfully and its recipe, prerequisite set and prerequisite
+content are unchanged since. It produces no file and cv does not look
+for one. A failed recipe is not recorded.
+
+Where a `[once]` task is itself a prerequisite, a fresh run of it counts
+as a change, so `smoke` above re-runs whenever `deploy` does. A plain
+task has no record, so anything downstream of one always runs.
+
+`[once]` is rejected on a file rule: there, a missing output file means
+the recipe did not do its job. For state that lives outside the file
+system, use `[fingerprint: …]` (§7).
+
 ---
 
 ## 4. Patterns

@@ -321,7 +321,7 @@ func TestIsStaleDiscoveredVanished(t *testing.T) {
 		},
 	}}
 
-	if state.IsStale([]string{"a.o"}, []string{"a.c"}, "recipe", "", cache) {
+	if state.IsStale([]string{"a.o"}, []string{"a.c"}, "recipe", "", false, cache) {
 		t.Fatal("should not be stale when all inputs unchanged")
 	}
 
@@ -330,7 +330,7 @@ func TestIsStaleDiscoveredVanished(t *testing.T) {
 	// without the deleted file).
 	os.Remove("a.h")
 	cache = NewHashCache() // invalidate stat cache
-	if !state.IsStale([]string{"a.o"}, []string{"a.c"}, "recipe", "", cache) {
+	if !state.IsStale([]string{"a.o"}, []string{"a.c"}, "recipe", "", false, cache) {
 		t.Fatal("should be stale when a discovered prereq has vanished")
 	}
 }
@@ -360,7 +360,7 @@ func TestIsStaleDiscoveredChanged(t *testing.T) {
 	// Change the header content.
 	os.WriteFile("a.h", []byte("h-new"), 0o644)
 	cache = NewHashCache()
-	if !state.IsStale([]string{"a.o"}, []string{"a.c"}, "recipe", "", cache) {
+	if !state.IsStale([]string{"a.o"}, []string{"a.c"}, "recipe", "", false, cache) {
 		t.Fatal("should be stale when a discovered prereq's content changed")
 	}
 }
@@ -378,7 +378,7 @@ func TestRecordWholesaleReplacesDiscovered(t *testing.T) {
 	cache := NewHashCache()
 
 	// First run discovers h1 and h2.
-	state.Record([]string{"a.o"}, []string{"a.c"}, "recipe", "", []string{"h1.h", "h2.h"}, nil, cache)
+	state.Record([]string{"a.o"}, []string{"a.c"}, "recipe", "", false, []string{"h1.h", "h2.h"}, nil, cache)
 	ts := state.GetTarget("a.o")
 	if got := sortedKeys(ts.DiscoveredInputHashes); !reflect.DeepEqual(got, []string{"h1.h", "h2.h"}) {
 		t.Fatalf("first record: discovered = %v, want [h1.h h2.h]", got)
@@ -387,7 +387,7 @@ func TestRecordWholesaleReplacesDiscovered(t *testing.T) {
 	// Second run only reads h1 — h2 must be dropped (wholesale replace, not
 	// union). Otherwise stale edges would slowly reintroduce Make's deleted-
 	// header bug. See DESIGN.md §11.
-	state.Record([]string{"a.o"}, []string{"a.c"}, "recipe", "", []string{"h1.h"}, nil, cache)
+	state.Record([]string{"a.o"}, []string{"a.c"}, "recipe", "", false, []string{"h1.h"}, nil, cache)
 	ts = state.GetTarget("a.o")
 	if got := sortedKeys(ts.DiscoveredInputHashes); !reflect.DeepEqual(got, []string{"h1.h"}) {
 		t.Fatalf("second record: discovered = %v, want [h1.h] (wholesale replace)", got)
@@ -499,7 +499,7 @@ gen.stamp [writes: manifest gen.manifest]: schema.idl
 	// Deleting a discovered output should force a rebuild.
 	os.Remove("gen/b.gen")
 	cache := NewHashCache()
-	if !state.IsStale([]string{"gen.stamp"}, []string{"schema.idl"}, "", "", cache) {
+	if !state.IsStale([]string{"gen.stamp"}, []string{"schema.idl"}, "", "", false, cache) {
 		// recipe text would normally be needed for the recipe-hash check;
 		// pass empty since this is a focused check on discoveredOutputsStale.
 		// Actually empty recipe text != the recorded hash, so it'd be stale
@@ -740,7 +740,7 @@ main.o [deps: gcc]: main.c
 	}
 	ex := NewExecutor(g, st, vars, &ExecutorArgs{Jobs: 1})
 	recipeText := ex.expandRecipe(rule)
-	if !st.IsStale(rule.targets, rule.prereqs, recipeText, "", NewHashCache()) {
+	if !st.IsStale(rule.targets, rule.prereqs, recipeText, "", false, NewHashCache()) {
 		t.Fatal("expected main.o to be stale after header change (via discovered edge)")
 	}
 

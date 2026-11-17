@@ -5,6 +5,7 @@ package cv
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -42,6 +43,11 @@ type TargetState struct {
 	OutputHash      string            `json:"output_hash"`
 	FingerprintHash string            `json:"fingerprint_hash,omitempty"` // hash of fingerprint command output
 	Prereqs         []string          `json:"prereqs"`
+
+	// RunStamp identifies one successful run of a [once] task. It stands
+	// in for a content hash where a downstream rule lists the task as a
+	// prerequisite: a new stamp means the task ran again.
+	RunStamp string `json:"run_stamp,omitempty"`
 
 	// Discovered prerequisites — soft edges learned from the recipe's
 	// actual reads (e.g., a depfile). Tracked only for staleness, never
@@ -93,7 +99,7 @@ func (s *BuildState) GetTarget(name string) *TargetState {
 // Only normal prereqs (not order-only) affect staleness.
 // If fingerprint is non-empty, it is a shell command whose output replaces
 // the file-stat check for the target.
-func (s *BuildState) IsStale(targets []string, prereqs []string, recipeText, fingerprint string, cache *HashCache) bool {
+func (s *BuildState) IsStale(targets []string, prereqs []string, recipeText, fingerprint string, once bool, cache *HashCache) bool {
 	// Snapshot state under read lock, then release before I/O
 	s.mu.RLock()
 	snapshots := make([]*TargetState, len(targets))
@@ -124,9 +130,12 @@ func (s *BuildState) IsStale(targets []string, prereqs []string, recipeText, fin
 				return true
 			}
 		} else {
-			// File mode: check target exists and prereq hashes.
-			if _, err := os.Stat(targets[i]); os.IsNotExist(err) {
-				return true
+			// File mode: check target exists and prereq hashes. A [once]
+			// task produces no file, so its record alone stands for it.
+			if !once {
+				if _, err := os.Stat(targets[i]); os.IsNotExist(err) {
+					return true
+				}
 			}
 
 			// Check prerequisite set changed
@@ -142,7 +151,7 @@ func (s *BuildState) IsStale(targets []string, prereqs []string, recipeText, fin
 
 			// Check input content hashes
 			for _, p := range prereqs {
-				h, err := cache.Hash(p)
+				h, err := s.inputHash(p, cache)
 				if err != nil {
 					return true
 				}
@@ -204,7 +213,7 @@ func discoveredOutputsStale(ts *TargetState, cache *HashCache) bool {
 }
 
 // WhyStale returns human-readable reasons why any of the targets are stale.
-func (s *BuildState) WhyStale(targets []string, prereqs []string, recipeText, fingerprint string, cache *HashCache) []string {
+func (s *BuildState) WhyStale(targets []string, prereqs []string, recipeText, fingerprint string, once bool, cache *HashCache) []string {
 	s.mu.RLock()
 	snapshots := make([]*TargetState, len(targets))
 	for i, t := range targets {
@@ -234,8 +243,10 @@ func (s *BuildState) WhyStale(targets []string, prereqs []string, recipeText, fi
 				reasons = append(reasons, fmt.Sprintf("%s: fingerprint has changed", target))
 			}
 		} else {
-			if _, err := os.Stat(target); os.IsNotExist(err) {
-				reasons = append(reasons, fmt.Sprintf("%s: target file does not exist", target))
+			if !once {
+				if _, err := os.Stat(target); os.IsNotExist(err) {
+					reasons = append(reasons, fmt.Sprintf("%s: target file does not exist", target))
+				}
 			}
 
 			sortedPrereqs := make([]string, len(prereqs))
@@ -249,7 +260,7 @@ func (s *BuildState) WhyStale(targets []string, prereqs []string, recipeText, fi
 			}
 
 			for _, p := range prereqs {
-				h, err := cache.Hash(p)
+				h, err := s.inputHash(p, cache)
 				if err != nil {
 					reasons = append(reasons, fmt.Sprintf("cannot hash prerequisite %q: %v", p, err))
 					continue
@@ -285,7 +296,7 @@ func (s *BuildState) WhyStale(targets []string, prereqs []string, recipeText, fi
 // recorded wholesale — never unioned with prior state — so the recorded
 // sets always reflect the most recent run's actual reads/writes
 // (DESIGN.md §11).
-func (s *BuildState) Record(targets []string, prereqs []string, recipeText, fingerprint string, discovered, discoveredOutputs []string, cache *HashCache) {
+func (s *BuildState) Record(targets []string, prereqs []string, recipeText, fingerprint string, once bool, discovered, discoveredOutputs []string, cache *HashCache) {
 	// Build TargetState objects (I/O: hashing) without holding the lock.
 	states := make(map[string]*TargetState, len(targets))
 	for _, target := range targets {
@@ -295,10 +306,13 @@ func (s *BuildState) Record(targets []string, prereqs []string, recipeText, fing
 			Prereqs:     prereqs,
 		}
 		for _, p := range prereqs {
-			h, err := cache.Hash(p)
+			h, err := s.inputHash(p, cache)
 			if err == nil {
 				ts.InputHashes[p] = h
 			}
+		}
+		if once {
+			ts.RunStamp = newRunStamp()
 		}
 		if len(discovered) > 0 {
 			ts.DiscoveredPrereqs = discovered
@@ -324,7 +338,7 @@ func (s *BuildState) Record(targets []string, prereqs []string, recipeText, fing
 			if fph, err := runFingerprint(fingerprint); err == nil {
 				ts.FingerprintHash = fph
 			}
-		} else {
+		} else if !once {
 			if h, err := cache.Hash(target); err == nil {
 				ts.OutputHash = h
 			}
@@ -338,6 +352,28 @@ func (s *BuildState) Record(targets []string, prereqs []string, recipeText, fing
 		s.Targets[target] = ts
 	}
 	s.mu.Unlock()
+}
+
+// inputHash returns the value that stands for prerequisite p in staleness
+// checks: the content hash of the file, or, where p is a [once] task with
+// no file, the stamp of its last successful run. A plain task has neither,
+// so anything downstream of it is always stale.
+func (s *BuildState) inputHash(p string, cache *HashCache) (string, error) {
+	h, err := cache.Hash(p)
+	if err == nil {
+		return h, nil
+	}
+	if ts := s.GetTarget(p); ts != nil && ts.RunStamp != "" {
+		return "run:" + ts.RunStamp, nil
+	}
+	return "", err
+}
+
+// newRunStamp returns a value unique to one run of a [once] task.
+func newRunStamp() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%d-%x", time.Now().UnixNano(), b)
 }
 
 // runFingerprint executes the fingerprint command and returns the hash of its output.

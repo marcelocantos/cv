@@ -234,6 +234,20 @@ without `!`:
 !test-dist: test test:dist
 ```
 
+`[once]` on a task = run only if it has never succeeded for its current
+recipe and inputs. No output file is expected. Use it for deploys, device
+runs and other actions that leave nothing to hash:
+
+```
+!deploy [once]: build/app.img
+    docker push myapp:latest
+
+!smoke [once]: deploy        # re-runs whenever deploy re-runs
+    ./run-smoke
+```
+
+A failed `[once]` recipe is not recorded. `-B` forces a re-run.
+
 ## Configs
 
 ```
