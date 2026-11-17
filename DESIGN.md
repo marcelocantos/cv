@@ -356,6 +356,12 @@ Stored in `.cv/` (like `.git/`). Tracks per target:
   extraction, rsync, and CI cache restores; content hashes don't.
 - **Output fingerprint.** Detects targets modified outside the build.
 
+The database is saved as the build goes, not only at the end: at once
+after a `[once]` task, and within a second of a file rule completing.
+A build that fails, or a cv process that is killed, keeps the record of
+every rule that had finished. The file is replaced by rename, so it is
+never left half-written.
+
 ### Performance
 
 Content hashing uses an `(path, mtime, size) → hash` cache. Only
@@ -794,6 +800,51 @@ If no target is specified, cv builds the first non-task rule.
 | `--why` | Explain why each target is stale |
 | `--graph` | Print the dependency subgraph |
 | `--state` | Show build database entries |
+
+### Detached jobs
+
+```
+$ cv -d test            # prints a job id and returns
+3
+$ cv --wait 3           # exits with the job's exit status
+```
+
+`-d` / `--detach` runs the same command as a job that belongs to no shell
+or agent session, so it survives the death of whatever started it. cv
+stays a command-line tool: there is no daemon. The job is a second cv
+process, started in its own session, and one directory per job under
+`~/.local/state/cv/jobs/` holds everything known about it.
+
+| Flag | Meaning |
+|------|---------|
+| `-d`, `--detach` | Start the run as a job; print its id |
+| `--status` | List jobs and their states |
+| `--log ID` | Print the job's output so far |
+| `--follow ID` | Print the job's output until the job ends |
+| `--wait ID` | Block until the job ends; exit with its status |
+| `--cancel ID` | Stop the job and its recipes |
+| `--resume [ID...]` | Restart the given jobs, or every interrupted job |
+| `--clean-jobs` | Delete the records of jobs that are not running |
+
+**Liveness is a lock, not a pid.** The job holds a file lock for as long
+as its process exists, and the kernel releases it however the process
+dies. A job is `running` while the lock is held. Otherwise it is `done`
+or `failed` if it wrote its exit code, `cancelled` if `--cancel` stopped
+it, and `interrupted` if it died without a word. The caller of `-d`
+takes the lock before the job's process exists and hands it over, so a
+job never looks dead between being started and starting. Recipes do not
+inherit the lock, so a process a recipe leaves behind cannot keep a job
+looking alive.
+
+**Resuming is re-running.** `--resume` starts the stored command again in
+the stored directory and environment. This is correct because of the
+build database: a rule that finished is up to date and is skipped (§7
+saves the database as rules complete, not only at the end). Steps with
+side effects and no output file must be `[once]` tasks (§3) to get the
+same treatment; a plain task runs again.
+
+Nothing watches for interrupted jobs. Run `cv --resume` by hand, or from
+a login item, after a crash or reboot.
 
 ---
 

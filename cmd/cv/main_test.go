@@ -46,10 +46,13 @@ func project(t *testing.T, cvfile string) string {
 	return dir
 }
 
-// runCV returns a command running the built binary in dir.
+// runCV returns a command running the built binary in dir. Its job
+// registry is a directory inside dir, so tests never see each other's
+// jobs or the user's.
 func runCV(dir string, args ...string) *exec.Cmd {
 	cmd := exec.Command(cvBin, args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CV_STATE_HOME="+filepath.Join(dir, ".registry"))
 	return cmd
 }
 

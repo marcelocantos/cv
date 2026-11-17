@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/marcelocantos/cv"
 )
@@ -17,6 +18,16 @@ import (
 var version = "dev"
 
 func main() {
+	// A detached job records its own exit code on the way out.
+	finish := cv.EnterJob()
+	code := realMain()
+	if finish != nil {
+		finish(code)
+	}
+	os.Exit(code)
+}
+
+func realMain() int {
 	var (
 		dir         = flag.String("C", "", "change to directory before doing anything")
 		file        = flag.String("f", "cvfile", "cvfile to read")
@@ -31,14 +42,24 @@ func main() {
 		complete    = flag.Bool("complete", false, "output completions (targets and configs)")
 		agentsGuide = flag.Bool("help-agent", false, "print the cv agents guide")
 		showVersion = flag.Bool("version", false, "print version and exit")
+
+		detach    = flag.Bool("detach", false, "run as a detached job: print a job id and return")
+		status    = flag.Bool("status", false, "list detached jobs")
+		logID     = flag.String("log", "", "print the log of detached job `ID`")
+		followID  = flag.String("follow", "", "print the log of detached job `ID` until the job ends")
+		waitID    = flag.String("wait", "", "wait for detached job `ID`; exit with its exit status")
+		cancelID  = flag.String("cancel", "", "stop detached job `ID` and its recipes")
+		resume    = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
+		cleanJobs = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
 	)
+	flag.BoolVar(detach, "d", false, "shorthand for -detach")
 	flag.Parse()
 
 	args := flag.Args()
 
 	if *showVersion {
 		fmt.Println("cv", version)
-		return
+		return 0
 	}
 
 	if *agentsGuide {
@@ -49,20 +70,196 @@ func main() {
 		flag.CommandLine.SetOutput(os.Stderr)
 		fmt.Print(buf.String())
 		fmt.Print(cv.AgentsGuide)
-		return
+		return 0
+	}
+
+	// Job management acts on the registry, not on a cvfile.
+	if *status || *logID != "" || *followID != "" || *waitID != "" || *cancelID != "" || *resume || *cleanJobs {
+		code, err := manageJobs(*status, *logID, *followID, *waitID, *cancelID, *resume, *cleanJobs, args)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		return code
+	}
+
+	// The job starts where the caller stands, and applies -C itself.
+	startDir, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+		return 1
 	}
 
 	if *dir != "" {
 		if err := os.Chdir(*dir); err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
-			os.Exit(1)
+			return 1
 		}
+	}
+
+	if *detach {
+		// Fail here, in front of the caller, for the mistake that would
+		// otherwise only show up in a job log.
+		if _, err := os.Stat(*file); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: cannot open %s: %s\n", *file, err)
+			return 1
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		job, err := cv.StartJob(&cv.StartJobArgs{
+			Exe:  exe,
+			Dir:  startDir,
+			Args: withoutDetach(os.Args[1:]),
+			Env:  os.Environ(),
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		// The id alone on stdout, so id=$(cv -d target) works.
+		fmt.Println(job.ID)
+		fmt.Fprintf(os.Stderr, "cv: job %s started; cv -wait %s, cv -log %s, cv -status\n", job.ID, job.ID, job.ID)
+		return 0
 	}
 
 	if err := run(*file, *verbose, *force, *dryRun, *jobs, *why, *graph, *showState, *complete, *verify, args); err != nil {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
+}
+
+// withoutDetach returns the command line the job itself runs: the caller's
+// arguments with the detach flag removed. It walks the flags the way the
+// flag package does, so a flag's separate value is never taken for a flag.
+func withoutDetach(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || a == "-" || !strings.HasPrefix(a, "-") {
+			return append(out, args[i:]...)
+		}
+		name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if name == "d" || name == "detach" {
+			continue
+		}
+		out = append(out, a)
+		f := flag.Lookup(name)
+		if f == nil || hasValue {
+			continue
+		}
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			out = append(out, args[i])
+		}
+	}
+	return out
+}
+
+// manageJobs carries out the job-registry flags and returns cv's exit code.
+func manageJobs(status bool, logID, followID, waitID, cancelID string, resume, cleanJobs bool, args []string) (int, error) {
+	if cancelID != "" {
+		if err := cv.CancelJob(cancelID); err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(os.Stderr, "cv: job %s cancelled\n", cancelID)
+	}
+
+	if resume {
+		exe, err := os.Executable()
+		if err != nil {
+			return 1, err
+		}
+		ids := args
+		if len(ids) == 0 {
+			jobs, err := cv.ListJobs()
+			if err != nil {
+				return 1, err
+			}
+			for _, j := range jobs {
+				if j.State == cv.JobInterrupted {
+					ids = append(ids, j.ID)
+				}
+			}
+		}
+		for _, id := range ids {
+			if err := cv.ResumeJob(exe, id); err != nil {
+				return 1, err
+			}
+			fmt.Println(id)
+		}
+		if len(ids) == 0 {
+			fmt.Fprintln(os.Stderr, "cv: no interrupted jobs")
+		}
+	}
+
+	if cleanJobs {
+		jobs, err := cv.ListJobs()
+		if err != nil {
+			return 1, err
+		}
+		for _, j := range jobs {
+			// An interrupted job is unfinished work; keep it for -resume.
+			if j.State == cv.JobRunning || j.State == cv.JobInterrupted {
+				continue
+			}
+			if err := cv.RemoveJob(j.ID); err != nil {
+				return 1, err
+			}
+		}
+	}
+
+	if logID != "" {
+		if err := cv.CopyJobLog(logID, os.Stdout, false); err != nil {
+			return 1, err
+		}
+	}
+	if followID != "" {
+		if err := cv.CopyJobLog(followID, os.Stdout, true); err != nil {
+			return 1, err
+		}
+	}
+
+	if status {
+		jobs, err := cv.ListJobs()
+		if err != nil {
+			return 1, err
+		}
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "ID\tSTATE\tEXIT\tSTARTED\tDIR\tARGS")
+		for _, j := range jobs {
+			exit := "-"
+			if j.State == cv.JobDone || j.State == cv.JobFailed {
+				exit = fmt.Sprint(j.ExitCode)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, exit,
+				j.Created.Local().Format("2006-01-02 15:04"), j.Dir, strings.Join(j.Args, " "))
+		}
+		w.Flush()
+	}
+
+	if waitID != "" {
+		st, err := cv.WaitJob(waitID)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Fprintf(os.Stderr, "cv: job %s %s\n", st.ID, st.State)
+		switch st.State {
+		case cv.JobDone:
+			return 0, nil
+		case cv.JobFailed:
+			return st.ExitCode, nil
+		default:
+			return 1, nil
+		}
+	}
+	return 0, nil
 }
 
 func run(file string, verbose, force, dryRun bool, jobs int, why, graph, showState, complete, verify bool, args []string) error {

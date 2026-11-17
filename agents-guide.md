@@ -405,6 +405,41 @@ cv [flags] [target...] [var=value...]
 Default target: first non-task rule. Targets and `var=value` can be
 intermixed.
 
+## Detached jobs
+
+For a run that must outlive the shell or agent session that started it.
+There is no daemon: the job is a cv process in its own session.
+
+```
+id=$(cv -d test)        # start; prints the job id and returns
+cv --wait $id           # block until it ends; exit status is the job's
+cv --log $id            # output so far      (--follow $id: until it ends)
+cv --status             # every job and its state
+cv --cancel $id         # stop the job and its recipes
+cv --resume             # restart every interrupted job
+cv --resume $id         # restart one job, e.g. a failed one
+cv --clean-jobs         # delete records of jobs that are not running
+```
+
+| State | Meaning |
+|---|---|
+| `running` | The job's process is alive |
+| `done` / `failed` | It exited 0 / non-zero |
+| `cancelled` | Stopped by `--cancel` |
+| `interrupted` | Its process died without reporting (crash, kill, reboot) |
+
+`-d` goes with the usual arguments (`cv -d -j 4 test:asan cc=clang`). The
+job runs in the directory `cv -d` was called from, with that environment.
+
+A resumed job re-runs the same command. Rules that already finished are
+skipped by the build database, so mark side-effecting steps `[once]` or
+they run again. Use `-j 1` if you want `--follow` to show a recipe's
+output while it runs; with parallel jobs, output appears when each
+recipe ends.
+
+Records live in `~/.local/state/cv/jobs/<id>/` (`$CV_STATE_HOME` or
+`$XDG_STATE_HOME` relocate it).
+
 ## Sigil summary
 
 | Sigil | Meaning | Interpreted by |
