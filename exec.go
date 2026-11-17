@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Executor runs build recipes.
@@ -32,7 +33,16 @@ type Executor struct {
 	sem      chan struct{}           // recipe concurrency limiter; nil = unlimited
 	outputMu sync.Mutex              // serializes buffered output flushes
 	cache    *HashCache              // file content hash cache
+
+	checkpointMu      sync.Mutex
+	lastCheckpoint    time.Time // when the build database was last saved mid-run
+	checkpointPending bool      // a deferred save is already scheduled
 }
+
+// checkpointInterval bounds how much completed work a killed cv process can
+// lose: file rules finished within this window are rebuilt on the next run.
+// Saving after every rule would rewrite the whole database once per target.
+const checkpointInterval = time.Second
 
 // buildResult tracks the in-progress or completed build of a target.
 // Multiple targets from the same multi-output rule share one buildResult.
@@ -390,9 +400,43 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 	// Record successful build for all outputs
 	if rule.tracksState() {
 		e.state.Record(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, discovered, discoveredOutputs, e.cache)
+		e.checkpoint(rule.once)
 	}
 
 	return nil
+}
+
+// checkpoint saves the build database part-way through a run, so that work
+// already done survives a failed or killed build. A [once] task is saved
+// at once, because repeating it repeats a side effect; file rules are saved
+// at most every checkpointInterval, because repeating one only costs time.
+func (e *Executor) checkpoint(now bool) {
+	e.checkpointMu.Lock()
+	wait := checkpointInterval - time.Since(e.lastCheckpoint)
+	if !now && wait > 0 {
+		// Too soon after the last save. Schedule one for the end of the
+		// interval, so a rule that finishes just before a long one starts
+		// is still saved while the long one runs.
+		if !e.checkpointPending {
+			e.checkpointPending = true
+			time.AfterFunc(wait, func() {
+				e.checkpointMu.Lock()
+				e.checkpointPending = false
+				e.checkpointMu.Unlock()
+				e.checkpoint(true)
+			})
+		}
+		e.checkpointMu.Unlock()
+		return
+	}
+	e.lastCheckpoint = time.Now()
+	e.checkpointMu.Unlock()
+
+	if err := e.state.Save(e.configSuffix); err != nil {
+		e.outputMu.Lock()
+		fmt.Fprintf(os.Stderr, "cv: warning: saving build state: %v\n", err)
+		e.outputMu.Unlock()
+	}
 }
 
 // readWrites parses the rule's [writes: <spec>] annotation and reads the

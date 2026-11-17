@@ -33,6 +33,7 @@ func StateFile(configSuffix string) string {
 // BuildState tracks build artifacts for content-based staleness detection.
 type BuildState struct {
 	mu      sync.RWMutex
+	saveMu  sync.Mutex              // one writer of the state file at a time
 	Targets map[string]*TargetState `json:"targets"`
 }
 
@@ -77,15 +78,43 @@ func LoadState(configSuffix string) *BuildState {
 	return s
 }
 
+// Save writes the build database. It is safe to call while recipes are
+// still running, and it replaces the file by rename, so a cv process killed
+// mid-save leaves the previous database intact.
 func (s *BuildState) Save(configSuffix string) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return err
 	}
+	s.mu.RLock()
 	data, err := json.MarshalIndent(s, "", "  ")
+	s.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(StateFile(configSuffix), data, 0o644)
+
+	path := StateFile(configSuffix)
+	tmp, err := os.CreateTemp(stateDir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmp.Name(), 0o644)
+	}
+	if werr == nil {
+		werr = os.Rename(tmp.Name(), path)
+	}
+	if werr != nil {
+		os.Remove(tmp.Name())
+	}
+	return werr
 }
 
 // GetTarget returns the recorded state for a target, or nil if not found.

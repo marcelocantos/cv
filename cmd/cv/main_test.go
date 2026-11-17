@@ -1,0 +1,177 @@
+// Copyright 2026 The cv Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// These tests run the built cv binary, because what they check — what a
+// second cv process finds after the first one failed or was killed — only
+// exists across processes.
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+var cvBin string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "cv-bin-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	cvBin = filepath.Join(dir, "cv")
+	if out, err := exec.Command("go", "build", "-o", cvBin, ".").CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "building cv: %v\n%s", err, out)
+		os.Exit(1)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// project is a directory holding one cvfile.
+func project(t *testing.T, cvfile string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cvfile"), []byte(cvfile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// runCV returns a command running the built binary in dir.
+func runCV(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command(cvBin, args...)
+	cmd.Dir = dir
+	return cmd
+}
+
+// logCount returns how many lines of dir/log.txt equal line.
+func logCount(t *testing.T, dir, line string) int {
+	t.Helper()
+	data, _ := os.ReadFile(filepath.Join(dir, "log.txt"))
+	n := 0
+	for _, l := range strings.Split(string(data), "\n") {
+		if l == line {
+			n++
+		}
+	}
+	return n
+}
+
+// waitFor polls until cond holds, failing the test after ten seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestSucceededRulesStayDoneAfterAFailedBuild(t *testing.T) {
+	dir := project(t, `
+all.txt: good.txt bad.txt
+    cat $inputs > $target
+
+good.txt:
+    echo good >> log.txt
+    echo good > $target
+
+bad.txt: good.txt
+    echo bad >> log.txt
+    test -f allow
+    echo bad > $target
+`)
+	if out, err := runCV(dir, "-j", "1").CombinedOutput(); err == nil {
+		t.Fatalf("first build succeeded, want bad.txt to fail\n%s", out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "allow"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCV(dir, "-j", "1").CombinedOutput(); err != nil {
+		t.Fatalf("second build: %v\n%s", err, out)
+	}
+	if good, bad := logCount(t, dir, "good"), logCount(t, dir, "bad"); good != 1 || bad != 2 {
+		t.Fatalf("good.txt built %d times and bad.txt %d, want 1 and 2", good, bad)
+	}
+}
+
+func TestCompletedRulesSurviveAKilledBuild(t *testing.T) {
+	dir := project(t, `
+!last [once]: file.txt first
+    echo last-start >> log.txt
+    test -f go || sleep 60
+    echo last-done >> log.txt
+
+file.txt:
+    echo file >> log.txt
+    echo file > $target
+
+!first [once]:
+    echo first >> log.txt
+`)
+	cmd := runCV(dir, "last")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	killed := false
+	kill := func() {
+		if !killed {
+			killed = true
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			cmd.Wait()
+		}
+	}
+	defer kill()
+
+	// The file rule is saved on a delay, so wait for it to reach the
+	// database rather than only for the slow task to start.
+	stateFile := filepath.Join(dir, ".cv", "state.json")
+	waitFor(t, "last to start with file.txt recorded", func() bool {
+		data, _ := os.ReadFile(stateFile)
+		return logCount(t, dir, "last-start") == 1 && strings.Contains(string(data), `"file.txt"`)
+	})
+	kill()
+
+	if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCV(dir, "last").CombinedOutput(); err != nil {
+		t.Fatalf("build after the kill: %v\n%s", err, out)
+	}
+	for line, want := range map[string]int{"first": 1, "file": 1, "last-start": 2, "last-done": 1} {
+		if got := logCount(t, dir, line); got != want {
+			t.Errorf("%q ran %d times, want %d", line, got, want)
+		}
+	}
+}
+
+func TestStateFileIsNeverLeftPartial(t *testing.T) {
+	dir := project(t, `
+!t [once]:
+    true
+`)
+	if out, err := runCV(dir, "t").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, ".cv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Errorf("temporary state file %s left behind", e.Name())
+		}
+	}
+}

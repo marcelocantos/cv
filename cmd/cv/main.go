@@ -197,22 +197,20 @@ func run(file string, verbose, force, dryRun bool, jobs int, why, graph, showSta
 		ConfigSuffix: configSuffix,
 	})
 
-	// Build config requires targets first
-	for _, req := range g.ConfigRequires() {
-		if err := exec.Build(req); err != nil {
-			return err
-		}
-	}
-
-	// Build main targets
-	for _, t := range buildTargets {
-		if err := exec.Build(t); err != nil {
-			return err
+	// Build config requires targets first, then the main targets.
+	var buildErr error
+	for _, t := range append(g.ConfigRequires(), buildTargets...) {
+		if buildErr = exec.Build(t); buildErr != nil {
+			break
 		}
 	}
 
 	if dryRun {
-		return nil
+		return buildErr
 	}
-	return state.Save(configSuffix)
+	// Save even after a failure: the rules that did succeed stay done.
+	if err := state.Save(configSuffix); err != nil && buildErr == nil {
+		return err
+	}
+	return buildErr
 }
