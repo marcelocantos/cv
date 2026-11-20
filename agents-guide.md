@@ -248,6 +248,19 @@ runs and other actions that leave nothing to hash:
 
 A failed `[once]` recipe is not recorded. `-B` forces a re-run.
 
+`[pool: name]` on any rule = hold a slot in a machine-wide pool while the
+recipe runs. Use it for a resource that every cv process shares (device
+lab, licence seat, database, port):
+
+```
+!device-test [pool: lab]: build/app.apk
+    ./run-on-device $input
+```
+
+Sizes come from `~/.config/cv/pools.yaml` (`lab: 1`, one per line); an
+unlisted pool has size 1. The limit holds across separate cv runs and
+detached jobs, and a slot is freed if its cv process dies.
+
 ## Configs
 
 ```

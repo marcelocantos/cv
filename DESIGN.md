@@ -769,6 +769,40 @@ Parallel execution respects rule boundaries — a recipe is atomic.
 Two recipes never interleave their output. Stdout and stderr from
 each recipe are buffered and printed together on completion.
 
+### Pools
+
+```
+!device-test [pool: lab]: build/app.apk
+    ./run-on-device $input
+```
+
+`-j` bounds one cv process. Some resources are shared by every cv process
+on the machine: a device lab, a licence seat, a database, a port. A rule
+names such a resource with `[pool: <name>]`, and cv holds one of that
+pool's slots for as long as the recipe runs. Two rules in the same pool
+never exceed the pool's size, whether they are in one run, in two
+terminals, or in unrelated detached jobs (§13).
+
+Pool sizes are a property of the machine, not of a project, so they live
+in one file, `~/.config/cv/pools.yaml`: a flat mapping of name to size.
+
+```yaml
+lab: 1      # physical devices
+unity: 2
+```
+
+A pool the file does not mention has size 1. A cvfile can therefore name
+a resource without every machine being configured first, and the
+unconfigured case is the safe one.
+
+A slot is a file lock under `~/.local/state/cv/pools/<name>/`, so there
+is no daemon and nothing to clean up: the kernel frees a slot when its
+recipe ends or when the cv process holding it dies. A recipe waiting for
+a slot says so (`cv: "device-test" is waiting for pool "lab"`), does not
+occupy a `-j` slot while it waits, and is served in no particular order.
+The pool is not part of a rule's identity: changing or removing the
+annotation does not make its target stale.
+
 ---
 
 ## 13. Command-line interface

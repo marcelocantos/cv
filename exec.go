@@ -34,6 +34,10 @@ type Executor struct {
 	outputMu sync.Mutex              // serializes buffered output flushes
 	cache    *HashCache              // file content hash cache
 
+	poolOnce  sync.Once
+	poolSizes map[string]int // machine-wide pool sizes, read on first use
+	poolErr   error
+
 	checkpointMu      sync.Mutex
 	lastCheckpoint    time.Time // when the build database was last saved mid-run
 	checkpointPending bool      // a deferred save is already scheduled
@@ -190,6 +194,16 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		return nil
 	}
 
+	// Take the rule's pool slot before a -j slot: a recipe waiting for a
+	// shared resource must not also hold up unrelated recipes.
+	if rule.pool != "" && !e.dryRun {
+		release, err := e.acquirePool(rule)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+
 	// Acquire semaphore slot to limit concurrent recipes
 	if e.sem != nil {
 		e.sem <- struct{}{}
@@ -197,6 +211,23 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 	}
 
 	return e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered)
+}
+
+// acquirePool takes a slot in the rule's pool, waiting for one if need be.
+func (e *Executor) acquirePool(rule *resolvedRule) (release func(), err error) {
+	e.poolOnce.Do(func() { e.poolSizes, e.poolErr = LoadPoolSizes() })
+	if e.poolErr != nil {
+		return nil, e.poolErr
+	}
+	size, ok := e.poolSizes[rule.pool]
+	if !ok {
+		size = defaultPoolSize
+	}
+	return acquirePoolSlot(rule.pool, size, func() {
+		e.outputMu.Lock()
+		fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", rule.target, rule.pool)
+		e.outputMu.Unlock()
+	})
 }
 
 // runScan executes the rule's [scan: …] command and parses its stdout in

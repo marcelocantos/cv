@@ -44,6 +44,7 @@ type resolvedRule struct {
 	scanFormat       string // [scan-format: <format>] — defaults to "gcc"
 	writes           string // [writes: <spec>] — dynamic outputs (manifest path, trace, ...)
 	reads            string // [reads: <glob>…] — declared read envelope
+	pool             string // [pool: <name>] — slot held while the recipe runs
 	stem             string // first capture value from pattern match
 }
 
@@ -101,6 +102,7 @@ type patternRule struct {
 	scanFormat              string
 	writes                  string
 	reads                   string
+	pool                    string
 }
 
 // BuildGraph constructs a dependency graph from a parsed file.
@@ -306,6 +308,10 @@ func (g *Graph) addRule(r Rule) error {
 		return fmt.Errorf("line %d: [once] applies to tasks only; write !%s [once]:", r.Line, strings.Join(r.Targets, " "))
 	}
 
+	if r.Pool != "" && !validPoolName(r.Pool) {
+		return fmt.Errorf("line %d: invalid pool name %q: use letters, digits, '.', '_' and '-'", r.Line, r.Pool)
+	}
+
 	// Check if any target is a pattern
 	isPattern := false
 	for _, t := range expandedTargets {
@@ -325,6 +331,7 @@ func (g *Graph) addRule(r Rule) error {
 			scanFormat:  r.ScanFormat,
 			writes:      r.Writes,
 			reads:       r.Reads,
+			pool:        r.Pool,
 		}
 		for _, t := range expandedTargets {
 			p, _, err := ParsePattern(t)
@@ -365,6 +372,7 @@ func (g *Graph) addRule(r Rule) error {
 			scanFormat:       r.ScanFormat,
 			writes:           r.Writes,
 			reads:            r.Reads,
+			pool:             r.Pool,
 		})
 	}
 
@@ -608,6 +616,7 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				merged.scanFormat = pr.scanFormat
 				merged.writes = writes
 				merged.reads = pr.reads
+				merged.pool = pr.pool
 				merged.stem = stem
 			}
 
