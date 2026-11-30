@@ -29,6 +29,9 @@ across the whole project — while keeping the model that works.
 go install github.com/marcelocantos/cv/cmd/cv@latest
 ```
 
+Building cv needs a C compiler: it links SQLite through cgo, for the
+ledger behind `[pool:]`.
+
 ## Quick start
 
 Create a file called `cvfile`:

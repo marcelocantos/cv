@@ -9,8 +9,20 @@ permissions:
   contents: write
 
 jobs:
+  # cv links SQLite, the C library, through cgo, and Go does not
+  # cross-compile cgo without a C toolchain for the target. So each
+  # platform is built, and tested, on a runner of its own kind.
   release:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: darwin, arch: arm64, runner: macos-latest}
+          - {os: linux, arch: amd64, runner: ubuntu-latest}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: "1"
     steps:
       - uses: actions/checkout@v6
 
@@ -21,23 +33,29 @@ jobs:
       - name: Run tests
         run: go test ./...
 
-      - name: Build binaries
+      - name: Build binary
         run: |
           version="${GITHUB_REF#refs/tags/v}"
-          for pair in darwin/arm64 linux/amd64 linux/arm64; do
-            os="${pair%/*}"
-            arch="${pair#*/}"
-            GOOS=$os GOARCH=$arch go build -ldflags "-s -w -X main.version=${GITHUB_REF#refs/tags/}" -o cv ./cmd/cv
-            tar czf "cv-${version}-${os}-${arch}.tar.gz" cv completions/
-            rm cv
-          done
+          flags="-s -w -X main.version=${GITHUB_REF#refs/tags/}"
+          tags=""
+          if [ "${{ matrix.os }}" = linux ]; then
+            # A static binary, so it does not depend on the C library of
+            # the machine it was built on. SQLite's extension loading is
+            # the one thing that needs the dynamic loader; cv does not
+            # use it.
+            flags="$flags -linkmode external -extldflags -static"
+            tags="sqlite_omit_load_extension osusergo netgo"
+          fi
+          go build -tags "$tags" -ldflags "$flags" -o cv ./cmd/cv
+          ./cv -version
+          tar czf "cv-${version}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" cv completions/
 
-      - name: Upload release assets
+      - name: Upload release asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${GITHUB_REF#refs/tags/}"
           version="${tag#v}"
-          # Create release if it doesn't exist yet
+          # Create the release if no other platform's job has yet.
           gh release create "$tag" --title "$tag" --generate-notes 2>/dev/null || true
-          gh release upload "$tag" cv-${version}-*.tar.gz --clobber
+          gh release upload "$tag" "cv-${version}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" --clobber

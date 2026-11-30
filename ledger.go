@@ -31,8 +31,7 @@ import (
 	"strings"
 	"time"
 
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
+	"github.com/mattn/go-sqlite3"
 )
 
 const (
@@ -69,6 +68,7 @@ const (
 	agingInterval = time.Minute
 
 	ledgerFileName      = "ledger.db"
+	ledgerDriver        = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
 	ledgerSchemaVersion = 1
 )
 
@@ -190,9 +190,9 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 	// Every transaction begins as a write transaction (_txlock), because
 	// each one decides something from what it reads and must not have
 	// the ground move between the read and the write.
-	dsn := fmt.Sprintf("%s?_txlock=immediate&_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)",
+	dsn := fmt.Sprintf("%s?_txlock=immediate&_busy_timeout=%d&_journal_mode=WAL&_synchronous=NORMAL",
 		path, ledgerBusyTimeout.Milliseconds())
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(ledgerDriver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("ledger: %w", err)
 	}
@@ -251,17 +251,13 @@ func (l *Ledger) jittered(d time.Duration) time.Duration {
 // isBusy reports whether err is SQLite saying another connection has the
 // database locked, which is the one failure worth retrying as it stands.
 func isBusy(err error) bool {
-	var se *sqlite.Error
+	var se sqlite3.Error
 	if !errors.As(err, &se) {
 		return false
 	}
-	// The low byte is the primary result code; the rest says which kind
-	// of busy.
-	switch se.Code() & 0xff {
-	case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
-		return true
-	}
-	return false
+	// Code is the primary result code; the extended code, which says
+	// which kind of busy, does not matter here.
+	return se.Code == sqlite3.ErrBusy || se.Code == sqlite3.ErrLocked
 }
 
 // withBackoff runs op until it succeeds, fails in a way retry declines,

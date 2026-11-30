@@ -358,7 +358,7 @@ func blockLedger(t *testing.T, l *Ledger) (unblock func()) {
 	if err := l.db.QueryRow("SELECT seq, file FROM pragma_database_list WHERE name = 'main'").Scan(&seq, &path); err != nil {
 		t.Fatal(err)
 	}
-	other, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	other, err := sql.Open(ledgerDriver, path+"?_txlock=immediate")
 	if err != nil {
 		t.Fatal(err)
 	}
