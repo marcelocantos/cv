@@ -6,6 +6,12 @@ include std/go.cv
 !clean:
     rm -f cv
 
+# Plant each known fault in the ledger, one at a time, and check that a
+# named test fails for it. A fault no test catches is a property nobody is
+# checking. Takes a few minutes: two of the faults need a lease to run out.
+!drill:
+    python3 scripts/ledger-drill.py .
+
 # Publish the formula to the Homebrew tap for an existing release. Run after
 # the release assets exist — tapper reads them to build the formula.
 !release-tap:

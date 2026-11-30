@@ -1,0 +1,751 @@
+// Copyright 2026 The cv Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package cv
+
+import (
+	"database/sql"
+	"fmt"
+	"math/rand/v2"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeClock is a machine whose time the test moves by hand.
+type fakeClock struct {
+	up   time.Duration
+	boot string
+	wall time.Time
+}
+
+func (c *fakeClock) Uptime() time.Duration { return c.up }
+func (c *fakeClock) BootID() string        { return c.boot }
+func (c *fakeClock) Wall() time.Time       { return c.wall }
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{up: time.Hour, boot: "boot-1", wall: time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)}
+}
+
+// testLedger opens a ledger on a fresh database, timed by clock. Pauses
+// move the clock instead of taking real time.
+func testLedger(t *testing.T, clock *fakeClock) *Ledger {
+	t.Helper()
+	l, err := openLedger(filepath.Join(t.TempDir(), "ledger.db"), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.sleep = func(d time.Duration) { clock.up += d }
+	t.Cleanup(func() { l.Close() })
+	return l
+}
+
+func enqueue(t *testing.T, l *Ledger, pool string, priority int) int64 {
+	t.Helper()
+	id, err := l.Enqueue(&LeaseRequest{Pool: pool, Priority: priority, Owner: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func visit(t *testing.T, l *Ledger, id int64, size int) Standing {
+	t.Helper()
+	standing, err := l.TryAdmit(id, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return standing
+}
+
+// hold joins a pool of size 1 and takes its slot.
+func hold(t *testing.T, l *Ledger, pool string) int64 {
+	t.Helper()
+	id := enqueue(t, l, pool, 0)
+	if got := visit(t, l, id, 1); got != StandingHolding {
+		t.Fatalf("lease %d on free pool %q: standing %d, want holding", id, pool, got)
+	}
+	return id
+}
+
+func renew(t *testing.T, l *Ledger, clock *fakeClock, id int64) bool {
+	t.Helper()
+	held, _, err := l.Renew(id, clock.up+leaseTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return held
+}
+
+func holders(t *testing.T, l *Ledger, pool string) []int64 {
+	t.Helper()
+	ids, err := l.Holders(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func TestALeaseRenewedInTimeKeepsItsSlot(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	id := hold(t, l, "lab")
+
+	// A renewal just inside the term is as good as an early one.
+	clock.up += leaseTTL - time.Millisecond
+	if !renew(t, l, clock, id) {
+		t.Fatal("a renewal one millisecond before the expiry was refused")
+	}
+	clock.up += leaseTTL - time.Millisecond
+	if got := holders(t, l, "lab"); !slices.Equal(got, []int64{id}) {
+		t.Fatalf("holders = %v, want [%d]: the renewal did not give a full term", got, id)
+	}
+}
+
+func TestALapsedLeaseIsNeverRenewed(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	first := hold(t, l, "lab")
+
+	clock.up += leaseTTL // the expiry itself is already too late
+	if got := holders(t, l, "lab"); len(got) != 0 {
+		t.Fatalf("holders = %v after the expiry, want none", got)
+	}
+	if renew(t, l, clock, first) {
+		t.Fatal("a lease was renewed after its expiry")
+	}
+
+	// The slot is free for someone else, and stays theirs when the first
+	// owner comes back.
+	second := hold(t, l, "lab")
+	if renew(t, l, clock, first) {
+		t.Fatal("a lapsed lease was renewed after its slot was taken")
+	}
+	if got := holders(t, l, "lab"); !slices.Equal(got, []int64{second}) {
+		t.Fatalf("holders = %v, want [%d]", got, second)
+	}
+}
+
+func TestSleepLapsesNothing(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	id := hold(t, l, "lab")
+
+	// The machine sleeps overnight: the time of day moves, the uptime
+	// clock does not.
+	clock.wall = clock.wall.Add(9 * time.Hour)
+	if got := holders(t, l, "lab"); !slices.Equal(got, []int64{id}) {
+		t.Fatalf("holders = %v after sleep, want [%d]", got, id)
+	}
+	if !renew(t, l, clock, id) {
+		t.Fatal("the lease could not be renewed after sleep")
+	}
+}
+
+func TestARebootLapsesEverything(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	id := hold(t, l, "lab")
+
+	// After a reboot the uptime clock starts again, so the old expiry
+	// would look far in the future if the boot id did not say otherwise.
+	clock.boot, clock.up = "boot-2", time.Second
+	if got := holders(t, l, "lab"); len(got) != 0 {
+		t.Fatalf("holders = %v after a reboot, want none", got)
+	}
+	if renew(t, l, clock, id) {
+		t.Fatal("a lease from the previous boot was renewed")
+	}
+}
+
+func TestHigherPriorityIsAdmittedFirst(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holder := hold(t, l, "lab")
+	low := enqueue(t, l, "lab", 0)
+	high := enqueue(t, l, "lab", 5)
+
+	if err := l.End(holder); err != nil {
+		t.Fatal(err)
+	}
+	if got := visit(t, l, low, 1); got != StandingWaiting {
+		t.Fatalf("the low-priority waiter took the slot ahead of a higher one (standing %d)", got)
+	}
+	if got := visit(t, l, high, 1); got != StandingHolding {
+		t.Fatalf("the high-priority waiter was not admitted (standing %d)", got)
+	}
+}
+
+func TestEqualPriorityIsFirstComeFirstServed(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holder := hold(t, l, "lab")
+	first := enqueue(t, l, "lab", 3)
+	second := enqueue(t, l, "lab", 3)
+
+	if err := l.End(holder); err != nil {
+		t.Fatal(err)
+	}
+	if got := visit(t, l, second, 1); got != StandingWaiting {
+		t.Fatalf("the later arrival took the slot (standing %d)", got)
+	}
+	if got := visit(t, l, first, 1); got != StandingHolding {
+		t.Fatalf("the earlier arrival was not admitted (standing %d)", got)
+	}
+}
+
+func TestWaitingRaisesAWaitersPriority(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holder := hold(t, l, "lab")
+	patient := enqueue(t, l, "lab", 0)
+
+	// The low-priority waiter keeps turning up for three aging intervals.
+	for waited := time.Duration(0); waited < 3*agingInterval; waited += leaseRenewAfter {
+		clock.up += leaseRenewAfter
+		if !renew(t, l, clock, holder) {
+			t.Fatal("the holder lost its lease")
+		}
+		if got := visit(t, l, patient, 1); got != StandingWaiting {
+			t.Fatalf("the waiter's standing is %d while the pool is full", got)
+		}
+	}
+	// A newcomer two levels above where the patient waiter started.
+	newcomer := enqueue(t, l, "lab", 2)
+
+	if err := l.End(holder); err != nil {
+		t.Fatal(err)
+	}
+	if got := visit(t, l, newcomer, 1); got != StandingWaiting {
+		t.Fatalf("a newcomer overtook a waiter that had aged past it (standing %d)", got)
+	}
+	if got := visit(t, l, patient, 1); got != StandingHolding {
+		t.Fatalf("the aged waiter was not admitted (standing %d)", got)
+	}
+}
+
+func TestADeadWaiterStopsBlockingTheQueue(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holder := hold(t, l, "lab")
+	enqueue(t, l, "lab", 9) // first in line, and never seen again
+	alive := enqueue(t, l, "lab", 0)
+
+	if err := l.End(holder); err != nil {
+		t.Fatal(err)
+	}
+	if got := visit(t, l, alive, 1); got != StandingWaiting {
+		t.Fatalf("a waiter was admitted past one that was still in its term (standing %d)", got)
+	}
+	// The live waiter keeps visiting; the dead one's lease runs out.
+	for waited := time.Duration(0); waited < leaseTTL; waited += leaseRenewAfter {
+		clock.up += leaseRenewAfter
+		visit(t, l, alive, 1)
+	}
+	if got := visit(t, l, alive, 1); got != StandingHolding {
+		t.Fatalf("a dead waiter still blocked the queue after a full term (standing %d)", got)
+	}
+}
+
+func TestAWaiterThatStaysAwayTooLongLosesItsPlace(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	hold(t, l, "lab")
+	waiter := enqueue(t, l, "lab", 0)
+
+	clock.up += leaseTTL
+	if got := visit(t, l, waiter, 1); got != StandingLapsed {
+		t.Fatalf("standing = %d after a full term away, want lapsed", got)
+	}
+}
+
+func leaseColumn(t *testing.T, l *Ledger, id int64, column string) sql.NullString {
+	t.Helper()
+	// column is one of the fixed names the tests below pass.
+	var v sql.NullString
+	if err := l.db.QueryRow("SELECT "+column+" FROM lease WHERE id = ?", id).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestAWaitersLeaseIsRenewedOnlyOnceItIsDue(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	hold(t, l, "lab")
+	waiter := enqueue(t, l, "lab", 0)
+	taken := leaseColumn(t, l, waiter, "expires_up_ms")
+
+	clock.up += leaseRenewAfter - time.Millisecond
+	visit(t, l, waiter, 1)
+	if got := leaseColumn(t, l, waiter, "expires_up_ms"); got != taken {
+		t.Fatalf("the lease was renewed before it was due: expiry %s became %s", taken.String, got.String)
+	}
+	clock.up += time.Millisecond
+	visit(t, l, waiter, 1)
+	want := fmt.Sprint((clock.up + leaseTTL).Milliseconds())
+	if got := leaseColumn(t, l, waiter, "expires_up_ms"); got.String != want {
+		t.Fatalf("expiry = %s once renewal was due, want %s", got.String, want)
+	}
+}
+
+func TestEndingALeaseRecordsHowItEnded(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+
+	released := hold(t, l, "lab")
+	if err := l.End(released); err != nil {
+		t.Fatal(err)
+	}
+	if got := leaseColumn(t, l, released, "end_reason"); got.String != endReleased {
+		t.Fatalf("end_reason = %q for a lease given back in time, want %q", got.String, endReleased)
+	}
+
+	late := hold(t, l, "lab")
+	clock.up += leaseTTL
+	if err := l.End(late); err != nil {
+		t.Fatal(err)
+	}
+	if got := leaseColumn(t, l, late, "end_reason"); got.String != endLapsed {
+		t.Fatalf("end_reason = %q for a lease given back after its expiry, want %q", got.String, endLapsed)
+	}
+
+	// Ending again changes nothing and is not an error.
+	before := leaseColumn(t, l, released, "ended_at")
+	clock.wall = clock.wall.Add(time.Minute)
+	if err := l.End(released); err != nil {
+		t.Fatal(err)
+	}
+	if got := leaseColumn(t, l, released, "ended_at"); got != before {
+		t.Fatalf("ending a lease twice moved its end from %s to %s", before.String, got.String)
+	}
+}
+
+func TestTheDatabaseRefusesToLoseHistory(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	ended := hold(t, l, "lab")
+	if err := l.End(ended); err != nil {
+		t.Fatal(err)
+	}
+	holding := hold(t, l, "lab")
+
+	for _, forbidden := range []struct {
+		what, statement string
+		id              int64
+	}{
+		{"deleting a lease", `DELETE FROM lease WHERE id = ?`, ended},
+		{"deleting a live lease", `DELETE FROM lease WHERE id = ?`, holding},
+		{"reviving an ended lease", `UPDATE lease SET ended_at = NULL, end_reason = NULL WHERE id = ?`, ended},
+		{"extending an ended lease", `UPDATE lease SET expires_up_ms = expires_up_ms + 1 WHERE id = ?`, ended},
+		{"sending a holder back to the queue", `UPDATE lease SET state = 'waiting', admitted_at = NULL WHERE id = ?`, holding},
+	} {
+		if _, err := l.db.Exec(forbidden.statement, forbidden.id); err == nil {
+			t.Errorf("%s succeeded; the schema should refuse it", forbidden.what)
+		}
+	}
+}
+
+// blockLedger takes the database's write lock on a second connection and
+// returns a function that lets it go.
+func blockLedger(t *testing.T, l *Ledger) (unblock func()) {
+	t.Helper()
+	var path string
+	var seq int
+	if err := l.db.QueryRow("SELECT seq, file FROM pragma_database_list WHERE name = 'main'").Scan(&seq, &path); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	unblock = func() {
+		if !released {
+			released = true
+			tx.Rollback()
+			other.Close()
+		}
+	}
+	t.Cleanup(unblock)
+	return unblock
+}
+
+func TestABusyDatabaseIsRetriedWithDoublingPausesUntilTheExpiry(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	id := hold(t, l, "lab")
+	blockLedger(t, l)
+
+	// With the random draw pinned to one half, each pause is half its
+	// ceiling, which makes the ceilings visible.
+	l.rand = func() float64 { return 0.5 }
+	var pauses []time.Duration
+	l.sleep = func(d time.Duration) {
+		pauses = append(pauses, d)
+		clock.up += d
+	}
+	start := clock.up
+	deadline := start + leaseTTL - leaseRenewAfter
+
+	if _, _, err := l.Renew(id, deadline); err == nil {
+		t.Fatal("renewal succeeded while another connection held the database")
+	}
+	if clock.up > deadline {
+		t.Fatalf("the retries slept %v past the expiry", clock.up-deadline)
+	}
+	if len(pauses) < 10 {
+		t.Fatalf("only %d retries in %v", len(pauses), deadline-start)
+	}
+	ceiling := backoffStart
+	for i, pause := range pauses[:len(pauses)-1] { // the last pause is cut short
+		if pause != ceiling/2 {
+			t.Fatalf("pause %d = %v, want %v (half a ceiling of %v)", i, pause, ceiling/2, ceiling)
+		}
+		if ceiling *= 2; ceiling > backoffCap {
+			ceiling = backoffCap
+		}
+	}
+	if last := pauses[len(pauses)-1]; last > ceiling/2 {
+		t.Fatalf("the last pause was %v, longer than the %v before it", last, ceiling/2)
+	}
+	if got, want := clock.up, deadline-finalAttemptMargin; got != want {
+		t.Fatalf("the last attempt was made at %v, want %v: just inside the expiry", got-start, want-start)
+	}
+}
+
+func TestRetryPausesAreRandom(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	id := hold(t, l, "lab")
+	blockLedger(t, l)
+
+	draws := rand.New(rand.NewPCG(1, 2))
+	l.rand = draws.Float64
+	var pauses []time.Duration
+	l.sleep = func(d time.Duration) {
+		pauses = append(pauses, d)
+		clock.up += d
+	}
+	if _, _, err := l.Renew(id, clock.up+leaseTTL-leaseRenewAfter); err == nil {
+		t.Fatal("renewal succeeded while another connection held the database")
+	}
+
+	ceiling := backoffStart
+	distinct := map[time.Duration]bool{}
+	for i, pause := range pauses {
+		if pause < 0 || pause > ceiling {
+			t.Fatalf("pause %d = %v, outside [0, %v]", i, pause, ceiling)
+		}
+		distinct[pause] = true
+		if ceiling *= 2; ceiling > backoffCap {
+			ceiling = backoffCap
+		}
+	}
+	if len(distinct) < len(pauses)/2 {
+		t.Fatalf("%d pauses took only %d distinct values: %v", len(pauses), len(distinct), pauses)
+	}
+}
+
+func TestARetrySucceedsOnceTheDatabaseIsFree(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	id := hold(t, l, "lab")
+	unblock := blockLedger(t, l)
+
+	retries := 0
+	l.sleep = func(d time.Duration) {
+		clock.up += d
+		if retries++; retries == 3 {
+			unblock()
+		}
+	}
+	held, expires, err := l.Renew(id, clock.up+leaseTTL)
+	if err != nil || !held {
+		t.Fatalf("renewal after the database came free: held=%v err=%v", held, err)
+	}
+	// Expiries are kept in whole milliseconds.
+	if want := (clock.up + leaseTTL).Truncate(time.Millisecond); expires != want {
+		t.Fatalf("expiry = %v, want a full term from the successful attempt (%v)", expires, want)
+	}
+}
+
+func TestRegularIntervalsVaryWithinTheirJitter(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	low, high := leaseRenewAfter, leaseRenewAfter
+	for range 1000 {
+		d := l.jittered(leaseRenewAfter)
+		low, high = min(low, d), max(high, d)
+	}
+	spread := time.Duration(scheduleJitter * float64(leaseRenewAfter))
+	if low < leaseRenewAfter-spread || high > leaseRenewAfter+spread {
+		t.Fatalf("intervals ranged %v to %v, outside %v ± %v", low, high, leaseRenewAfter, spread)
+	}
+	if high-low < spread {
+		t.Fatalf("intervals ranged only %v to %v: no jitter to speak of", low, high)
+	}
+}
+
+// model is the ledger's rules written the plainest way: a list of rows
+// and loops over it. The ledger and the model are given the same sequence
+// of events and must agree after every one.
+type model struct {
+	clock *fakeClock
+	rows  []*modelLease
+}
+
+type modelLease struct {
+	id       int64
+	pool     string
+	priority int64
+	holding  bool
+	ended    bool
+	boot     string
+	queued   int64 // uptime, milliseconds
+	expires  int64
+}
+
+func (m *model) now() int64 { return m.clock.up.Milliseconds() }
+
+func (m *model) counts(r *modelLease) bool {
+	return !r.ended && r.boot == m.clock.boot && r.expires > m.now()
+}
+
+func (m *model) enqueue(pool string, priority int) int64 {
+	r := &modelLease{
+		id:       int64(len(m.rows) + 1),
+		pool:     pool,
+		priority: int64(priority),
+		boot:     m.clock.boot,
+		queued:   m.now(),
+		expires:  m.now() + leaseTTL.Milliseconds(),
+	}
+	m.rows = append(m.rows, r)
+	return r.id
+}
+
+func (m *model) holders(pool string) []int64 {
+	var ids []int64
+	for _, r := range m.rows {
+		if r.pool == pool && r.holding && m.counts(r) {
+			ids = append(ids, r.id)
+		}
+	}
+	return ids
+}
+
+func (m *model) queue(pool string) []int64 {
+	var waiting []*modelLease
+	for _, r := range m.rows {
+		if r.pool == pool && !r.holding && m.counts(r) {
+			waiting = append(waiting, r)
+		}
+	}
+	rank := func(r *modelLease) int64 {
+		return r.priority + (m.now()-r.queued)/agingInterval.Milliseconds()
+	}
+	sort.SliceStable(waiting, func(i, j int) bool { return rank(waiting[i]) > rank(waiting[j]) })
+	var ids []int64
+	for _, r := range waiting {
+		ids = append(ids, r.id)
+	}
+	return ids
+}
+
+func (m *model) tryAdmit(id int64, size int) Standing {
+	r := m.rows[id-1]
+	if !m.counts(r) {
+		return StandingLapsed
+	}
+	if r.holding {
+		return StandingHolding
+	}
+	free := size - len(m.holders(r.pool))
+	for place, waiter := range m.queue(r.pool) {
+		if place < free && waiter == id {
+			r.holding = true
+			r.expires = m.now() + leaseTTL.Milliseconds()
+			return StandingHolding
+		}
+	}
+	if r.expires-m.now() <= (leaseTTL - leaseRenewAfter).Milliseconds() {
+		r.expires = m.now() + leaseTTL.Milliseconds()
+	}
+	return StandingWaiting
+}
+
+func (m *model) renew(id int64) bool {
+	r := m.rows[id-1]
+	if !m.counts(r) {
+		return false
+	}
+	r.expires = m.now() + leaseTTL.Milliseconds()
+	return true
+}
+
+func (m *model) end(id int64) { m.rows[id-1].ended = true }
+
+// endedRows returns every ended lease as text, by id.
+func endedRows(t *testing.T, l *Ledger) map[int64]string {
+	t.Helper()
+	rows, err := l.db.Query(`
+		SELECT id, pool, priority, state, owner, pid, boot_id, queued_up_ms, expires_up_ms,
+		       queued_at, COALESCE(admitted_at, ''), ended_at, end_reason
+		FROM lease WHERE ended_at IS NOT NULL`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	ended := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		fields := make([]any, 13)
+		for i := range fields {
+			fields[i] = new(sql.RawBytes)
+		}
+		fields[0] = &id
+		if err := rows.Scan(fields...); err != nil {
+			t.Fatal(err)
+		}
+		var text []string
+		for _, f := range fields[1:] {
+			text = append(text, string(*f.(*sql.RawBytes)))
+		}
+		ended[id] = strings.Join(text, "|")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ended
+}
+
+const (
+	modelSeeds = 40
+	modelSteps = 300
+)
+
+func TestTheLedgerAgreesWithANaiveModel(t *testing.T) {
+	pools := map[string]int{"solo": 1, "duo": 2}
+	poolNames := []string{"duo", "solo"}
+
+	for seed := uint64(1); seed <= modelSeeds; seed++ {
+		t.Run(fmt.Sprint("seed ", seed), func(t *testing.T) {
+			draw := rand.New(rand.NewPCG(seed, 0))
+			clock := newFakeClock()
+			l := testLedger(t, clock)
+			m := &model{clock: clock}
+
+			lapsed := map[int64]bool{}      // leases seen not counting; they must never count again
+			everEnded := map[int64]string{} // ended rows as first seen; they must never change
+			var leases []int64              // every lease, ended or not
+			var history []string            // the events so far, for a failure report
+			fail := func(format string, args ...any) {
+				t.Helper()
+				t.Fatalf("%s\nafter:\n  %s", fmt.Sprintf(format, args...), strings.Join(history, "\n  "))
+			}
+
+			for step := range modelSteps {
+				switch op := draw.IntN(100); {
+				case op < 20 || len(leases) == 0:
+					pool, priority := poolNames[draw.IntN(len(poolNames))], draw.IntN(3)
+					history = append(history, fmt.Sprintf("enqueue %s priority %d", pool, priority))
+					got, want := enqueue(t, l, pool, priority), m.enqueue(pool, priority)
+					if got != want {
+						fail("new lease has id %d, model says %d", got, want)
+					}
+					leases = append(leases, got)
+				case op < 55:
+					id := leases[draw.IntN(len(leases))]
+					size := pools[m.rows[id-1].pool]
+					history = append(history, fmt.Sprintf("visit %d", id))
+					if got, want := visit(t, l, id, size), m.tryAdmit(id, size); got != want {
+						fail("visit by lease %d: standing %d, model says %d", id, got, want)
+					}
+				case op < 70:
+					id := leases[draw.IntN(len(leases))]
+					history = append(history, fmt.Sprintf("renew %d", id))
+					if got, want := renew(t, l, clock, id), m.renew(id); got != want {
+						fail("renewal of lease %d: held=%v, model says %v", id, got, want)
+					}
+				case op < 78:
+					id := leases[draw.IntN(len(leases))]
+					history = append(history, fmt.Sprintf("end %d", id))
+					if err := l.End(id); err != nil {
+						t.Fatal(err)
+					}
+					m.end(id)
+				case op < 96:
+					// Mostly short steps, sometimes most of a term.
+					d := time.Duration(draw.IntN(4000)) * time.Millisecond
+					if draw.IntN(4) == 0 {
+						d = time.Duration(draw.IntN(int(leaseTTL.Milliseconds()))) * time.Millisecond
+					}
+					history = append(history, fmt.Sprintf("%v passes", d))
+					clock.up += d
+					clock.wall = clock.wall.Add(d)
+				case op < 99:
+					history = append(history, "the machine sleeps for hours")
+					clock.wall = clock.wall.Add(time.Duration(1+draw.IntN(12)) * time.Hour)
+				default:
+					history = append(history, "the machine reboots")
+					clock.boot = fmt.Sprintf("boot-after-step-%d", step)
+					clock.up = time.Duration(draw.IntN(120)) * time.Second
+				}
+
+				counting := map[int64]bool{}
+				for _, pool := range poolNames {
+					gotHolders, err := l.Holders(pool)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gotQueue, err := l.Queue(pool)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if want := m.holders(pool); !slices.Equal(gotHolders, want) {
+						fail("pool %s is held by %v, model says %v", pool, gotHolders, want)
+					}
+					if want := m.queue(pool); !slices.Equal(gotQueue, want) {
+						fail("pool %s queue is %v, model says %v", pool, gotQueue, want)
+					}
+					// The properties themselves, checked without the model.
+					if len(gotHolders) > pools[pool] {
+						fail("pool %s of size %d has %d holders: %v", pool, pools[pool], len(gotHolders), gotHolders)
+					}
+					for _, id := range append(gotHolders, gotQueue...) {
+						counting[id] = true
+					}
+				}
+				for _, id := range leases {
+					if counting[id] && lapsed[id] {
+						fail("lease %d counts again after it had stopped counting", id)
+					}
+					if !counting[id] {
+						lapsed[id] = true
+					}
+				}
+
+				var total int
+				if err := l.db.QueryRow("SELECT COUNT(id) FROM lease").Scan(&total); err != nil {
+					t.Fatal(err)
+				}
+				if total != len(leases) {
+					fail("the ledger has %d rows after %d leases were taken", total, len(leases))
+				}
+				for id, row := range endedRows(t, l) {
+					if first, seen := everEnded[id]; seen && first != row {
+						fail("ended lease %d changed:\n  was %s\n  now %s", id, first, row)
+					}
+					everEnded[id] = row
+				}
+			}
+		})
+	}
+}

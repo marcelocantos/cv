@@ -5,6 +5,7 @@ package cv
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,8 +35,10 @@ type Executor struct {
 	outputMu sync.Mutex              // serializes buffered output flushes
 	cache    *HashCache              // file content hash cache
 
+	priority  int // standing of this run's pool requests; higher goes first
 	poolOnce  sync.Once
 	poolSizes map[string]int // machine-wide pool sizes, read on first use
+	ledger    *Ledger        // the machine's ledger, opened on first use
 	poolErr   error
 
 	checkpointMu      sync.Mutex
@@ -65,6 +68,7 @@ type ExecutorArgs struct {
 	Verify       bool   // --verify: error on undeclared in-graph reads
 	Jobs         int    // 0 = unlimited, -1 = NumCPU
 	ConfigSuffix string // partitions depfile/state paths
+	Priority     int    // standing in pool queues; higher is admitted first
 }
 
 // NewExecutor constructs an Executor. Pass nil for args to take all
@@ -94,6 +98,7 @@ func NewExecutor(graph *Graph, state *BuildState, vars *Vars, args *ExecutorArgs
 		jobs:         jobs,
 		verify:       args.Verify,
 		configSuffix: args.ConfigSuffix,
+		priority:     args.Priority,
 		building:     make(map[string]*buildResult),
 		sem:          sem,
 		cache:        NewHashCache(),
@@ -196,12 +201,12 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 
 	// Take the rule's pool slot before a -j slot: a recipe waiting for a
 	// shared resource must not also hold up unrelated recipes.
+	var lease *Lease
 	if rule.pool != "" && !e.dryRun {
-		release, err := e.acquirePool(rule)
-		if err != nil {
+		var err error
+		if lease, err = e.acquirePool(rule); err != nil {
 			return err
 		}
-		defer release()
 	}
 
 	// Acquire semaphore slot to limit concurrent recipes
@@ -210,12 +215,29 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		defer func() { <-e.sem }()
 	}
 
-	return e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered)
+	err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered)
+	if lease == nil {
+		return err
+	}
+	// A lease lost while the recipe ran means the pool may have admitted
+	// someone else alongside it. The recipe's result cannot be trusted as
+	// the work of a sole holder, so the rule fails whatever the recipe
+	// reported.
+	select {
+	case <-lease.Lost():
+		err = errors.Join(fmt.Errorf("%q lost its lease on pool %q while its recipe ran", rule.target, rule.pool), err)
+	default:
+	}
+	return errors.Join(err, lease.Release())
 }
 
 // acquirePool takes a slot in the rule's pool, waiting for one if need be.
-func (e *Executor) acquirePool(rule *resolvedRule) (release func(), err error) {
-	e.poolOnce.Do(func() { e.poolSizes, e.poolErr = LoadPoolSizes() })
+func (e *Executor) acquirePool(rule *resolvedRule) (*Lease, error) {
+	e.poolOnce.Do(func() {
+		if e.poolSizes, e.poolErr = LoadPoolSizes(); e.poolErr == nil {
+			e.ledger, e.poolErr = OpenLedger("")
+		}
+	})
 	if e.poolErr != nil {
 		return nil, e.poolErr
 	}
@@ -223,10 +245,22 @@ func (e *Executor) acquirePool(rule *resolvedRule) (release func(), err error) {
 	if !ok {
 		size = defaultPoolSize
 	}
-	return acquirePoolSlot(rule.pool, size, func() {
-		e.outputMu.Lock()
-		fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", rule.target, rule.pool)
-		e.outputMu.Unlock()
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	return e.ledger.Acquire(&AcquireArgs{
+		LeaseRequest: LeaseRequest{
+			Pool:     rule.pool,
+			Priority: e.priority,
+			Owner:    fmt.Sprintf("%s in %s", rule.target, dir),
+		},
+		Size: size,
+		Waiting: func() {
+			e.outputMu.Lock()
+			fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", rule.target, rule.pool)
+			e.outputMu.Unlock()
+		},
 	})
 }
 

@@ -10,6 +10,7 @@ _cv() {
         '-B[unconditional rebuild]'
         '-n[dry run]'
         '-j[parallel jobs]:jobs:'
+        '--priority[standing in pool queues; higher is admitted first]:priority:'
         '(-d --detach)'{-d,--detach}'[run as a detached job and print its id]'
         '--status[list detached jobs]'
         '--log[print a detached job log]:job id:'

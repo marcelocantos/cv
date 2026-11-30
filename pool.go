@@ -7,9 +7,9 @@
 // `-j` bounds one cv process. A device lab, a licence seat or a database
 // is shared by all of them, so a rule names the resource with
 // `[pool: <name>]` and cv takes one of the pool's slots before running the
-// recipe. A slot is a file under PoolsHome, and holding it is holding a
-// file lock on it, so a slot is released when its recipe ends or when the
-// cv process holding it dies, however it dies. As with detached jobs,
+// recipe. A slot is a lease in the machine's ledger (ledger.go): the cv
+// process holding it renews it while the recipe runs, and a process that
+// dies stops being counted when its lease runs out. As with detached jobs,
 // there is no daemon keeping count.
 
 package cv
@@ -31,7 +31,8 @@ const (
 	// being configured first, and the unconfigured case errs towards safety.
 	defaultPoolSize = 1
 
-	// How often a recipe waiting for a slot looks again.
+	// How often a recipe waiting for a slot looks again, give or take
+	// scheduleJitter.
 	poolPollInterval = 200 * time.Millisecond
 
 	poolsFileName = "pools.yaml"
@@ -40,7 +41,8 @@ const (
 var poolNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
 // validPoolName reports whether name can be a pool. The name becomes a
-// directory name, so it must not be able to leave PoolsHome.
+// path component for anything that keys state by pool, so it must not be
+// able to name another directory.
 func validPoolName(name string) bool {
 	return poolNameRE.MatchString(name)
 }
@@ -60,16 +62,6 @@ func PoolsFile() (string, error) {
 		return "", fmt.Errorf("locating pools file: %w", err)
 	}
 	return filepath.Join(home, ".config", "cv", poolsFileName), nil
-}
-
-// PoolsHome returns the directory holding one subdirectory of slot files
-// per pool. It sits beside JobsHome.
-func PoolsHome() (string, error) {
-	jobs, err := JobsHome()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(filepath.Dir(jobs), "pools"), nil
 }
 
 // LoadPoolSizes reads the pools file. A missing file is an empty map. The
@@ -117,45 +109,4 @@ func LoadPoolSizes() (map[string]int, error) {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 	return sizes, nil
-}
-
-// acquirePoolSlot blocks until one of the pool's size slots is free, takes
-// it, and returns a function that gives it back. waiting is called once,
-// and only if no slot was free on the first look.
-func acquirePoolSlot(name string, size int, waiting func()) (release func(), err error) {
-	home, err := PoolsHome()
-	if err != nil {
-		return nil, err
-	}
-	dir := filepath.Join(home, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("pool %q: %w", name, err)
-	}
-
-	for announced := false; ; {
-		for slot := 0; slot < size; slot++ {
-			// Each attempt opens the slot file afresh: the lock belongs
-			// to the open file, so two recipes in one cv process exclude
-			// each other exactly as two cv processes do. Go opens files
-			// close-on-exec, so the recipe does not inherit the lock.
-			f, err := os.OpenFile(filepath.Join(dir, strconv.Itoa(slot)), os.O_CREATE|os.O_RDWR, 0o644)
-			if err != nil {
-				return nil, fmt.Errorf("pool %q: %w", name, err)
-			}
-			held, err := tryLockFile(f)
-			if err != nil {
-				f.Close()
-				return nil, fmt.Errorf("pool %q: %w", name, err)
-			}
-			if held {
-				return func() { f.Close() }, nil
-			}
-			f.Close()
-		}
-		if !announced {
-			announced = true
-			waiting()
-		}
-		time.Sleep(poolPollInterval)
-	}
 }

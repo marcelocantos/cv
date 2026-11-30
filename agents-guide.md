@@ -259,7 +259,10 @@ lab, licence seat, database, port):
 
 Sizes come from `~/.config/cv/pools.yaml` (`lab: 1`, one per line); an
 unlisted pool has size 1. The limit holds across separate cv runs and
-detached jobs, and a slot is freed if its cv process dies.
+detached jobs. A slot is a 30-second lease that cv renews while the recipe
+runs, so the slot of a cv process that dies is free within 30 seconds.
+Waiting recipes are admitted highest `-priority N` first (default 0), then
+in order of arrival; waiting a minute is worth one level of priority.
 
 ## Configs
 

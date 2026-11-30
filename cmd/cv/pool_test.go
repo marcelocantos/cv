@@ -11,6 +11,16 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+)
+
+// The ledger's timing as a user of the binary sees it (ledger.go):
+// a lease runs for leaseTerm and its owner renews it leaseRenewal after
+// each success. leaseTermSlack allows for polling and process start-up.
+const (
+	leaseTerm      = 30 * time.Second
+	leaseRenewal   = 10 * time.Second
+	leaseTermSlack = 3 * time.Second
 )
 
 // machine stands in for one user's machine: the state and config that
@@ -156,6 +166,10 @@ func TestPoolSizeComesFromTheMachineFile(t *testing.T) {
 }
 
 func TestPoolSlotIsFreedWhenItsHolderIsKilled(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for a lease to run out")
+	}
+	t.Parallel()
 	m := newMachine(t)
 	holder := m.project(`
 !hold [pool: lab]:
@@ -201,8 +215,15 @@ func TestPoolSlotIsFreedWhenItsHolderIsKilled(t *testing.T) {
 		t.Fatal(err)
 	}
 	syscall.Kill(-pid, syscall.SIGKILL)
+	killed := time.Now()
 
-	waitFor(t, "the waiting node to get the freed slot", func() bool { return m.exists("used") })
+	// Nothing tells the ledger that the holder died. Its lease stops
+	// counting when the term it last renewed runs out, so the slot frees
+	// within one term and not before the renewal it had already made.
+	waitForWithin(t, leaseTerm+leaseTermSlack, "the waiting node to get the freed slot", func() bool { return m.exists("used") })
+	if freed := time.Since(killed); freed < leaseTerm-leaseRenewal-leaseTermSlack {
+		t.Fatalf("the slot was freed %v after the kill, sooner than a lease could have run out", freed)
+	}
 }
 
 func TestInvalidPoolNameIsRejected(t *testing.T) {

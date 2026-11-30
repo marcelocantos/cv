@@ -38,6 +38,7 @@ func realMain() int {
 		why         = flag.Bool("why", false, "explain why targets are stale")
 		graph       = flag.Bool("graph", false, "print dependency subgraph")
 		showState   = flag.Bool("state", false, "show build database entries")
+		priority    = flag.Int("priority", 0, "standing in pool queues: a waiting recipe of higher `N` is admitted first")
 		verify      = flag.Bool("verify", false, "error on undeclared reads of in-graph targets (DESIGN.md §11)")
 		complete    = flag.Bool("complete", false, "output completions (targets and configs)")
 		agentsGuide = flag.Bool("help-agent", false, "print the cv agents guide")
@@ -125,7 +126,7 @@ func realMain() int {
 		return 0
 	}
 
-	if err := run(*file, *verbose, *force, *dryRun, *jobs, *why, *graph, *showState, *complete, *verify, args); err != nil {
+	if err := run(*file, *verbose, *force, *dryRun, *jobs, *priority, *why, *graph, *showState, *complete, *verify, args); err != nil {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 		return 1
 	}
@@ -262,7 +263,7 @@ func manageJobs(status bool, logID, followID, waitID, cancelID string, resume, c
 	return 0, nil
 }
 
-func run(file string, verbose, force, dryRun bool, jobs int, why, graph, showState, complete, verify bool, args []string) error {
+func run(file string, verbose, force, dryRun bool, jobs, priority int, why, graph, showState, complete, verify bool, args []string) error {
 	// Process command-line arguments: targets, configs, and variable overrides
 	vars := cv.NewVars()
 	var buildTargets []string
@@ -392,6 +393,7 @@ func run(file string, verbose, force, dryRun bool, jobs int, why, graph, showSta
 		Verify:       verify,
 		Jobs:         jobs,
 		ConfigSuffix: configSuffix,
+		Priority:     priority,
 	})
 
 	// Build config requires targets first, then the main targets.

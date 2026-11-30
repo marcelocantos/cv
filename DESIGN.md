@@ -795,11 +795,36 @@ A pool the file does not mention has size 1. A cvfile can therefore name
 a resource without every machine being configured first, and the
 unconfigured case is the safe one.
 
-A slot is a file lock under `~/.local/state/cv/pools/<name>/`, so there
-is no daemon and nothing to clean up: the kernel frees a slot when its
-recipe ends or when the cv process holding it dies. A recipe waiting for
-a slot says so (`cv: "device-test" is waiting for pool "lab"`), does not
-occupy a `-j` slot while it waits, and is served in no particular order.
+A slot is a lease: a row in the machine's ledger, a SQLite database at
+`~/.local/state/cv/ledger.db`. A lease is valid for 30 seconds. The cv
+process that holds one renews it while its recipe runs: it starts trying
+10 seconds after each renewal, and retries a busy database with random
+pauses under a doubling ceiling, never past the expiry. A lease whose
+expiry has passed has lapsed for good. It cannot be renewed, because
+another process may already have counted its slot as free. So there is
+still no daemon and nothing to clean up: a cv process that dies stops
+renewing, and its slot is free within 30 seconds.
+
+Taking a slot is one write transaction, and SQLite runs those one at a
+time, so two processes cannot both take the last slot. Expiry is measured
+on the clock that stops while the machine sleeps, so closing the lid
+lapses nothing. A reboot lapses everything.
+
+A recipe waiting for a slot says so (`cv: "device-test" is waiting for
+pool "lab"`) and does not occupy a `-j` slot while it waits. It holds a
+lease of its own as a waiter, so a waiter that dies stops blocking the
+queue. Waiters are admitted highest `--priority` first, and in order of
+arrival among equals. A waiter gains one level of priority for each
+minute it waits, so low-priority work is not held out for ever.
+
+Rows are never deleted. A lease that ends is marked `released` or
+`lapsed`, and the table is the history of what held each pool, and when.
+The schema itself refuses a delete, and any change to an ended lease.
+
+A cv process that loses a lease it holds, because it was stopped for
+longer than a lease lasts, fails the rule when the recipe ends. It does
+not yet stop the recipe.
+
 The pool is not part of a rule's identity: changing or removing the
 annotation does not make its target stale.
 
@@ -818,6 +843,7 @@ cv [flags] [target...] [var=value...]
 | `-v` | Verbose — print recipe commands |
 | `-n` | Dry run — print what would be built |
 | `-B` | Unconditional rebuild (ignore build database) |
+| `--priority N` | Standing in pool queues: higher is admitted first (default 0) |
 
 Targets and variable assignments can be intermixed:
 

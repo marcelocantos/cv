@@ -174,6 +174,7 @@ for the rationale and prior art.
 | `--graph` | Print dependency subgraph |
 | `--state` | Show build database entries |
 | `--verify` | Error on undeclared reads of in-graph targets (DESIGN.md §11) |
+| `--priority N` | Standing in `[pool:]` queues: higher is admitted first |
 | `-d`, `--detach` | Run as a job that outlives the calling session; prints a job id |
 | `--status`, `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Inspect and control detached jobs |
 | `--resume [ID...]` | Restart interrupted jobs; finished rules are skipped |
