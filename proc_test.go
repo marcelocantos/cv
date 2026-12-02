@@ -56,8 +56,12 @@ func TestVerifiedKillKillsMatchingProcessGroup(t *testing.T) {
 		t.Fatalf("killVerifiedProcessGroup: %v", err)
 	}
 	_ = cmd.Wait()
-	if syscall.Kill(childPID, 0) == nil {
-		t.Fatalf("child pid %d survived killVerifiedProcessGroup", childPID)
+	reapDeadline := time.Now().Add(2 * time.Second)
+	for syscall.Kill(childPID, 0) == nil {
+		if time.Now().After(reapDeadline) {
+			t.Fatalf("child pid %d survived killVerifiedProcessGroup", childPID)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -164,7 +168,7 @@ func TestLosingLeaseStopsRecipeImmediately(t *testing.T) {
 	started := filepath.Join(dir, "started")
 	done := make(chan error, 1)
 	go func() {
-		done <- runLeasedRecipe("touch "+started+"\nsleep 60", &out, &errBuf, os.Environ(), lease, token)
+		done <- runLeasedRecipe("touch "+started+"\nsleep 60", &out, &errBuf, os.Environ(), lease, nil, token)
 	}()
 
 	waitStart := time.Now().Add(5 * time.Second)

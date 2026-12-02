@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -68,9 +69,17 @@ const (
 	// low-priority waiter out for ever.
 	agingInterval = time.Minute
 
-	ledgerFileName      = "ledger.db"
-	ledgerDriver        = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion = 3
+	ledgerFileName       = "ledger.db"
+	ledgerDriver         = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
+	ledgerSchemaVersion  = 4
+	preemptCheckInterval = 500 * time.Millisecond
+)
+
+// Preemption policies declared on rules via `[preempt: kill | pause | never]`.
+const (
+	PreemptNever = "never"
+	PreemptKill  = "kill"
+	PreemptPause = "pause"
 )
 
 // errPoolBusy is returned by ClaimImmediate when the pool is already held.
@@ -102,9 +111,11 @@ CREATE TABLE lease (
     owner         TEXT    NOT NULL,
     pid           INTEGER NOT NULL,
     pgid          INTEGER NOT NULL DEFAULT 0,
-    token         TEXT    NOT NULL DEFAULT '',
-    job_id        TEXT    NOT NULL DEFAULT '',
-    boot_id       TEXT    NOT NULL CHECK (boot_id <> ''),
+    token          TEXT    NOT NULL DEFAULT '',
+    job_id         TEXT    NOT NULL DEFAULT '',
+    preempt        TEXT    NOT NULL DEFAULT 'never' CHECK (preempt IN ('never', 'kill', 'pause')),
+    preempt_action TEXT    NOT NULL DEFAULT '' CHECK (preempt_action IN ('', 'kill', 'pause')),
+    boot_id        TEXT    NOT NULL CHECK (boot_id <> ''),
     queued_up_ms  INTEGER NOT NULL,
     expires_up_ms INTEGER NOT NULL,
     queued_at     TEXT    NOT NULL,
@@ -172,6 +183,11 @@ CREATE TABLE job_notify (
 
 const ledgerMigrateV2ToV3 = `
 ALTER TABLE lease ADD COLUMN job_id TEXT NOT NULL DEFAULT '';
+`
+
+const ledgerMigrateV3ToV4 = `
+ALTER TABLE lease ADD COLUMN preempt TEXT NOT NULL DEFAULT 'never' CHECK (preempt IN ('never', 'kill', 'pause'));
+ALTER TABLE lease ADD COLUMN preempt_action TEXT NOT NULL DEFAULT '' CHECK (preempt_action IN ('', 'kill', 'pause'));
 `
 
 // machineClock is what the ledger needs to know about time on this
@@ -281,6 +297,11 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 					return err
 				}
 			}
+			if version < 4 {
+				if _, err := tx.Exec(ledgerMigrateV3ToV4); err != nil {
+					return err
+				}
+			}
 		}
 		// PRAGMA takes no bound parameters; the value is a constant.
 		_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", ledgerSchemaVersion))
@@ -382,6 +403,16 @@ type LeaseRequest struct {
 	Owner    string // who is asking, for people reading the ledger
 	Token    string // UUID identifying the process/recipe holding this lease
 	JobID    string // detached job id owning this pool request, if any
+	Preempt  string // PreemptNever (default), PreemptKill, or PreemptPause
+}
+
+func normalizePreempt(p string) string {
+	switch p {
+	case PreemptKill, PreemptPause:
+		return p
+	default:
+		return PreemptNever
+	}
 }
 
 // HolderInfo identifies a lease's holding process group.
@@ -400,9 +431,9 @@ func (l *Ledger) Enqueue(req *LeaseRequest) (int64, error) {
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		now := l.uptimeMS()
 		res, err := tx.Exec(`
-			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, boot_id, queued_up_ms, expires_up_ms, queued_at)
-			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, req.JobID, l.clock.BootID(),
+			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, preempt, boot_id, queued_up_ms, expires_up_ms, queued_at)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, req.JobID, normalizePreempt(req.Preempt), l.clock.BootID(),
 			now, now+leaseTTL.Milliseconds(), l.wallText())
 		if err != nil {
 			return err
@@ -511,9 +542,9 @@ func (l *Ledger) tryAdmit(id int64, size int) (Standing, []HolderInfo, error) {
 		boot := l.clock.BootID()
 
 		var pool, state string
-		var expires int64
-		err := tx.QueryRow(`SELECT pool, state, expires_up_ms FROM lease WHERE id = ? AND `+leaseCounts,
-			id, boot, now).Scan(&pool, &state, &expires)
+		var priority, queuedUp, expires int64
+		err := tx.QueryRow(`SELECT pool, state, priority, queued_up_ms, expires_up_ms FROM lease WHERE id = ? AND `+leaseCounts,
+			id, boot, now).Scan(&pool, &state, &priority, &queuedUp, &expires)
 		if errors.Is(err, sql.ErrNoRows) {
 			standing = StandingLapsed
 			return nil
@@ -578,6 +609,37 @@ func (l *Ledger) tryAdmit(id int64, size int) (Standing, []HolderInfo, error) {
 					leaseHolding, wall, now+leaseTTL.Milliseconds(), id)
 				standing = StandingHolding
 				return err
+			}
+		} else {
+			// Pool is full: if this waiter is at the head of the queue,
+			// request preemption of one lower-priority [preempt: kill]
+			// holder (unless one is already tagged to yield).
+			queue, err := queueOrder(tx, pool, boot, now)
+			if err != nil {
+				return err
+			}
+			if len(queue) > 0 && queue[0] == id {
+				var alreadyTagged int
+				if err := tx.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ? AND state = ? AND preempt_action = 'kill' AND `+leaseCounts,
+					pool, leaseHolding, boot, now).Scan(&alreadyTagged); err != nil {
+					return err
+				}
+				if alreadyTagged == 0 {
+					waiterRank := priority + (now-queuedUp)/agingInterval.Milliseconds()
+					var victimID int64
+					err := tx.QueryRow(`
+						SELECT id FROM lease
+						WHERE pool = ? AND state = ? AND preempt = 'kill' AND preempt_action = '' AND priority < ? AND `+leaseCounts+`
+						ORDER BY priority ASC, id DESC LIMIT 1`,
+						pool, leaseHolding, waiterRank, boot, now).Scan(&victimID)
+					if err == nil {
+						if _, err := tx.Exec(`UPDATE lease SET preempt_action = 'kill' WHERE id = ? AND ended_at IS NULL`, victimID); err != nil {
+							return err
+						}
+					} else if !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+				}
 			}
 		}
 
@@ -776,15 +838,33 @@ func (l *Ledger) Queue(pool string) ([]int64, error) {
 type Lease struct {
 	ledger      *Ledger
 	id          int64
-	lost        chan struct{} // closed if the lease lapsed while held
+	preempt     string
+	lost        chan struct{} // closed if the lease lapsed or was revoked while held
 	stop        chan struct{} // closed by Release
 	kept        chan struct{} // closed when the renewing goroutine has ended
+	revoked     atomic.Bool   // true when lost was triggered by a higher-priority preemption
+	pauseMu     sync.Mutex
+	onPause     func()
+	onResume    func()
 	releaseOnce sync.Once
 	releaseErr  error
 }
 
 // ID returns the ledger row id of this lease.
 func (h *Lease) ID() int64 { return h.id }
+
+// WasRevoked reports whether this lease was preempted (tagged for kill by
+// higher-priority work) rather than lapsing on its own.
+func (h *Lease) WasRevoked() bool { return h.revoked.Load() }
+
+// SetPauseCallbacks registers functions called when a [preempt: pause]
+// lease is paused for higher-priority CPU work and resumed afterward.
+func (h *Lease) SetPauseCallbacks(onPause, onResume func()) {
+	h.pauseMu.Lock()
+	h.onPause = onPause
+	h.onResume = onResume
+	h.pauseMu.Unlock()
+}
 
 // SetProcess records the process id and process group id holding this
 // lease.
@@ -844,11 +924,12 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 		switch standing {
 		case StandingHolding:
 			lease := &Lease{
-				ledger: l,
-				id:     id,
-				lost:   make(chan struct{}),
-				stop:   make(chan struct{}),
-				kept:   make(chan struct{}),
+				ledger:  l,
+				id:      id,
+				preempt: normalizePreempt(args.Preempt),
+				lost:    make(chan struct{}),
+				stop:    make(chan struct{}),
+				kept:    make(chan struct{}),
 			}
 			// TryAdmit set the expiry a full term from a moment ago;
 			// taking it from now errs towards a late deadline by less
@@ -883,29 +964,126 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 	}
 }
 
-// keep renews the lease until it is released or lost.
+// keep renews the lease until it is released, lapsed, or preempted.
 func (h *Lease) keep(expires time.Duration) {
 	defer close(h.kept)
+	var preemptTick *time.Ticker
+	var preemptCh <-chan time.Time
+	if h.preempt != "" && h.preempt != PreemptNever {
+		preemptTick = time.NewTicker(preemptCheckInterval)
+		defer preemptTick.Stop()
+		preemptCh = preemptTick.C
+	}
+	paused := false
+	checkPreempt := func() bool {
+		if h.preempt == "" || h.preempt == PreemptNever {
+			return false
+		}
+		action, resumeOK, err := h.ledger.pollPreemptAction(h.id, paused)
+		if err != nil {
+			return false
+		}
+		switch action {
+		case PreemptKill:
+			h.revoked.Store(true)
+			close(h.lost)
+			return true
+		case PreemptPause:
+			if !paused {
+				paused = true
+				h.pauseMu.Lock()
+				fn := h.onPause
+				h.pauseMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+			} else if resumeOK {
+				paused = false
+				h.pauseMu.Lock()
+				fn := h.onResume
+				h.pauseMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+			}
+		default:
+			if paused {
+				paused = false
+				h.pauseMu.Lock()
+				fn := h.onResume
+				h.pauseMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+			}
+		}
+		return false
+	}
+
+	due := time.NewTimer(h.ledger.jittered(leaseRenewAfter))
+	defer due.Stop()
 	for {
-		due := time.NewTimer(h.ledger.jittered(leaseRenewAfter))
 		select {
 		case <-h.stop:
-			due.Stop()
 			return
+		case <-preemptCh:
+			if checkPreempt() {
+				return
+			}
 		case <-due.C:
+			held, next, err := h.ledger.Renew(h.id, expires)
+			if err != nil || !held {
+				close(h.lost)
+				return
+			}
+			expires = next
+			if checkPreempt() {
+				return
+			}
+			due.Reset(h.ledger.jittered(leaseRenewAfter))
 		}
-		held, next, err := h.ledger.Renew(h.id, expires)
-		if err != nil || !held {
-			close(h.lost)
-			return
-		}
-		expires = next
 	}
 }
 
-// Lost is closed if the lease lapsed while this process held it: the
-// process went too long without renewing, and the slot may now be someone
-// else's.
+// pollPreemptAction checks whether higher-priority work has tagged lease
+// id for kill or pause, and if currently paused, whether it is safe to
+// resume (no higher-priority waiter remains queued on the same pool).
+func (l *Ledger) pollPreemptAction(id int64, currentlyPaused bool) (action string, resumeOK bool, err error) {
+	err = l.write(l.patience(), func(tx *sql.Tx) error {
+		now := l.uptimeMS()
+		boot := l.clock.BootID()
+		var pool string
+		var priority int64
+		err := tx.QueryRow(`SELECT pool, priority, preempt_action FROM lease WHERE id = ? AND `+leaseCounts,
+			id, boot, now).Scan(&pool, &priority, &action)
+		if errors.Is(err, sql.ErrNoRows) {
+			action = ""
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if currentlyPaused && action == PreemptPause {
+			// Check whether any higher-priority waiter is still waiting on this pool.
+			var higher int
+			if err := tx.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ? AND state = ? AND priority > ? AND `+leaseCounts,
+				pool, leaseWaiting, priority, boot, now).Scan(&higher); err != nil {
+				return err
+			}
+			if higher == 0 {
+				if _, err := tx.Exec(`UPDATE lease SET preempt_action = '' WHERE id = ? AND ended_at IS NULL`, id); err != nil {
+					return err
+				}
+				resumeOK = true
+			}
+		}
+		return nil
+	})
+	return action, resumeOK, err
+}
+
+// Lost is closed if the lease lapsed or was revoked while this process
+// held it.
 func (h *Lease) Lost() <-chan struct{} { return h.lost }
 
 // Release gives the slot back. Safe to call more than once.
@@ -913,7 +1091,11 @@ func (h *Lease) Release() error {
 	h.releaseOnce.Do(func() {
 		close(h.stop)
 		<-h.kept
-		h.releaseErr = h.ledger.End(h.id)
+		if h.revoked.Load() {
+			h.releaseErr = h.ledger.Revoke(h.id)
+		} else {
+			h.releaseErr = h.ledger.End(h.id)
+		}
 	})
 	return h.releaseErr
 }
@@ -1069,27 +1251,29 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 		reading, _ := args.Source.Read()
 		fits := true
 		reason := ""
+		cpuOnlyShort := false
 		if !reading.Available {
 			if !announcedUnavail && args.Unavailable != nil {
 				announcedUnavail = true
 				args.Unavailable(args.Source.Endpoint())
 			}
 		} else {
-			fits, reason = reading.Fits(args.Needs)
+			fits, reason, cpuOnlyShort = reading.fitsDetail(args.Needs)
 		}
 
-		standing, err := l.tryAdmitCapacity(id, fits)
+		standing, err := l.tryAdmitCapacity(id, fits, cpuOnlyShort)
 		if err != nil {
 			return nil, err
 		}
 		switch standing {
 		case StandingHolding:
 			lease := &Lease{
-				ledger: l,
-				id:     id,
-				lost:   make(chan struct{}),
-				stop:   make(chan struct{}),
-				kept:   make(chan struct{}),
+				ledger:  l,
+				id:      id,
+				preempt: normalizePreempt(args.Preempt),
+				lost:    make(chan struct{}),
+				stop:    make(chan struct{}),
+				kept:    make(chan struct{}),
 			}
 			go lease.keep(l.clock.Uptime() + leaseTTL)
 			return lease, nil
@@ -1113,16 +1297,16 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 	}
 }
 
-func (l *Ledger) tryAdmitCapacity(id int64, fits bool) (Standing, error) {
+func (l *Ledger) tryAdmitCapacity(id int64, fits, cpuOnlyShort bool) (Standing, error) {
 	var standing Standing
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		now := l.uptimeMS()
 		boot := l.clock.BootID()
 
 		var state string
-		var expires int64
-		err := tx.QueryRow(`SELECT state, expires_up_ms FROM lease WHERE id = ? AND `+leaseCounts,
-			id, boot, now).Scan(&state, &expires)
+		var priority, queuedUp, expires int64
+		err := tx.QueryRow(`SELECT state, priority, queued_up_ms, expires_up_ms FROM lease WHERE id = ? AND `+leaseCounts,
+			id, boot, now).Scan(&state, &priority, &queuedUp, &expires)
 		if errors.Is(err, sql.ErrNoRows) {
 			standing = StandingLapsed
 			return nil
@@ -1135,16 +1319,49 @@ func (l *Ledger) tryAdmitCapacity(id int64, fits bool) (Standing, error) {
 			return nil
 		}
 
-		if fits {
-			queue, err := queueOrder(tx, capacityPoolName, boot, now)
-			if err != nil {
+		queue, err := queueOrder(tx, capacityPoolName, boot, now)
+		if err != nil {
+			return err
+		}
+		atHead := len(queue) > 0 && queue[0] == id
+		if fits && atHead {
+			_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ? WHERE id = ?`,
+				leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), id)
+			standing = StandingHolding
+			return err
+		}
+		if !fits && atHead {
+			waiterRank := priority + (now-queuedUp)/agingInterval.Milliseconds()
+			if cpuOnlyShort {
+				// Pause is offered only when CPU is the short resource.
+				if _, err := tx.Exec(`
+					UPDATE lease SET preempt_action = 'pause'
+					WHERE pool = ? AND state = ? AND preempt = 'pause' AND preempt_action = '' AND priority < ? AND `+leaseCounts,
+					capacityPoolName, leaseHolding, waiterRank, boot, now); err != nil {
+					return err
+				}
+			}
+			// If memory/disk is short (or no pauseable holder exists),
+			// tag one lower-priority [preempt: kill] holder to yield.
+			var alreadyKilling int
+			if err := tx.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ? AND state = ? AND preempt_action = 'kill' AND `+leaseCounts,
+				capacityPoolName, leaseHolding, boot, now).Scan(&alreadyKilling); err != nil {
 				return err
 			}
-			if len(queue) > 0 && queue[0] == id {
-				_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ? WHERE id = ?`,
-					leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), id)
-				standing = StandingHolding
-				return err
+			if alreadyKilling == 0 {
+				var victimID int64
+				err := tx.QueryRow(`
+					SELECT id FROM lease
+					WHERE pool = ? AND state = ? AND preempt = 'kill' AND preempt_action = '' AND priority < ? AND `+leaseCounts+`
+					ORDER BY priority ASC, id DESC LIMIT 1`,
+					capacityPoolName, leaseHolding, waiterRank, boot, now).Scan(&victimID)
+				if err == nil {
+					if _, err := tx.Exec(`UPDATE lease SET preempt_action = 'kill' WHERE id = ? AND ended_at IS NULL`, victimID); err != nil {
+						return err
+					}
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
 			}
 		}
 

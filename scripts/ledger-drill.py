@@ -19,6 +19,7 @@ Each fault is tagged with the property it breaks:
   P7  retries pause at random under a doubling ceiling, never past expiry
   P8  lapsed exclusive holders are killed, and reused PIDs are never killed
   P9  a detached job releases its lease immediately on exit
+  P10 a higher-priority waiter preempts a [preempt: kill] holder
 
 Usage: ledger-drill.py <repository root>
 Exit status: 0 if every fault was caught, 1 if one was missed, 2 if a
@@ -34,6 +35,7 @@ wt = sys.argv[1]
 UNIT = ["go", "test", ".", "-count=1"]
 BIN_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "Pool|Priority|Waiters|Load"]
 BIN_JOB_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestJobLeaseIsReleasedImmediatelyOnExitAndUsesNoFlockFile"]
+BIN_PREEMPT_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestPreemptKillYieldsPoolToHigherPriorityAndRequeues"]
 def bin_slow(name): return ["go", "test", "./cmd/cv", "-count=1", "-run", name]
 
 # (property, fault, [(relpath, old, new)], [commands])
@@ -86,8 +88,11 @@ FAULTS = [
   [("proc_unix.go", "\tif !pgidHasToken(pgid, token) {\n\t\treturn nil\n\t}\n\tif err := signalGroup(pgid, syscall.SIGTERM)",
     "\tif pgid <= 1 {\n\t\treturn nil\n\t}\n\tif err := signalGroup(pgid, syscall.SIGTERM)")], [UNIT]),
  ("P9", "detached job fails to release its lease on exit",
-  [("job.go", "\t\tif lease != nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\tledger.DeliverJobNotice(jobID)",
-    "\t\tif lease == nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\tledger.DeliverJobNotice(jobID)")], [BIN_JOB_FAST]),
+  [("job.go", "\t\tif lease != nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\t// When cancelled",
+    "\t\tif lease == nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\t// When cancelled")], [BIN_JOB_FAST]),
+ ("P10", "higher-priority waiter does not preempt [preempt: kill] holder",
+  [("ledger.go", "WHERE pool = ? AND state = ? AND preempt = 'kill' AND preempt_action = '' AND priority < ? AND ",
+    "WHERE pool = ? AND state = ? AND preempt = 'never_match' AND preempt_action = '' AND priority < ? AND ")], [BIN_PREEMPT_FAST]),
 ]
 
 originals = {}

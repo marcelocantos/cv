@@ -163,7 +163,7 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 	}
 
 	// Rule or task
-	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, targets, prereqs, orderOnly, ok := parseRuleHeader(trimmed); ok {
+	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, ok := parseRuleHeader(trimmed); ok {
 		recipe := p.parseRecipe()
 		return Rule{
 			Targets:          targets,
@@ -181,6 +181,7 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 			Reads:            reads,
 			Pool:             pool,
 			Needs:            needs,
+			Preempt:          preempt,
 			Line:             lineNum,
 		}, nil
 	}
@@ -427,7 +428,7 @@ func parseAppend(line string) (string, string, bool) {
 	return "", "", false
 }
 
-func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs string, targets, prereqs, orderOnlyPrereqs []string, ok bool) {
+func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt string, targets, prereqs, orderOnlyPrereqs []string, ok bool) {
 	if strings.HasPrefix(line, "!") {
 		isTask = true
 		line = line[1:]
@@ -451,14 +452,14 @@ func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFor
 	}
 found:
 	if colonIdx < 0 {
-		return false, false, false, "", "", "", "", "", "", "", "", nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, false
 	}
 
 	targetStr := strings.TrimSpace(line[:colonIdx])
 	prereqStr := strings.TrimSpace(line[colonIdx+1:])
 
 	if targetStr == "" {
-		return false, false, false, "", "", "", "", "", "", "", "", nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, false
 	}
 
 	// Extract [fingerprint: ...] annotation
@@ -538,6 +539,16 @@ found:
 		}
 	}
 
+	// Extract [preempt: kill | pause | never] — whether higher-priority
+	// work may pause or stop this recipe.
+	if idx := strings.Index(targetStr, "[preempt:"); idx >= 0 {
+		end := strings.Index(targetStr[idx:], "]")
+		if end >= 0 {
+			preempt = strings.TrimSpace(targetStr[idx+len("[preempt:") : idx+end])
+			targetStr = strings.TrimSpace(targetStr[:idx] + targetStr[idx+end+1:])
+		}
+	}
+
 	// Check for [keep] annotation
 	if idx := strings.Index(targetStr, "[keep]"); idx >= 0 {
 		keep = true
@@ -561,7 +572,7 @@ found:
 		orderOnlyPrereqs = strings.Fields(s)
 	}
 
-	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, targets, prereqs, orderOnlyPrereqs, true
+	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnlyPrereqs, true
 }
 
 func parseInclude(line string, lineNum int) (Node, error) {

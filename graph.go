@@ -46,6 +46,7 @@ type resolvedRule struct {
 	reads            string        // [reads: <glob>…] — declared read envelope
 	pool             string        // [pool: <name>] — slot held while the recipe runs
 	needs            CapacityNeeds // [needs: <spec>] — free machine capacity required
+	preempt          string        // [preempt: kill | pause | never] — default "never"
 	stem             string        // first capture value from pattern match
 }
 
@@ -105,6 +106,7 @@ type patternRule struct {
 	reads                   string
 	pool                    string
 	needs                   CapacityNeeds
+	preempt                 string
 }
 
 // BuildGraph constructs a dependency graph from a parsed file.
@@ -322,6 +324,16 @@ func (g *Graph) addRule(r Rule) error {
 		}
 	}
 
+	preemptMode := PreemptNever
+	if r.Preempt != "" {
+		switch r.Preempt {
+		case PreemptNever, PreemptKill, PreemptPause:
+			preemptMode = r.Preempt
+		default:
+			return fmt.Errorf("line %d: invalid [preempt: %s]: want kill, pause, or never", r.Line, r.Preempt)
+		}
+	}
+
 	// Check if any target is a pattern
 	isPattern := false
 	for _, t := range expandedTargets {
@@ -343,6 +355,7 @@ func (g *Graph) addRule(r Rule) error {
 			reads:       r.Reads,
 			pool:        r.Pool,
 			needs:       parsedNeeds,
+			preempt:     preemptMode,
 		}
 		for _, t := range expandedTargets {
 			p, _, err := ParsePattern(t)
@@ -385,6 +398,7 @@ func (g *Graph) addRule(r Rule) error {
 			reads:            r.Reads,
 			pool:             r.Pool,
 			needs:            parsedNeeds,
+			preempt:          preemptMode,
 		})
 	}
 
@@ -630,6 +644,7 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				merged.reads = pr.reads
 				merged.pool = pr.pool
 				merged.needs = pr.needs
+				merged.preempt = pr.preempt
 				merged.stem = stem
 			}
 

@@ -848,6 +848,34 @@ order and check live free capacity from `loadmon`
 `CV_LOADMON_URL`). On a machine without loadmon, cv admits the work and
 warns once. For ad-hoc commands, `--needs` provides the same gate.
 
+### Preemption
+
+```
+!bench [needs: cpu=4] [preempt: pause]: build/app
+    ./bench $input
+
+!rebuild [pool: unity] [preempt: kill]: src/main.cs
+    ./build-unity
+```
+
+`[preempt: kill | pause | never]` declares whether higher-priority work
+may preempt a running recipe (default `never`).
+
+- `kill`: when a higher-priority waiter arrives at the head of a full
+  pool or short capacity queue, it tags a lower-priority preemptible
+  holder's row. The holder stops its UUID-verified recipe process group,
+  marks its lease `revoked`, leaves the node unrecorded in `.cv/`, and
+  re-queues only that node.
+- `pause`: offered only when CPU is the short resource. The holder
+  `SIGSTOP`s its UUID-verified recipe process group (keeping its pool
+  slot and memory) and `SIGCONT`s it once no higher-priority CPU waiter
+  remains queued.
+
+Ready-to-install service files for `cv --daemon` live in
+`deploy/com.marcelocantos.cvd.plist` (macOS LaunchAgent with
+`AbandonProcessGroup=true`) and `deploy/cvd.service` (Linux systemd user
+unit with `KillMode=process`).
+
 ---
 
 ## 13. Command-line interface

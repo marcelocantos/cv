@@ -176,26 +176,40 @@ type CapacityReading struct {
 
 // Fits reports whether r satisfies needs, and if not, a short explanation.
 func (r CapacityReading) Fits(needs CapacityNeeds) (bool, string) {
+	ok, reason, _ := r.fitsDetail(needs)
+	return ok, reason
+}
+
+// fitsDetail also reports whether CPU is the only short resource (so
+// pausing a CPU-heavy lower-priority holder can help, whereas memory or
+// disk shortage requires killing to free).
+func (r CapacityReading) fitsDetail(needs CapacityNeeds) (ok bool, reason string, cpuOnlyShort bool) {
 	if !r.Available || needs.Empty() {
-		return true, ""
+		return true, "", false
 	}
 	var short []string
+	memOrDiskShort := false
+	cpuShort := false
 	if needs.MemBytes > 0 && r.FreeMem < needs.MemBytes {
+		memOrDiskShort = true
 		short = append(short, fmt.Sprintf("mem %s free < %s needed", formatBytes(r.FreeMem), formatBytes(needs.MemBytes)))
 	}
 	if needs.DiskBytes > 0 && r.FreeDisk < needs.DiskBytes {
+		memOrDiskShort = true
 		short = append(short, fmt.Sprintf("disk %s free < %s needed", formatBytes(r.FreeDisk), formatBytes(needs.DiskBytes)))
 	}
 	if needs.CPUCores > 0 && r.FreeCPU < needs.CPUCores {
+		cpuShort = true
 		short = append(short, fmt.Sprintf("cpu %.1f cores free < %g needed", r.FreeCPU, needs.CPUCores))
 	}
 	if needs.CPUPct > 0 && r.FreeCPUPct < needs.CPUPct {
+		cpuShort = true
 		short = append(short, fmt.Sprintf("cpu %.0f%% free < %g%% needed", r.FreeCPUPct, needs.CPUPct))
 	}
 	if len(short) > 0 {
-		return false, strings.Join(short, ", ")
+		return false, strings.Join(short, ", "), cpuShort && !memOrDiskShort
 	}
-	return true, ""
+	return true, "", false
 }
 
 // CapacitySource supplies live machine capacity. Tests substitute their own.

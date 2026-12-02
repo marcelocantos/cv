@@ -1,0 +1,21 @@
+# cv daemon systemd user unit (Linux).
+# Install to ~/.config/systemd/user/cvd.service, then enable with:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cvd.service
+#
+# KillMode=process ensures restarting or upgrading cv -daemon kills only
+# the daemon process and leaves every running detached cv worker alive.
+
+[Unit]
+Description=cv thin restart-safe job daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cv -daemon
+Restart=on-failure
+RestartSec=2
+KillMode=process
+
+[Install]
+WantedBy=default.target

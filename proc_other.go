@@ -21,3 +21,5 @@ func pgidHasToken(pgid int, token string) bool {
 func killVerifiedProcessGroup(pgid int, token string, grace time.Duration) error {
 	return errJobsUnsupported
 }
+func pauseVerifiedProcessGroup(pgid int, token string) error  { return errJobsUnsupported }
+func resumeVerifiedProcessGroup(pgid int, token string) error { return errJobsUnsupported }

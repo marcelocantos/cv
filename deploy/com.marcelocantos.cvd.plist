@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  cv daemon LaunchAgent template (macOS).
+  Install to ~/Library/LaunchAgents/com.marcelocantos.cvd.plist, replace
+  /Users/YOU and /path/to/cv as needed, then load with:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marcelocantos.cvd.plist
+
+  AbandonProcessGroup=true ensures restarting or upgrading cv -daemon kills
+  only the daemon process and leaves every running detached cv worker alive.
+-->
+<plist version="1.0">
+<dict>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>ExitTimeOut</key>
+	<integer>15</integer>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.marcelocantos.cvd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/cv</string>
+		<string>-daemon</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>8192</integer>
+	</dict>
+	<key>StandardErrorPath</key>
+	<string>/tmp/cvd.log</string>
+	<key>StandardOutPath</key>
+	<string>/tmp/cvd.log</string>
+</dict>
+</plist>

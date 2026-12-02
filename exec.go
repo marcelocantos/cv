@@ -203,56 +203,89 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		return nil
 	}
 
-	// Take machine capacity and pool slots before a -j slot: a recipe
+	// Acquire machine capacity and pool slots before a -j slot: a recipe
 	// waiting for a shared resource must not also hold up unrelated recipes.
-	var capLease *Lease
-	if !rule.needs.Empty() && !e.dryRun {
-		var err error
-		if capLease, err = e.acquireCapacity(rule); err != nil {
-			return err
+	// If a [preempt: kill] recipe is revoked by higher-priority work, its
+	// outputs are not recorded and this loop re-queues only this node.
+	for {
+		var leaseToken string
+		if (!rule.needs.Empty() || rule.pool != "") && !e.dryRun {
+			leaseToken = newToken()
 		}
-		defer func() {
-			if capLease != nil {
-				_ = capLease.Release()
+
+		var capLease *Lease
+		if !rule.needs.Empty() && !e.dryRun {
+			var err error
+			if capLease, err = e.acquireCapacity(rule, leaseToken); err != nil {
+				return err
 			}
-		}()
-	}
-
-	var lease *Lease
-	var leaseToken string
-	if rule.pool != "" && !e.dryRun {
-		leaseToken = newToken()
-		var err error
-		if lease, err = e.acquirePool(rule, leaseToken); err != nil {
-			return err
 		}
-	}
 
-	// Acquire semaphore slot to limit concurrent recipes
-	if e.sem != nil {
-		e.sem <- struct{}{}
-		defer func() { <-e.sem }()
-	}
+		var lease *Lease
+		if rule.pool != "" && !e.dryRun {
+			var err error
+			if lease, err = e.acquirePool(rule, leaseToken); err != nil {
+				if capLease != nil {
+					_ = capLease.Release()
+				}
+				return err
+			}
+		}
 
-	err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, lease, leaseToken)
-	var relErr error
-	if capLease != nil {
-		relErr = capLease.Release()
-		capLease = nil
-	}
-	if lease == nil {
+		// Acquire semaphore slot to limit concurrent recipes (released before
+		// re-queuing if preempted).
+		if e.sem != nil {
+			e.sem <- struct{}{}
+		}
+		err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, lease, capLease, leaseToken)
+		if e.sem != nil {
+			<-e.sem
+		}
+
+		poolRevoked := lease != nil && lease.WasRevoked()
+		capRevoked := capLease != nil && capLease.WasRevoked()
+		poolLapsed := false
+		if lease != nil && !poolRevoked {
+			select {
+			case <-lease.Lost():
+				poolLapsed = true
+			default:
+			}
+		}
+		capLapsed := false
+		if capLease != nil && !capRevoked {
+			select {
+			case <-capLease.Lost():
+				capLapsed = true
+			default:
+			}
+		}
+
+		var relErr error
+		if lease != nil {
+			relErr = errors.Join(relErr, lease.Release())
+		}
+		if capLease != nil {
+			relErr = errors.Join(relErr, capLease.Release())
+		}
+
+		if poolRevoked || capRevoked {
+			if relErr != nil {
+				return relErr
+			}
+			e.outputMu.Lock()
+			fmt.Fprintf(os.Stderr, "cv: %q was preempted; re-queuing\n", rule.target)
+			e.outputMu.Unlock()
+			continue
+		}
+		if poolLapsed {
+			err = errors.Join(fmt.Errorf("%q lost its lease on pool %q while its recipe ran", rule.target, rule.pool), err)
+		}
+		if capLapsed {
+			err = errors.Join(fmt.Errorf("%q lost its capacity lease while its recipe ran", rule.target), err)
+		}
 		return errors.Join(err, relErr)
 	}
-	// A lease lost while the recipe ran means the pool may have admitted
-	// someone else alongside it. The recipe's result cannot be trusted as
-	// the work of a sole holder, so the rule fails whatever the recipe
-	// reported.
-	select {
-	case <-lease.Lost():
-		err = errors.Join(fmt.Errorf("%q lost its lease on pool %q while its recipe ran", rule.target, rule.pool), err)
-	default:
-	}
-	return errors.Join(err, lease.Release(), relErr)
 }
 
 func (e *Executor) ensureLedger() error {
@@ -265,7 +298,7 @@ func (e *Executor) ensureLedger() error {
 }
 
 // acquireCapacity waits until live machine capacity satisfies rule.needs.
-func (e *Executor) acquireCapacity(rule *resolvedRule) (*Lease, error) {
+func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, error) {
 	if err := e.ensureLedger(); err != nil {
 		return nil, err
 	}
@@ -281,7 +314,9 @@ func (e *Executor) acquireCapacity(rule *resolvedRule) (*Lease, error) {
 		LeaseRequest: LeaseRequest{
 			Priority: e.priority,
 			Owner:    fmt.Sprintf("%s (%s) in %s", rule.target, rule.needs.String(), dir),
+			Token:    token,
 			JobID:    CurrentJobID(),
+			Preempt:  rule.preempt,
 		},
 		Needs:  rule.needs,
 		Source: src,
@@ -329,6 +364,7 @@ func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error)
 			Owner:    fmt.Sprintf("%s in %s", rule.target, dir),
 			Token:    token,
 			JobID:    CurrentJobID(),
+			Preempt:  rule.preempt,
 		},
 		Size: size,
 		Waiting: func() {
@@ -339,14 +375,28 @@ func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error)
 	})
 }
 
-// runLeasedRecipe runs a pool recipe in its own process group with a
-// unique token in its shell command line and environment. If the lease
-// lapses while the recipe runs, the process group is terminated at once.
-func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, lease *Lease, token string) error {
-	select {
-	case <-lease.Lost():
-		return fmt.Errorf("lease lost before recipe started")
-	default:
+// runLeasedRecipe runs a leased recipe in its own process group with a
+// unique token in its shell command line and environment. If any held
+// lease lapses or is revoked while the recipe runs, the process group is
+// terminated at once; if a [preempt: pause] capacity lease is paused, the
+// process group is SIGSTOPped and later SIGCONTed.
+func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, lease *Lease, capLease *Lease, token string) error {
+	var poolLost, capLost <-chan struct{}
+	if lease != nil {
+		poolLost = lease.Lost()
+		select {
+		case <-poolLost:
+			return fmt.Errorf("lease lost before recipe started")
+		default:
+		}
+	}
+	if capLease != nil {
+		capLost = capLease.Lost()
+		select {
+		case <-capLost:
+			return fmt.Errorf("capacity lease lost before recipe started")
+		default:
+		}
 	}
 	// Embed the token in the shell command line and add a trailing `exit $?`
 	// so sh does not exec-optimize the last command and erase its own argv.
@@ -361,7 +411,17 @@ func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, 
 		return err
 	}
 	pgid := cmd.Process.Pid
-	_ = lease.SetProcess(pgid, pgid)
+	if lease != nil {
+		_ = lease.SetProcess(pgid, pgid)
+	}
+	if capLease != nil {
+		_ = capLease.SetProcess(pgid, pgid)
+		capLease.SetPauseCallbacks(
+			func() { _ = pauseVerifiedProcessGroup(pgid, token) },
+			func() { _ = resumeVerifiedProcessGroup(pgid, token) },
+		)
+		defer capLease.SetPauseCallbacks(nil, nil)
+	}
 	untrack := trackRecipe(pgid, token)
 	defer untrack()
 
@@ -371,7 +431,9 @@ func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, 
 		defer close(watcherDone)
 		select {
 		case <-done:
-		case <-lease.Lost():
+		case <-poolLost:
+			_ = killVerifiedProcessGroup(pgid, token, stalledKillGrace)
+		case <-capLost:
 			_ = killVerifiedProcessGroup(pgid, token, stalledKillGrace)
 		}
 	}()
@@ -413,7 +475,7 @@ func (e *Executor) runScan(rule *resolvedRule) ([]string, error) {
 	return parseDepfileBytes(stdout.Bytes(), format)
 }
 
-func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint string, scanDiscovered []string, lease *Lease, leaseToken string) error {
+func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint string, scanDiscovered []string, lease, capLease *Lease, leaseToken string) error {
 	// Auto-create parent directories for all targets
 	if !rule.isTask {
 		for _, t := range rule.targets {
@@ -483,8 +545,8 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 			return fmt.Errorf("trace mode requested by %q: %s", rule.target, msg)
 		}
 		tracedReads, tracedWrites, err = runTraced(recipeText, stdout, stderr, e.vars.Environ())
-	} else if lease != nil {
-		err = runLeasedRecipe(recipeText, stdout, stderr, e.vars.Environ(), lease, leaseToken)
+	} else if lease != nil || capLease != nil {
+		err = runLeasedRecipe(recipeText, stdout, stderr, e.vars.Environ(), lease, capLease, leaseToken)
 	} else {
 		fullScript := "set -e\n" + recipeText
 		cmd := exec.Command("sh", "-c", fullScript)

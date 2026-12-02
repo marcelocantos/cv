@@ -81,7 +81,7 @@ func TestAcquireCapacityHoldsUntilFreeAndRespectsPriority(t *testing.T) {
 	if fits {
 		t.Fatal("2G should not fit 8G")
 	}
-	if st, err := l.tryAdmitCapacity(high, fits); err != nil || st != StandingWaiting {
+	if st, err := l.tryAdmitCapacity(high, fits, false); err != nil || st != StandingWaiting {
 		t.Fatalf("high standing while short = (%d, %v), want waiting", st, err)
 	}
 
@@ -91,14 +91,14 @@ func TestAcquireCapacityHoldsUntilFreeAndRespectsPriority(t *testing.T) {
 	if !fits {
 		t.Fatal("16G should fit 8G")
 	}
-	if st, err := l.tryAdmitCapacity(low, fits); err != nil || st != StandingWaiting {
+	if st, err := l.tryAdmitCapacity(low, fits, false); err != nil || st != StandingWaiting {
 		t.Fatalf("low jumped ahead of high: (%d, %v)", st, err)
 	}
-	if st, err := l.tryAdmitCapacity(high, fits); err != nil || st != StandingHolding {
+	if st, err := l.tryAdmitCapacity(high, fits, false); err != nil || st != StandingHolding {
 		t.Fatalf("high not admitted when capacity returned: (%d, %v)", st, err)
 	}
 	// Now low is head of queue and fits.
-	if st, err := l.tryAdmitCapacity(low, fits); err != nil || st != StandingHolding {
+	if st, err := l.tryAdmitCapacity(low, fits, false); err != nil || st != StandingHolding {
 		t.Fatalf("low not admitted once head: (%d, %v)", st, err)
 	}
 }

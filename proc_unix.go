@@ -91,3 +91,21 @@ func signalGroup(pgid int, sig syscall.Signal) error {
 	}
 	return err
 }
+
+// pauseVerifiedProcessGroup sends SIGSTOP to process group pgid only if a
+// live process in that group still carries token.
+func pauseVerifiedProcessGroup(pgid int, token string) error {
+	if !pgidHasToken(pgid, token) {
+		return nil
+	}
+	return signalGroup(pgid, syscall.SIGSTOP)
+}
+
+// resumeVerifiedProcessGroup sends SIGCONT to process group pgid only if a
+// live process in that group still carries token.
+func resumeVerifiedProcessGroup(pgid int, token string) error {
+	if !pgidHasToken(pgid, token) {
+		return nil
+	}
+	return signalGroup(pgid, syscall.SIGCONT)
+}

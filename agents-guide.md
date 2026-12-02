@@ -269,6 +269,11 @@ live free machine capacity (from loadmon at `127.0.0.1:18746`, or
 `$CV_LOADMON_URL`) satisfies the requirement. If loadmon is unavailable,
 cv admits the work and warns once.
 
+`[preempt: kill | pause | never]` (default `never`) lets higher-priority
+work preempt a running recipe: `kill` stops and re-queues only that node
+(leaving completed prerequisites done); `pause` `SIGSTOP`s/`SIGCONT`s a
+CPU-bound recipe when CPU is short while keeping its pool slot.
+
 ## Configs
 
 ```
