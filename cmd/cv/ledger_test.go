@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -203,5 +205,71 @@ func TestALongRecipeKeepsItsSlotPastOneLeaseTerm(t *testing.T) {
 	}
 	if m.exists("overlap") {
 		t.Fatalf("a waiter was let into the pool while a recipe of %v still held it", held)
+	}
+}
+
+func TestStalledExclusivePoolHolderIsKilledBeforeNextStarts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for a lease to run out")
+	}
+	t.Parallel()
+	m := newMachine(t)
+	holderDir := m.project(`
+!hold [pool: lab]:
+    sleep 60 &
+    echo $! > SHARED/child.pid
+    touch SHARED/holding
+    wait
+`)
+	holder := m.cv(holderDir, "hold")
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(holder.Process.Pid, syscall.SIGCONT)
+		_ = holder.Process.Kill()
+		_ = holder.Wait()
+	})
+	waitFor(t, "the holder to take the pool", func() bool { return m.exists("holding") })
+	data, err := os.ReadFile(m.shared("child.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+
+	// Freeze the holder cv process (not its recipe!) so it cannot renew its
+	// lease, while its recipe remains alive in its own process group.
+	if err := syscall.Kill(holder.Process.Pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+
+	waiterDir := m.project(fmt.Sprintf(`
+!use [pool: lab]:
+    kill -0 %d 2>/dev/null && touch SHARED/stalled-still-alive || true
+    touch SHARED/waiter-ran
+`, childPID))
+	waiter := m.startQueued(waiterDir, "use")
+
+	waitForWithin(t, leaseTerm+leaseTermSlack+5*leaseRenewal/10, "the waiter to kill the stalled holder and run", func() bool {
+		return m.exists("waiter-ran")
+	})
+	if err := waiter.Wait(); err != nil {
+		t.Fatalf("waiter cv failed: %v", err)
+	}
+	if m.exists("stalled-still-alive") {
+		t.Fatalf("stalled recipe child %d was still alive when the next exclusive holder started", childPID)
+	}
+	if processAlive(childPID) {
+		t.Fatalf("stalled recipe child %d is still alive after waiter finished", childPID)
+	}
+
+	// Unfreeze the stalled holder: it must fail because it lost its lease.
+	_ = syscall.Kill(holder.Process.Pid, syscall.SIGCONT)
+	if err := holder.Wait(); err == nil {
+		t.Fatalf("stalled holder exited 0 after losing its lease, want non-zero")
 	}
 }

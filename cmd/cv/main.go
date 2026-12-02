@@ -44,14 +44,17 @@ func realMain() int {
 		agentsGuide = flag.Bool("help-agent", false, "print the cv agents guide")
 		showVersion = flag.Bool("version", false, "print version and exit")
 
-		detach    = flag.Bool("detach", false, "run as a detached job: print a job id and return")
-		status    = flag.Bool("status", false, "list detached jobs")
-		logID     = flag.String("log", "", "print the log of detached job `ID`")
-		followID  = flag.String("follow", "", "print the log of detached job `ID` until the job ends")
-		waitID    = flag.String("wait", "", "wait for detached job `ID`; exit with its exit status")
-		cancelID  = flag.String("cancel", "", "stop detached job `ID` and its recipes")
-		resume    = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
-		cleanJobs = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
+		detach       = flag.Bool("detach", false, "run as a detached job: print a job id and return")
+		webhook      = flag.String("webhook", "", "POST JSON completion notice to `URL` when a detached job ends (or CV_WEBHOOK_URL)")
+		webhookToken = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
+		noNotify     = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
+		status       = flag.Bool("status", false, "list detached jobs")
+		logID        = flag.String("log", "", "print the log of detached job `ID`")
+		followID     = flag.String("follow", "", "print the log of detached job `ID` until the job ends")
+		waitID       = flag.String("wait", "", "wait for detached job `ID`; exit with its exit status")
+		cancelID     = flag.String("cancel", "", "stop detached job `ID` and its recipes")
+		resume       = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
+		cleanJobs    = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
 	flag.Parse()
@@ -105,16 +108,22 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: cannot open %s: %s\n", *file, err)
 			return 1
 		}
+		notify, err := resolveNotifySpec(*webhook, *webhookToken, *noNotify)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}
 		job, err := cv.StartJob(&cv.StartJobArgs{
-			Exe:  exe,
-			Dir:  startDir,
-			Args: withoutDetach(os.Args[1:]),
-			Env:  os.Environ(),
+			Exe:    exe,
+			Dir:    startDir,
+			Args:   withoutDetach(os.Args[1:]),
+			Env:    withoutNotifySecrets(os.Environ()),
+			Notify: notify,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
@@ -133,8 +142,54 @@ func realMain() int {
 	return 0
 }
 
+// resolveNotifySpec chooses how a detached job reports completion: an
+// explicit webhook (-webhook or CV_WEBHOOK_URL), else T3 Code when
+// started inside a T3 thread (unless -no-notify is set).
+func resolveNotifySpec(webhookURL, webhookToken string, noNotify bool) (*cv.NotifySpec, error) {
+	if noNotify {
+		return nil, nil
+	}
+	if webhookURL == "" {
+		webhookURL = os.Getenv("CV_WEBHOOK_URL")
+	}
+	if webhookToken == "" {
+		webhookToken = os.Getenv("CV_WEBHOOK_TOKEN")
+	}
+	if webhookURL != "" {
+		if err := cv.ValidateWebhookURL(webhookURL); err != nil {
+			return nil, err
+		}
+		return &cv.NotifySpec{
+			Kind:   cv.NotifyWebhook,
+			Target: webhookURL,
+			Token:  webhookToken,
+		}, nil
+	}
+	if threadID, cliPath := os.Getenv("T3CODE_THREAD_ID"), os.Getenv("T3CODE_CLI_PATH"); threadID != "" && cliPath != "" {
+		return &cv.NotifySpec{
+			Kind:    cv.NotifyT3,
+			Target:  threadID,
+			CLIPath: cliPath,
+		}, nil
+	}
+	return nil, nil
+}
+
+// withoutNotifySecrets strips webhook URL and token env vars so recipes
+// never inherit single-use notification credentials.
+func withoutNotifySecrets(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CV_WEBHOOK_URL=") || strings.HasPrefix(kv, "CV_WEBHOOK_TOKEN=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // withoutDetach returns the command line the job itself runs: the caller's
-// arguments with the detach flag removed. It walks the flags the way the
+// arguments with detach-only flags removed. It walks the flags the way the
 // flag package does, so a flag's separate value is never taken for a flag.
 func withoutDetach(args []string) []string {
 	var out []string
@@ -144,15 +199,24 @@ func withoutDetach(args []string) []string {
 			return append(out, args[i:]...)
 		}
 		name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
-		if name == "d" || name == "detach" {
+		f := flag.Lookup(name)
+		isBool := false
+		if f != nil {
+			if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+				isBool = true
+			}
+		}
+		if name == "d" || name == "detach" || name == "no-notify" {
+			continue
+		}
+		if name == "webhook" || name == "webhook-token" {
+			if !hasValue && i+1 < len(args) {
+				i++
+			}
 			continue
 		}
 		out = append(out, a)
-		f := flag.Lookup(name)
-		if f == nil || hasValue {
-			continue
-		}
-		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+		if f == nil || hasValue || isBool {
 			continue
 		}
 		if i+1 < len(args) {
@@ -395,6 +459,7 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		ConfigSuffix: configSuffix,
 		Priority:     priority,
 	})
+	defer exec.Close()
 
 	// Build config requires targets first, then the main targets.
 	var buildErr error

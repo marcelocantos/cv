@@ -4,21 +4,20 @@
 // Detached jobs: a cv run that belongs to no shell or agent session.
 //
 // There is no daemon. `cv --detach` starts a second cv process in its own
-// session and returns; that process is the job. Everything anyone needs to
-// know about it lives in one directory per job under JobsHome:
+// session and returns; that process is the job. Its files live in one
+// directory per job under JobsHome:
 //
 //	job.json   what to run: directory, arguments, environment
-//	lock       held (flock) for as long as the job's process is alive
 //	pid        the job's process id, which is also its process group
 //	log        the job's stdout and stderr
 //	result     the exit code, written by the job as it ends
 //	cancelled  present once someone has cancelled the job
 //
-// The lock is what makes "is it running?" answerable without trusting a
-// pid: the kernel releases it when the process dies, however it dies. A
-// job with no lock holder and no result was interrupted, and can be run
-// again from job.json. Running it again is safe because the build database
-// already records the rules that finished.
+// Liveness is a lease in the machine's SQLite ledger (pool "job:<id>"),
+// held and renewed by the job process and released as soon as the job
+// finishes or is cancelled. If the job supervisor dies without a chance
+// to clean up, its lease lapses after 30 s (or on reboot) and the job
+// appears interrupted, ready for `cv --resume`.
 
 package cv
 
@@ -29,24 +28,28 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // Job is the stored description of a detached run.
 type Job struct {
 	ID       string    `json:"id"`
-	Dir      string    `json:"dir"`      // working directory the run starts in
-	Args     []string  `json:"args"`     // cv arguments, without --detach
-	Env      []string  `json:"env"`      // environment captured at --detach
-	Created  time.Time `json:"created"`  // when --detach was called
-	Attempts int       `json:"attempts"` // how many times the job has been started
+	Dir      string    `json:"dir"`                // working directory the run starts in
+	Args     []string  `json:"args"`               // cv arguments, without --detach
+	Env      []string  `json:"env"`                // environment captured at --detach
+	Created  time.Time `json:"created"`            // when --detach was called
+	Attempts int       `json:"attempts"`           // how many times the job has been started
+	LeaseID  int64     `json:"lease_id,omitempty"` // ledger lease of the latest attempt
+	Token    string    `json:"token,omitempty"`    // UUID identifying the latest attempt's process group
 }
 
-// JobState is where a job stands, derived from its directory.
+// JobState is where a job stands, derived from the ledger and its directory.
 type JobState string
 
 const (
@@ -54,7 +57,7 @@ const (
 	JobDone        JobState = "done"        // exited 0
 	JobFailed      JobState = "failed"      // exited non-zero
 	JobCancelled   JobState = "cancelled"   // stopped by --cancel
-	JobInterrupted JobState = "interrupted" // its process died without a result
+	JobInterrupted JobState = "interrupted" // its lease lapsed without a result
 )
 
 // JobStatus is a Job together with its current state.
@@ -72,14 +75,20 @@ type jobResult struct {
 }
 
 const (
-	jobDirEnv = "CV_JOB_DIR" // set for the job's own process, naming its directory
-	jobLockFD = 3            // the inherited lock in the job's process
+	jobDirEnv         = "CV_JOB_DIR"      // set for the job's own process, naming its directory
+	jobLeaseEnv       = "CV_JOB_LEASE"    // ledger lease id held by the job's process
+	jobTokenEnv       = "CV_JOB_TOKEN"    // UUID identifying the job's process group
+	jobTokenArgPrefix = "--cv-job-token=" // internal first arg keeping the UUID in the kernel cmdline
 
 	// How long --cancel waits after SIGTERM before it sends SIGKILL.
 	cancelGrace = 5 * time.Second
-	// How often --follow and --cancel look again.
+	// How often --wait and --follow poll the ledger.
 	jobPollInterval = 100 * time.Millisecond
 )
+
+// jobPool returns the ledger pool name for a detached job's liveness lease.
+// User pool names cannot contain ':', so this can never collide with [pool:].
+func jobPool(id string) string { return "job:" + id }
 
 // JobsHome returns the directory holding one subdirectory per job:
 // $CV_STATE_HOME/jobs, else $XDG_STATE_HOME/cv/jobs, else
@@ -117,14 +126,15 @@ func jobDir(id string) (string, error) {
 
 // StartJobArgs describes a run to detach.
 type StartJobArgs struct {
-	Exe  string   // cv binary to run; os.Executable() of the caller
-	Dir  string   // working directory
-	Args []string // cv arguments, without --detach
-	Env  []string // environment for the run
+	Exe    string      // cv binary to run; os.Executable() of the caller
+	Dir    string      // working directory
+	Args   []string    // cv arguments, without --detach
+	Env    []string    // environment for the run
+	Notify *NotifySpec // optional end-of-job webhook or T3 notice
 }
 
 // StartJob registers a new job and starts it. It returns once the job's
-// process is running in its own session.
+// process is running in its own session and holds its liveness lease.
 func StartJob(args *StartJobArgs) (*Job, error) {
 	home, err := JobsHome()
 	if err != nil {
@@ -166,37 +176,59 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 		Env:     args.Env,
 		Created: time.Now(),
 	}
-	if err := launchJob(args.Exe, dir, job); err != nil {
+	if err := launchJob(args.Exe, dir, job, args.Notify); err != nil {
 		os.RemoveAll(dir)
 		return nil, err
 	}
 	return job, nil
 }
 
-// launchJob starts the job's process and records the attempt. The caller
-// takes the lock before the process exists and hands it over, so there is
-// no moment at which a started job looks like one that is not running.
-func launchJob(exe, dir string, job *Job) error {
-	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+// launchJob claims the job's liveness lease, starts the job's process, and
+// records the attempt. Claiming the lease before starting the process
+// ensures there is no moment at which a started job looks interrupted and
+// no two callers can launch the same job at once.
+func launchJob(exe, dir string, job *Job, notify *NotifySpec) error {
+	ledger, err := OpenLedger("")
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	held, err := tryLockFile(lock)
-	if err != nil {
-		return err
-	}
-	if !held {
+	defer ledger.Close()
+
+	token := newToken()
+	leaseID, err := ledger.ClaimImmediate(&LeaseRequest{
+		Pool:  jobPool(job.ID),
+		Owner: fmt.Sprintf("job %s in %s", job.ID, job.Dir),
+		Token: token,
+	})
+	if errors.Is(err, errPoolBusy) {
 		return fmt.Errorf("job %s is already running", job.ID)
 	}
+	if err != nil {
+		return err
+	}
+	started := false
+	defer func() {
+		if !started {
+			_ = ledger.End(leaseID)
+		}
+	}()
 
 	// A fresh attempt starts without the previous attempt's verdict.
 	os.Remove(filepath.Join(dir, "result"))
 	os.Remove(filepath.Join(dir, "cancelled"))
 
 	job.Attempts++
+	job.LeaseID = leaseID
+	job.Token = token
 	if err := writeJSONFile(filepath.Join(dir, "job.json"), job); err != nil {
 		return err
+	}
+	if notify != nil {
+		if err := ledger.RegisterJobNotice(job.ID, leaseID, notify); err != nil {
+			return err
+		}
+	} else {
+		_ = ledger.UpdateJobNoticeLease(job.ID, leaseID)
 	}
 
 	log, err := os.OpenFile(filepath.Join(dir, "log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -208,17 +240,29 @@ func launchJob(exe, dir string, job *Job) error {
 		fmt.Fprintf(log, "cv: job %s resumed (attempt %d)\n", job.ID, job.Attempts)
 	}
 
-	cmd := exec.Command(exe, job.Args...)
+	// Pass the job token as the first argument so it stays visible in the
+	// kernel process command line for PID verification; EnterJob strips it
+	// from os.Args before flag parsing.
+	cmdArgs := make([]string, 0, len(job.Args)+1)
+	cmdArgs = append(cmdArgs, jobTokenArgPrefix+token)
+	cmdArgs = append(cmdArgs, job.Args...)
+
+	cmd := exec.Command(exe, cmdArgs...)
 	cmd.Dir = job.Dir
-	cmd.Env = append(append([]string{}, job.Env...), jobDirEnv+"="+dir)
+	cmd.Env = append(append([]string{}, job.Env...),
+		jobDirEnv+"="+dir,
+		jobLeaseEnv+"="+strconv.FormatInt(leaseID, 10),
+		jobTokenEnv+"="+token,
+	)
 	cmd.Stdout = log
 	cmd.Stderr = log
-	cmd.ExtraFiles = []*os.File{lock} // becomes jobLockFD in the job
 	cmd.SysProcAttr = detachedProcAttr()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("starting job: %w", err)
 	}
+	started = true
 	pid := cmd.Process.Pid
+	_ = ledger.SetProcess(leaseID, pid, pid, token)
 	// The job is now on its own; this process must not wait for it.
 	if err := cmd.Process.Release(); err != nil {
 		return err
@@ -226,21 +270,74 @@ func launchJob(exe, dir string, job *Job) error {
 	return os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
 }
 
-// EnterJob is called by cv at startup. If this process is a detached job
-// it returns a function that records the job's exit code; otherwise it
-// returns nil. It removes the marker from the environment so that a recipe
-// which itself runs cv is not mistaken for the job.
+// EnterJob is called by cv at startup, before flag parsing. If this
+// process is a detached job it strips its internal command-line token
+// argument, adopts and renews its ledger liveness lease, and returns a
+// function that records the exit code, releases the lease immediately,
+// and delivers any end-of-job notification. Otherwise it returns nil.
 func EnterJob() (finish func(exitCode int)) {
+	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], jobTokenArgPrefix) {
+		os.Args = append(os.Args[:1], os.Args[2:]...)
+	}
 	dir := os.Getenv(jobDirEnv)
 	if dir == "" {
 		return nil
 	}
+	leaseStr := os.Getenv(jobLeaseEnv)
+	token := os.Getenv(jobTokenEnv)
+	// Remove the job-supervisor markers so a recipe that itself invokes cv
+	// is never mistaken for the job supervisor.
 	os.Unsetenv(jobDirEnv)
-	// Recipes must not inherit the lock: a process a recipe leaves behind
-	// would otherwise keep the job looking alive.
-	keepLockPrivate(jobLockFD)
+	os.Unsetenv(jobLeaseEnv)
+
+	jobID := filepath.Base(dir)
+	var ledger *Ledger
+	var lease *Lease
+	if leaseID, err := strconv.ParseInt(leaseStr, 10, 64); err == nil && leaseID > 0 {
+		if l, err := OpenLedger(""); err == nil {
+			ledger = l
+			pid := os.Getpid()
+			_ = ledger.SetProcess(leaseID, pid, pid, token)
+			if adopted, err := ledger.Adopt(leaseID); err == nil {
+				lease = adopted
+			}
+		}
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM)
+	doneCh := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCh:
+			killActiveRecipes(3 * time.Second)
+			if lease != nil {
+				_ = lease.Release()
+			}
+			if ledger != nil {
+				_ = ledger.Close()
+			}
+			os.Exit(143)
+		case <-doneCh:
+		}
+	}()
+
 	return func(exitCode int) {
-		_ = writeJSONFile(filepath.Join(dir, "result"), &jobResult{ExitCode: exitCode, Finished: time.Now()})
+		signal.Stop(sigCh)
+		close(doneCh)
+		// Write the result before releasing the lease so the instant the
+		// lease ends, any reader sees the terminal verdict rather than
+		// "interrupted".
+		if !fileExists(filepath.Join(dir, "cancelled")) {
+			_ = writeJSONFile(filepath.Join(dir, "result"), &jobResult{ExitCode: exitCode, Finished: time.Now()})
+		}
+		if lease != nil {
+			_ = lease.Release()
+		}
+		if ledger != nil {
+			ledger.DeliverJobNotice(jobID)
+			_ = ledger.Close()
+		}
 	}
 }
 
@@ -250,15 +347,21 @@ func JobStatusOf(id string) (*JobStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readJobStatus(dir)
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return nil, err
+	}
+	defer ledger.Close()
+	ledger.SweepJobNotices()
+	return readJobStatusWithLedger(ledger, dir)
 }
 
-func readJobStatus(dir string) (*JobStatus, error) {
+func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 	st := &JobStatus{}
 	if err := readJSONFile(filepath.Join(dir, "job.json"), &st.Job); err != nil {
 		return nil, err
 	}
-	running, err := jobIsRunning(dir)
+	running, err := jobIsRunningWithLedger(ledger, st.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +369,8 @@ func readJobStatus(dir string) (*JobStatus, error) {
 	switch {
 	case running:
 		st.State = JobRunning
+	case fileExists(filepath.Join(dir, "cancelled")):
+		st.State = JobCancelled
 	case readJSONFile(filepath.Join(dir, "result"), &res) == nil:
 		st.ExitCode = res.ExitCode
 		st.Finished = res.Finished
@@ -274,23 +379,19 @@ func readJobStatus(dir string) (*JobStatus, error) {
 		} else {
 			st.State = JobFailed
 		}
-	case fileExists(filepath.Join(dir, "cancelled")):
-		st.State = JobCancelled
 	default:
 		st.State = JobInterrupted
 	}
 	return st, nil
 }
 
-// jobIsRunning reports whether some process holds the job's lock.
-func jobIsRunning(dir string) (bool, error) {
-	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+// jobIsRunningWithLedger reports whether the job holds a live lease in the ledger.
+func jobIsRunningWithLedger(ledger *Ledger, id string) (bool, error) {
+	holders, err := ledger.Holders(jobPool(id))
 	if err != nil {
 		return false, err
 	}
-	defer lock.Close() // closing releases the lock if we got it
-	held, err := tryLockFile(lock)
-	return !held, err
+	return len(holders) > 0, nil
 }
 
 // ListJobs returns every registered job, oldest first.
@@ -312,10 +413,21 @@ func ListJobs() ([]*JobStatus, error) {
 			ids = append(ids, n)
 		}
 	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return nil, err
+	}
+	defer ledger.Close()
+	ledger.SweepJobNotices()
+
 	var jobs []*JobStatus
 	for _, n := range ids {
-		st, err := readJobStatus(filepath.Join(home, strconv.FormatUint(n, 10)))
+		st, err := readJobStatusWithLedger(ledger, filepath.Join(home, strconv.FormatUint(n, 10)))
 		if err != nil {
 			continue // a directory still being created, or damaged
 		}
@@ -330,16 +442,23 @@ func WaitJob(id string) (*JobStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	ledger, err := OpenLedger("")
 	if err != nil {
 		return nil, err
 	}
-	err = waitLockFile(lock)
-	lock.Close()
-	if err != nil {
-		return nil, err
+	defer ledger.Close()
+
+	for {
+		running, err := jobIsRunningWithLedger(ledger, id)
+		if err != nil {
+			return nil, err
+		}
+		if !running {
+			ledger.DeliverJobNotice(id)
+			return readJobStatusWithLedger(ledger, dir)
+		}
+		time.Sleep(jobPollInterval)
 	}
-	return readJobStatus(dir)
 }
 
 // CopyJobLog writes the job's log to w. With follow set it keeps writing
@@ -354,12 +473,22 @@ func CopyJobLog(id string, w io.Writer, follow bool) error {
 		return err
 	}
 	defer f.Close()
+
+	var ledger *Ledger
+	if follow {
+		ledger, err = OpenLedger("")
+		if err != nil {
+			return err
+		}
+		defer ledger.Close()
+	}
+
 	for {
 		// Ask before reading: a job that stops between the two has
 		// written everything it will, and this read collects it.
 		running := false
 		if follow {
-			if running, err = jobIsRunning(dir); err != nil {
+			if running, err = jobIsRunningWithLedger(ledger, id); err != nil {
 				return err
 			}
 		}
@@ -379,44 +508,36 @@ func CancelJob(id string) error {
 	if err != nil {
 		return err
 	}
-	running, err := jobIsRunning(dir)
+	ledger, err := OpenLedger("")
 	if err != nil {
 		return err
 	}
-	if !running {
-		return fmt.Errorf("job %s is not running", id)
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "pid"))
+	defer ledger.Close()
+
+	holders, err := ledger.ActiveHolders(jobPool(id))
 	if err != nil {
-		return fmt.Errorf("job %s has no recorded pid: %w", id, err)
+		return err
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 1 {
-		return fmt.Errorf("job %s has a damaged pid file", id)
+	if len(holders) == 0 {
+		return fmt.Errorf("job %s is not running", id)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "cancelled"), nil, 0o600); err != nil {
 		return err
 	}
-
-	// The job leads its own process group, which its recipes share.
-	if err := signalJobGroup(pid, false); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(cancelGrace)
-	for {
-		if running, err = jobIsRunning(dir); err != nil || !running {
+	for _, h := range holders {
+		pgid := h.PGID
+		if pgid <= 1 {
+			pgid = h.PID
+		}
+		if err := killVerifiedProcessGroup(pgid, h.Token, cancelGrace); err != nil {
 			return err
 		}
-		if time.Now().After(deadline) {
-			break
+		if err := ledger.Revoke(h.ID); err != nil {
+			return err
 		}
-		time.Sleep(jobPollInterval)
 	}
-	if err := signalJobGroup(pid, true); err != nil {
-		return err
-	}
-	_, err = WaitJob(id)
-	return err
+	ledger.DeliverJobNotice(id)
+	return nil
 }
 
 // ResumeJob starts a job again from its stored description. A running job
@@ -430,7 +551,7 @@ func ResumeJob(exe, id string) error {
 	if err := readJSONFile(filepath.Join(dir, "job.json"), &job); err != nil {
 		return err
 	}
-	return launchJob(exe, dir, &job)
+	return launchJob(exe, dir, &job, nil)
 }
 
 // RemoveJob deletes a job's record. A running job is refused.
@@ -439,7 +560,12 @@ func RemoveJob(id string) error {
 	if err != nil {
 		return err
 	}
-	running, err := jobIsRunning(dir)
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return err
+	}
+	defer ledger.Close()
+	running, err := jobIsRunningWithLedger(ledger, id)
 	if err != nil {
 		return err
 	}

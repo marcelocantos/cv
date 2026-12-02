@@ -822,8 +822,13 @@ Rows are never deleted. A lease that ends is marked `released` or
 The schema itself refuses a delete, and any change to an ended lease.
 
 A cv process that loses a lease it holds, because it was stopped for
-longer than a lease lasts, fails the rule when the recipe ends. It does
-not yet stop the recipe.
+longer than a lease lasts, stops its recipe's process group at once and
+fails the rule. Each pool recipe runs in its own process group with a
+random UUID embedded in its shell command line and environment. When a
+new holder takes over a lapsed lease on an exclusive pool (size 1), it
+first terminates the stalled predecessor's process group only after
+verifying that a live process in that group still carries the lease's
+UUID, so a reused PID is never signalled.
 
 The pool is not part of a rule's identity: changing or removing the
 annotation does not make its target stale.
@@ -878,6 +883,9 @@ process, started in its own session, and one directory per job under
 | Flag | Meaning |
 |------|---------|
 | `-d`, `--detach` | Start the run as a job; print its id |
+| `--webhook URL` | POST a JSON notice to `URL` when the job ends (or `CV_WEBHOOK_URL`) |
+| `--webhook-token TOK` | Optional bearer token for `--webhook` (prefer `CV_WEBHOOK_TOKEN`) |
+| `--no-notify` | Disable automatic end-of-job notifications |
 | `--status` | List jobs and their states |
 | `--log ID` | Print the job's output so far |
 | `--follow ID` | Print the job's output until the job ends |
@@ -886,15 +894,31 @@ process, started in its own session, and one directory per job under
 | `--resume [ID...]` | Restart the given jobs, or every interrupted job |
 | `--clean-jobs` | Delete the records of jobs that are not running |
 
-**Liveness is a lock, not a pid.** The job holds a file lock for as long
-as its process exists, and the kernel releases it however the process
-dies. A job is `running` while the lock is held. Otherwise it is `done`
-or `failed` if it wrote its exit code, `cancelled` if `--cancel` stopped
-it, and `interrupted` if it died without a word. The caller of `-d`
-takes the lock before the job's process exists and hands it over, so a
-job never looks dead between being started and starting. Recipes do not
-inherit the lock, so a process a recipe leaves behind cannot keep a job
-looking alive.
+**Liveness is a lease in the ledger, not a flock or pid.** Each detached
+job holds an exclusive 30-second lease in `~/.local/state/cv/ledger.db`
+(pool `job:<id>`), claimed before the job process starts and renewed by
+the job while it runs. On normal completion or `--cancel`, the job writes
+its result and releases its lease immediately, so status and `--wait` see
+the outcome without waiting for the lease term. The 30-second expiry
+matters only if the supervisor dies without a chance to clean up (crash,
+`SIGKILL`, reboot), after which the job appears `interrupted`. A job's
+process group carries a random UUID on its command line and environment;
+`--cancel` verifies that UUID before signalling the group so a reused PID
+is never killed. Recipes do not hold the job's lease, so a stray process
+a recipe leaves behind cannot keep a job looking alive.
+
+**End-of-job notifications.** When `--webhook` / `CV_WEBHOOK_URL` is
+given, cv POSTs a JSON completion payload (`event`, `job_id`, `state`,
+`exit_code`, `dir`, `args`, `attempts`, `created`, `finished`,
+`log_path`) with an `Idempotency-Key` header and, if configured,
+`Authorization: Bearer <token>`. Webhook flags and env vars are stripped
+from the job's arguments and recipe environment, and the token and URL
+path are scrubbed from the ledger after delivery. Inside a T3 Code thread
+(`T3CODE_THREAD_ID` and `T3CODE_CLI_PATH` set, and no `--webhook`), cv
+notifies the thread automatically via `t3 thread send`. Transient errors
+retry with jittered backoff and never block or fail the job; if the
+supervisor died abruptly, the next cv process to visit the ledger sends
+the notice once.
 
 **Resuming is re-running.** `--resume` starts the stored command again in
 the stored directory and environment. This is correct because of the

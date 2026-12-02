@@ -749,3 +749,162 @@ func TestTheLedgerAgreesWithANaiveModel(t *testing.T) {
 		})
 	}
 }
+
+func TestExclusiveAdmissionKillsStalledLapsedHolderOnce(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	polls := 0
+	l.sleep = func(d time.Duration) {
+		clock.up += d
+		polls++
+		if polls > 10 {
+			t.Fatal("Acquire did not admit waiter after predecessor lapsed")
+		}
+	}
+
+	type killCall struct {
+		pgid  int
+		token string
+	}
+	var killed []killCall
+	l.killStalled = func(pgid int, token string) error {
+		killed = append(killed, killCall{pgid: pgid, token: token})
+		return nil
+	}
+
+	// Holder 1 takes exclusive pool "lab", records its pgid+token, then stalls.
+	h1, err := l.Acquire(&AcquireArgs{
+		LeaseRequest: LeaseRequest{Pool: "lab", Owner: "first", Token: "tok-1"},
+		Size:         1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stop h1's background renewer without ending the row so it simulates a
+	// frozen/crashed holder whose lease lapses.
+	close(h1.stop)
+	<-h1.kept
+	if err := l.SetProcess(h1.ID(), 4242, 4242, "tok-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shared pool (size 2) also has a lapsed holder: must NOT be killed.
+	s1, err := l.Acquire(&AcquireArgs{
+		LeaseRequest: LeaseRequest{Pool: "duo", Owner: "shared", Token: "tok-shared"},
+		Size:         2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(s1.stop)
+	<-s1.kept
+	if err := l.SetProcess(s1.ID(), 5151, 5151, "tok-shared"); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.up += leaseTTL + time.Second
+
+	// New holder takes "lab" (size 1): must kill stalled holder (4242, tok-1) once.
+	h2, err := l.Acquire(&AcquireArgs{
+		LeaseRequest: LeaseRequest{Pool: "lab", Owner: "second", Token: "tok-2"},
+		Size:         1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Release()
+
+	// New holder takes "duo" (size 2): must not kill shared pool's lapsed holder.
+	s2, err := l.Acquire(&AcquireArgs{
+		LeaseRequest: LeaseRequest{Pool: "duo", Owner: "shared-2", Token: "tok-shared-2"},
+		Size:         2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Release()
+
+	if len(killed) != 1 || killed[0] != (killCall{pgid: 4242, token: "tok-1"}) {
+		t.Fatalf("killStalled calls = %+v, want [{pgid:4242 token:tok-1}]", killed)
+	}
+
+	// Verify h1 was marked lapsed so a later holder never kills it a second time.
+	var reason string
+	if err := l.db.QueryRow(`SELECT COALESCE(end_reason, '') FROM lease WHERE id = ?`, h1.ID()).Scan(&reason); err != nil {
+		t.Fatal(err)
+	}
+	if reason != endLapsed {
+		t.Fatalf("lapsed holder end_reason = %q, want %q", reason, endLapsed)
+	}
+
+	// A holder from a previous boot must NEVER be killed after reboot (PIDs reset).
+	clock.boot = "boot-2"
+	clock.up = time.Second
+	h3, err := l.Acquire(&AcquireArgs{
+		LeaseRequest: LeaseRequest{Pool: "lab", Owner: "after-reboot", Token: "tok-3"},
+		Size:         1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h3.Release()
+	if len(killed) != 1 {
+		t.Fatalf("killStalled was called across a reboot: %+v", killed)
+	}
+}
+
+func TestSchemaV1MigratesToV2(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.db")
+	db, err := sql.Open(ledgerDriver, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Schema := `
+CREATE TABLE lease (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool          TEXT    NOT NULL CHECK (pool <> ''),
+    priority      INTEGER NOT NULL,
+    state         TEXT    NOT NULL CHECK (state IN ('waiting', 'holding')),
+    owner         TEXT    NOT NULL,
+    pid           INTEGER NOT NULL,
+    boot_id       TEXT    NOT NULL CHECK (boot_id <> ''),
+    queued_up_ms  INTEGER NOT NULL,
+    expires_up_ms INTEGER NOT NULL,
+    queued_at     TEXT    NOT NULL,
+    admitted_at   TEXT,
+    ended_at      TEXT,
+    end_reason    TEXT    CHECK (end_reason IN ('released', 'revoked', 'lapsed')),
+    CHECK ((ended_at IS NULL) = (end_reason IS NULL)),
+    CHECK ((state = 'holding') = (admitted_at IS NOT NULL))
+) STRICT;
+PRAGMA user_version = 1;
+INSERT INTO lease (pool, priority, state, owner, pid, boot_id, queued_up_ms, expires_up_ms, queued_at, admitted_at, ended_at, end_reason)
+VALUES ('lab', 0, 'holding', 'old', 100, 'boot-0', 1000, 31000, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z', '2026-11-30T00:00:10Z', 'released');
+`
+	if _, err := db.Exec(v1Schema); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	clock := newFakeClock()
+	l, err := openLedger(path, clock)
+	if err != nil {
+		t.Fatalf("openLedger on v1 db: %v", err)
+	}
+	defer l.Close()
+
+	var version int
+	if err := l.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != ledgerSchemaVersion {
+		t.Fatalf("user_version = %d, want %d", version, ledgerSchemaVersion)
+	}
+	id, err := l.ClaimImmediate(&LeaseRequest{Pool: "job:1", Owner: "test", Token: "tok-mig"})
+	if err != nil {
+		t.Fatalf("ClaimImmediate after migration: %v", err)
+	}
+	if err := l.RegisterJobNotice("1", id, &NotifySpec{Kind: NotifyWebhook, Target: "http://example.invalid/hook"}); err != nil {
+		t.Fatalf("RegisterJobNotice after migration: %v", err)
+	}
+}

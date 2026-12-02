@@ -202,9 +202,11 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 	// Take the rule's pool slot before a -j slot: a recipe waiting for a
 	// shared resource must not also hold up unrelated recipes.
 	var lease *Lease
+	var leaseToken string
 	if rule.pool != "" && !e.dryRun {
+		leaseToken = newToken()
 		var err error
-		if lease, err = e.acquirePool(rule); err != nil {
+		if lease, err = e.acquirePool(rule, leaseToken); err != nil {
 			return err
 		}
 	}
@@ -215,7 +217,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		defer func() { <-e.sem }()
 	}
 
-	err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered)
+	err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, lease, leaseToken)
 	if lease == nil {
 		return err
 	}
@@ -231,8 +233,17 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 	return errors.Join(err, lease.Release())
 }
 
+// Close releases resources held by the executor (such as its ledger
+// connection, if any rule used a pool).
+func (e *Executor) Close() error {
+	if e.ledger != nil {
+		return e.ledger.Close()
+	}
+	return nil
+}
+
 // acquirePool takes a slot in the rule's pool, waiting for one if need be.
-func (e *Executor) acquirePool(rule *resolvedRule) (*Lease, error) {
+func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error) {
 	e.poolOnce.Do(func() {
 		if e.poolSizes, e.poolErr = LoadPoolSizes(); e.poolErr == nil {
 			e.ledger, e.poolErr = OpenLedger("")
@@ -254,6 +265,7 @@ func (e *Executor) acquirePool(rule *resolvedRule) (*Lease, error) {
 			Pool:     rule.pool,
 			Priority: e.priority,
 			Owner:    fmt.Sprintf("%s in %s", rule.target, dir),
+			Token:    token,
 		},
 		Size: size,
 		Waiting: func() {
@@ -262,6 +274,48 @@ func (e *Executor) acquirePool(rule *resolvedRule) (*Lease, error) {
 			e.outputMu.Unlock()
 		},
 	})
+}
+
+// runLeasedRecipe runs a pool recipe in its own process group with a
+// unique token in its shell command line and environment. If the lease
+// lapses while the recipe runs, the process group is terminated at once.
+func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, lease *Lease, token string) error {
+	select {
+	case <-lease.Lost():
+		return fmt.Errorf("lease lost before recipe started")
+	default:
+	}
+	// Embed the token in the shell command line and add a trailing `exit $?`
+	// so sh does not exec-optimize the last command and erase its own argv.
+	// Also pass it in the environment so descendants inherit it.
+	fullScript := "set -e\n# cv-lease=" + token + "\n" + recipeText + "\nexit $?"
+	cmd := exec.Command("sh", "-c", fullScript)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	cmd.Env = append(append([]string{}, env...), "CV_LEASE_TOKEN="+token)
+	cmd.SysProcAttr = recipeProcAttr()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pgid := cmd.Process.Pid
+	_ = lease.SetProcess(pgid, pgid)
+	untrack := trackRecipe(pgid, token)
+	defer untrack()
+
+	done := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-done:
+		case <-lease.Lost():
+			_ = killVerifiedProcessGroup(pgid, token, stalledKillGrace)
+		}
+	}()
+	err := cmd.Wait()
+	close(done)
+	<-watcherDone
+	return err
 }
 
 // runScan executes the rule's [scan: …] command and parses its stdout in
@@ -296,7 +350,7 @@ func (e *Executor) runScan(rule *resolvedRule) ([]string, error) {
 	return parseDepfileBytes(stdout.Bytes(), format)
 }
 
-func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint string, scanDiscovered []string) error {
+func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint string, scanDiscovered []string, lease *Lease, leaseToken string) error {
 	// Auto-create parent directories for all targets
 	if !rule.isTask {
 		for _, t := range rule.targets {
@@ -366,6 +420,8 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 			return fmt.Errorf("trace mode requested by %q: %s", rule.target, msg)
 		}
 		tracedReads, tracedWrites, err = runTraced(recipeText, stdout, stderr, e.vars.Environ())
+	} else if lease != nil {
+		err = runLeasedRecipe(recipeText, stdout, stderr, e.vars.Environ(), lease, leaseToken)
 	} else {
 		fullScript := "set -e\n" + recipeText
 		cmd := exec.Command("sh", "-c", fullScript)

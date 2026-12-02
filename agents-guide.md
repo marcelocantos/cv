@@ -439,13 +439,20 @@ cv --clean-jobs         # delete records of jobs that are not running
 
 | State | Meaning |
 |---|---|
-| `running` | The job's process is alive |
-| `done` / `failed` | It exited 0 / non-zero |
+| `running` | The job holds a live lease in the ledger |
+| `done` / `failed` | It exited 0 / non-zero and released its lease |
 | `cancelled` | Stopped by `--cancel` |
-| `interrupted` | Its process died without reporting (crash, kill, reboot) |
+| `interrupted` | Its lease lapsed without reporting (crash, kill, reboot) |
 
 `-d` goes with the usual arguments (`cv -d -j 4 test:asan cc=clang`). The
 job runs in the directory `cv -d` was called from, with that environment.
+
+To be notified when a detached job ends (done, failed, cancelled, or
+interrupted), pass `--webhook URL` (or `CV_WEBHOOK_URL`) and optionally
+`CV_WEBHOOK_TOKEN` (`Authorization: Bearer <token>`, scrubbed after
+delivery). Inside a T3 Code thread (`T3CODE_THREAD_ID` and
+`T3CODE_CLI_PATH`), cv notifies the thread automatically unless
+`--webhook` or `--no-notify` is set.
 
 A resumed job re-runs the same command. Rules that already finished are
 skipped by the build database, so mark side-effecting steps `[once]` or

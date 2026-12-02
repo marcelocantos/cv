@@ -17,6 +17,8 @@ Each fault is tagged with the property it breaks:
   P5  no row is deleted and an ended row never changes
   P6  sleep lapses nothing; a reboot lapses everything
   P7  retries pause at random under a doubling ceiling, never past expiry
+  P8  lapsed exclusive holders are killed, and reused PIDs are never killed
+  P9  a detached job releases its lease immediately on exit
 
 Usage: ledger-drill.py <repository root>
 Exit status: 0 if every fault was caught, 1 if one was missed, 2 if a
@@ -28,68 +30,87 @@ import subprocess
 import sys
 
 wt = sys.argv[1]
-src = os.path.join(wt, "ledger.go")
-orig = open(src).read()
 
 UNIT = ["go", "test", ".", "-count=1"]
 BIN_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "Pool|Priority|Waiters|Load"]
+BIN_JOB_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestJobLeaseIsReleasedImmediatelyOnExitAndUsesNoFlockFile"]
 def bin_slow(name): return ["go", "test", "./cmd/cv", "-count=1", "-run", name]
 
-# (property, fault, [(old, new)], [commands])
+# (property, fault, [(relpath, old, new)], [commands])
 FAULTS = [
  ("P1", "admission ignores the pool's size",
-  [("if free := size - holders; free > 0 {", "if free := size - holders + 1000; free > 0 {")], [UNIT, BIN_FAST]),
+  [("ledger.go", "if free := size - holders; free > 0 {", "if free := size - holders + 1000; free > 0 {")], [UNIT, BIN_FAST]),
  ("P2", "a holder never renews",
-  [("due := time.NewTimer(h.ledger.jittered(leaseRenewAfter))", "due := time.NewTimer(time.Hour + h.ledger.jittered(leaseRenewAfter))")],
+  [("ledger.go", "due := time.NewTimer(h.ledger.jittered(leaseRenewAfter))", "due := time.NewTimer(time.Hour + h.ledger.jittered(leaseRenewAfter))")],
   [bin_slow("TestALongRecipeKeepsItsSlotPastOneLeaseTerm")]),
  ("P2", "a lease runs for 60 s, not 30 s",
-  [("leaseTTL = 30 * time.Second", "leaseTTL = 60 * time.Second")], [bin_slow("TestPoolSlotIsFreedWhenItsHolderIsKilled")]),
+  [("ledger.go", "leaseTTL = 30 * time.Second", "leaseTTL = 60 * time.Second")], [bin_slow("TestPoolSlotIsFreedWhenItsHolderIsKilled")]),
  ("P3", "renewal revives a lapsed lease",
-  [("res, err := tx.Exec(`UPDATE lease SET expires_up_ms = ? WHERE id = ? AND `+leaseCounts,",
+  [("ledger.go", "res, err := tx.Exec(`UPDATE lease SET expires_up_ms = ? WHERE id = ? AND `+leaseCounts,",
     "res, err := tx.Exec(`UPDATE lease SET expires_up_ms = ? WHERE id = ? AND ended_at IS NULL AND boot_id = ? AND ? > 0`,")], [UNIT]),
  ("P4", "admission ignores priority",
-  [("waiter{id, priority + (now-queued)/agingInterval.Milliseconds()}", "waiter{id, 0*priority + 0*(now-queued)}")], [UNIT, BIN_FAST]),
+  [("ledger.go", "waiter{id, priority + (now-queued)/agingInterval.Milliseconds()}", "waiter{id, 0*priority + 0*(now-queued)}")], [UNIT, BIN_FAST]),
  ("P4", "equal priorities are served latest first",
-  [("return waiters[i].id < waiters[j].id", "return waiters[i].id > waiters[j].id")], [UNIT, BIN_FAST]),
+  [("ledger.go", "return waiters[i].id < waiters[j].id", "return waiters[i].id > waiters[j].id")], [UNIT, BIN_FAST]),
  ("P4", "waiting does not raise priority",
-  [("waiter{id, priority + (now-queued)/agingInterval.Milliseconds()}", "waiter{id, priority + 0*(now-queued)}")], [UNIT]),
+  [("ledger.go", "waiter{id, priority + (now-queued)/agingInterval.Milliseconds()}", "waiter{id, priority + 0*(now-queued)}")], [UNIT]),
  ("P4", "a waiter's lease is never renewed",
-  [("if expires-now <= (leaseTTL - leaseRenewAfter).Milliseconds() {", "if expires-now <= -1 {")], [UNIT]),
+  [("ledger.go", "if expires-now <= (leaseTTL - leaseRenewAfter).Milliseconds() {", "if expires-now <= -1 {")], [UNIT]),
  ("P5", "the schema allows deleting a lease",
-  [("CREATE TRIGGER lease_never_deleted BEFORE DELETE ON lease\nBEGIN\n    SELECT RAISE(ABORT, 'lease rows are never deleted');\nEND;\n", "")], [UNIT]),
+  [("ledger.go", "CREATE TRIGGER lease_never_deleted BEFORE DELETE ON lease\nBEGIN\n    SELECT RAISE(ABORT, 'lease rows are never deleted');\nEND;\n", "")], [UNIT]),
  ("P5", "ending a lease deletes its row",
-  [("CREATE TRIGGER lease_never_deleted BEFORE DELETE ON lease\nBEGIN\n    SELECT RAISE(ABORT, 'lease rows are never deleted');\nEND;\n", ""),
-   ("_, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL`,\n\t\t\twall, endLapsed, id)",
+  [("ledger.go", "CREATE TRIGGER lease_never_deleted BEFORE DELETE ON lease\nBEGIN\n    SELECT RAISE(ABORT, 'lease rows are never deleted');\nEND;\n", ""),
+   ("ledger.go", "_, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL`,\n\t\t\twall, endLapsed, id)",
     "_, err := tx.Exec(`DELETE FROM lease WHERE ? <> '' AND ? <> '' AND id = ?`,\n\t\t\twall, endLapsed, id)")], [UNIT]),
  ("P5", "an ended lease is rewritten when ended again",
-  [("CREATE TRIGGER lease_ended_is_final BEFORE UPDATE ON lease\nWHEN old.ended_at IS NOT NULL\nBEGIN\n    SELECT RAISE(ABORT, 'an ended lease does not change');\nEND;\n", ""),
-   ("_, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL`,",
+  [("ledger.go", "CREATE TRIGGER lease_ended_is_final BEFORE UPDATE ON lease\nWHEN old.ended_at IS NOT NULL\nBEGIN\n    SELECT RAISE(ABORT, 'an ended lease does not change');\nEND;\n", ""),
+   ("ledger.go", "_, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL`,",
     "_, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ?`,")], [UNIT]),
  ("P6", "the time of day decides expiry",
-  [("func (l *Ledger) uptimeMS() int64 { return l.clock.Uptime().Milliseconds() }",
+  [("ledger.go", "func (l *Ledger) uptimeMS() int64 { return l.clock.Uptime().Milliseconds() }",
     "func (l *Ledger) uptimeMS() int64 { return l.clock.Wall().UnixMilli() }")], [UNIT]),
  ("P6", "the boot id is ignored",
-  [("const leaseCounts = `ended_at IS NULL AND boot_id = ? AND expires_up_ms > ?`",
+  [("ledger.go", "const leaseCounts = `ended_at IS NULL AND boot_id = ? AND expires_up_ms > ?`",
     "const leaseCounts = `ended_at IS NULL AND ? <> '' AND expires_up_ms > ?`")], [UNIT]),
  ("P7", "a retry may sleep past the expiry",
-  [("\t\tif pause > left-finalAttemptMargin {\n\t\t\tpause = left - finalAttemptMargin\n\t\t}\n", "")], [UNIT]),
+  [("ledger.go", "\t\tif pause > left-finalAttemptMargin {\n\t\t\tpause = left - finalAttemptMargin\n\t\t}\n", "")], [UNIT]),
  ("P7", "the retry ceiling never doubles",
-  [("\t\tif ceiling *= 2; ceiling > backoffCap {\n\t\t\tceiling = backoffCap\n\t\t}\n\t}\n}\n\n// write runs", "\t}\n}\n\n// write runs")], [UNIT]),
+  [("ledger.go", "\t\tif ceiling *= 2; ceiling > backoffCap {\n\t\t\tceiling = backoffCap\n\t\t}\n\t}\n}\n\n// write runs", "\t}\n}\n\n// write runs")], [UNIT]),
  ("P7", "retry pauses are not random",
-  [("pause := time.Duration(l.rand() * float64(ceiling))", "pause := ceiling / 2")], [UNIT]),
+  [("ledger.go", "pause := time.Duration(l.rand() * float64(ceiling))", "pause := ceiling / 2")], [UNIT]),
  ("P7", "regular intervals are not jittered",
-  [("return d + time.Duration((2*l.rand()-1)*scheduleJitter*float64(d))", "return d")], [UNIT]),
+  [("ledger.go", "return d + time.Duration((2*l.rand()-1)*scheduleJitter*float64(d))", "return d")], [UNIT]),
+ ("P8", "exclusive admission ignores stalled lapsed holders",
+  [("ledger.go", "\t\t\t\tif size == 1 {\n", "\t\t\t\tif size == -1 {\n")], [UNIT]),
+ ("P8", "verified kill skips token check and kills reused PIDs",
+  [("proc_unix.go", "\tif !pgidHasToken(pgid, token) {\n\t\treturn nil\n\t}\n\tif err := signalGroup(pgid, syscall.SIGTERM)",
+    "\tif pgid <= 1 {\n\t\treturn nil\n\t}\n\tif err := signalGroup(pgid, syscall.SIGTERM)")], [UNIT]),
+ ("P9", "detached job fails to release its lease on exit",
+  [("job.go", "\t\tif lease != nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\tledger.DeliverJobNotice(jobID)",
+    "\t\tif lease == nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\tledger.DeliverJobNotice(jobID)")], [BIN_JOB_FAST]),
 ]
+
+originals = {}
+for _, _, edits, _ in FAULTS:
+    for rel, _, _ in edits:
+        if rel not in originals:
+            originals[rel] = open(os.path.join(wt, rel)).read()
+
+def restore_all():
+    for rel, content in originals.items():
+        open(os.path.join(wt, rel), "w").write(content)
 
 caught = 0
 try:
     for prop, fault, edits, cmds in FAULTS:
-        text = orig
-        for old, new in edits:
-            if old not in text:
-                print(f"DRILL BROKEN: {fault!r}: text to replace not found: {old[:60]!r}"); sys.exit(2)
-            text = text.replace(old, new)
-        open(src, "w").write(text)
+        restore_all()
+        texts = dict(originals)
+        for rel, old, new in edits:
+            if old not in texts[rel]:
+                print(f"DRILL BROKEN: {fault!r}: text to replace not found in {rel}: {old[:60]!r}"); sys.exit(2)
+            texts[rel] = texts[rel].replace(old, new, 1)
+        for rel, _, _ in edits:
+            open(os.path.join(wt, rel), "w").write(texts[rel])
         failed, build_broken = [], False
         for cmd in cmds:
             p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True)
@@ -102,6 +123,6 @@ try:
         caught += verdict == "CAUGHT"
         print(f"{verdict:7} {prop} {fault}: {', '.join(names) or '-'}", flush=True)
 finally:
-    open(src, "w").write(orig)
+    restore_all()
 print(f"{caught}/{len(FAULTS)} faults caught")
 sys.exit(0 if caught == len(FAULTS) else 1)

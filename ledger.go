@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -69,8 +70,11 @@ const (
 
 	ledgerFileName      = "ledger.db"
 	ledgerDriver        = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion = 1
+	ledgerSchemaVersion = 2
 )
+
+// errPoolBusy is returned by ClaimImmediate when the pool is already held.
+var errPoolBusy = errors.New("pool is already held")
 
 // States of a lease that has not ended.
 const (
@@ -97,6 +101,8 @@ CREATE TABLE lease (
     state         TEXT    NOT NULL CHECK (state IN ('waiting', 'holding')),
     owner         TEXT    NOT NULL,
     pid           INTEGER NOT NULL,
+    pgid          INTEGER NOT NULL DEFAULT 0,
+    token         TEXT    NOT NULL DEFAULT '',
     boot_id       TEXT    NOT NULL CHECK (boot_id <> ''),
     queued_up_ms  INTEGER NOT NULL,
     expires_up_ms INTEGER NOT NULL,
@@ -126,6 +132,41 @@ WHEN old.state = 'holding' AND new.state <> 'holding'
 BEGIN
     SELECT RAISE(ABORT, 'a holder does not go back to waiting');
 END;
+
+CREATE TABLE job_notify (
+    job_id        TEXT    PRIMARY KEY,
+    lease_id      INTEGER NOT NULL,
+    kind          TEXT    NOT NULL CHECK (kind IN ('webhook', 't3')),
+    target        TEXT    NOT NULL,
+    token         TEXT    NOT NULL DEFAULT '',
+    cli_path      TEXT    NOT NULL DEFAULT '',
+    sent_at       TEXT,
+    sent_state    TEXT,
+    last_error    TEXT    NOT NULL DEFAULT '',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    claim_up_ms   INTEGER NOT NULL DEFAULT 0,
+    claim_boot_id TEXT    NOT NULL DEFAULT ''
+) STRICT;
+`
+
+const ledgerMigrateV1ToV2 = `
+ALTER TABLE lease ADD COLUMN pgid INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE lease ADD COLUMN token TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE job_notify (
+    job_id        TEXT    PRIMARY KEY,
+    lease_id      INTEGER NOT NULL,
+    kind          TEXT    NOT NULL CHECK (kind IN ('webhook', 't3')),
+    target        TEXT    NOT NULL,
+    token         TEXT    NOT NULL DEFAULT '',
+    cli_path      TEXT    NOT NULL DEFAULT '',
+    sent_at       TEXT,
+    sent_state    TEXT,
+    last_error    TEXT    NOT NULL DEFAULT '',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    claim_up_ms   INTEGER NOT NULL DEFAULT 0,
+    claim_boot_id TEXT    NOT NULL DEFAULT ''
+) STRICT;
 `
 
 // machineClock is what the ledger needs to know about time on this
@@ -144,10 +185,11 @@ type machineClock interface {
 
 // Ledger is this process's connection to the machine's ledger.
 type Ledger struct {
-	db    *sql.DB
-	clock machineClock
-	rand  func() float64      // uniform in [0, 1)
-	sleep func(time.Duration) // how a retry or a waiter pauses
+	db          *sql.DB
+	clock       machineClock
+	rand        func() float64                     // uniform in [0, 1)
+	sleep       func(time.Duration)                // how a retry or a waiter pauses
+	killStalled func(pgid int, token string) error // kills a lapsed exclusive-pool holder
 }
 
 // LedgerFile returns the machine's ledger: ledger.db beside the jobs
@@ -200,7 +242,15 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 	// Go, rather than contending inside SQLite.
 	db.SetMaxOpenConns(1)
 
-	l := &Ledger{db: db, clock: clock, rand: rand.Float64, sleep: time.Sleep}
+	l := &Ledger{
+		db:    db,
+		clock: clock,
+		rand:  rand.Float64,
+		sleep: time.Sleep,
+		killStalled: func(pgid int, token string) error {
+			return killVerifiedProcessGroup(pgid, token, stalledKillGrace)
+		},
+	}
 	err = l.write(l.patience(), func(tx *sql.Tx) error {
 		var version int
 		if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -211,9 +261,14 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 			return nil
 		case version > ledgerSchemaVersion:
 			return fmt.Errorf("%s was written by a newer cv (schema %d, this cv knows %d)", path, version, ledgerSchemaVersion)
-		}
-		if _, err := tx.Exec(ledgerSchema); err != nil {
-			return err
+		case version == 1:
+			if _, err := tx.Exec(ledgerMigrateV1ToV2); err != nil {
+				return err
+			}
+		default:
+			if _, err := tx.Exec(ledgerSchema); err != nil {
+				return err
+			}
 		}
 		// PRAGMA takes no bound parameters; the value is a constant.
 		_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", ledgerSchemaVersion))
@@ -313,6 +368,15 @@ type LeaseRequest struct {
 	Pool     string
 	Priority int    // higher is admitted first
 	Owner    string // who is asking, for people reading the ledger
+	Token    string // UUID identifying the process/recipe holding this lease
+}
+
+// HolderInfo identifies a lease's holding process group.
+type HolderInfo struct {
+	ID    int64
+	PID   int
+	PGID  int
+	Token string
 }
 
 // Enqueue joins the queue for a pool and returns the new lease's id. The
@@ -323,9 +387,9 @@ func (l *Ledger) Enqueue(req *LeaseRequest) (int64, error) {
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		now := l.uptimeMS()
 		res, err := tx.Exec(`
-			INSERT INTO lease (pool, priority, state, owner, pid, boot_id, queued_up_ms, expires_up_ms, queued_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), l.clock.BootID(),
+			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, boot_id, queued_up_ms, expires_up_ms, queued_at)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, l.clock.BootID(),
 			now, now+leaseTTL.Milliseconds(), l.wallText())
 		if err != nil {
 			return err
@@ -337,6 +401,69 @@ func (l *Ledger) Enqueue(req *LeaseRequest) (int64, error) {
 		return 0, fmt.Errorf("ledger: joining pool %q: %w", req.Pool, err)
 	}
 	return id, nil
+}
+
+// ClaimImmediate takes an exclusive (size 1) slot immediately without
+// queuing, returning errPoolBusy if another live lease already holds it.
+// Used for detached-job liveness leases.
+func (l *Ledger) ClaimImmediate(req *LeaseRequest) (int64, error) {
+	var id int64
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		now := l.uptimeMS()
+		boot := l.clock.BootID()
+		wall := l.wallText()
+
+		var holders int
+		if err := tx.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts,
+			req.Pool, leaseHolding, boot, now).Scan(&holders); err != nil {
+			return err
+		}
+		if holders > 0 {
+			return errPoolBusy
+		}
+		// Mark any lapsed open rows on this pool as lapsed so the history
+		// reflects them cleanly.
+		if _, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE pool = ? AND ended_at IS NULL`,
+			wall, endLapsed, req.Pool); err != nil {
+			return err
+		}
+		res, err := tx.Exec(`
+			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, boot_id, queued_up_ms, expires_up_ms, queued_at, admitted_at)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+			req.Pool, req.Priority, leaseHolding, req.Owner, os.Getpid(), req.Token, boot,
+			now, now+leaseTTL.Milliseconds(), wall, wall)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, errPoolBusy) {
+			return 0, err
+		}
+		return 0, fmt.Errorf("ledger: claiming %q: %w", req.Pool, err)
+	}
+	return id, nil
+}
+
+// SetProcess records the live process id, process group id, and identity
+// token on an open lease row. It is a no-op if the lease has already ended.
+func (l *Ledger) SetProcess(id int64, pid, pgid int, token string) error {
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		if token != "" {
+			_, err := tx.Exec(`UPDATE lease SET pid = ?, pgid = ?, token = ? WHERE id = ? AND ended_at IS NULL`,
+				pid, pgid, token, id)
+			return err
+		}
+		_, err := tx.Exec(`UPDATE lease SET pid = ?, pgid = ? WHERE id = ? AND ended_at IS NULL`,
+			pid, pgid, id)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("ledger: recording process for lease %d: %w", id, err)
+	}
+	return nil
 }
 
 // Standing is where a lease stands after its owner has visited.
@@ -354,8 +481,19 @@ const (
 // first, earliest arrival among equals. A waiter that is not admitted has
 // its lease renewed when that is due.
 func (l *Ledger) TryAdmit(id int64, size int) (Standing, error) {
+	standing, _, err := l.tryAdmit(id, size)
+	return standing, err
+}
+
+// tryAdmit is TryAdmit, additionally returning any same-boot lapsed holders
+// of an exclusive (size == 1) pool that this admission superseded. Those
+// rows are marked lapsed inside the admission transaction so only the
+// winning waiter kills their stalled process groups.
+func (l *Ledger) tryAdmit(id int64, size int) (Standing, []HolderInfo, error) {
 	var standing Standing
+	var lapsed []HolderInfo
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		lapsed = nil
 		now := l.uptimeMS()
 		boot := l.clock.BootID()
 
@@ -393,8 +531,38 @@ func (l *Ledger) TryAdmit(id int64, size int) (Standing, error) {
 				if waiter != id {
 					continue
 				}
+				wall := l.wallText()
+				if size == 1 {
+					rows, err := tx.Query(`
+						SELECT id, pid, pgid, token FROM lease
+						WHERE pool = ? AND state = ? AND ended_at IS NULL AND boot_id = ? AND expires_up_ms <= ? AND id <> ?`,
+						pool, leaseHolding, boot, now, id)
+					if err != nil {
+						return err
+					}
+					for rows.Next() {
+						var h HolderInfo
+						if err := rows.Scan(&h.ID, &h.PID, &h.PGID, &h.Token); err != nil {
+							rows.Close()
+							return err
+						}
+						lapsed = append(lapsed, h)
+					}
+					if err := rows.Close(); err != nil {
+						return err
+					}
+					if err := rows.Err(); err != nil {
+						return err
+					}
+					for _, h := range lapsed {
+						if _, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL`,
+							wall, endLapsed, h.ID); err != nil {
+							return err
+						}
+					}
+				}
 				_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ? WHERE id = ?`,
-					leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), id)
+					leaseHolding, wall, now+leaseTTL.Milliseconds(), id)
 				standing = StandingHolding
 				return err
 			}
@@ -407,9 +575,9 @@ func (l *Ledger) TryAdmit(id int64, size int) (Standing, error) {
 		return err
 	})
 	if err != nil {
-		return 0, fmt.Errorf("ledger: lease %d: %w", id, err)
+		return 0, nil, fmt.Errorf("ledger: lease %d: %w", id, err)
 	}
-	return standing, nil
+	return standing, lapsed, nil
 }
 
 // queueOrder returns the waiters of a pool in the order they are to be
@@ -511,6 +679,27 @@ func (l *Ledger) End(id int64) error {
 	return nil
 }
 
+// Revoke marks an open lease as revoked (or lapsed if its expiry already
+// passed). Ending a lease twice is harmless.
+func (l *Ledger) Revoke(id int64) error {
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		now := l.uptimeMS()
+		boot := l.clock.BootID()
+		wall := l.wallText()
+		if _, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND `+leaseCounts,
+			wall, endRevoked, id, boot, now); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL`,
+			wall, endLapsed, id)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("ledger: revoking lease %d: %w", id, err)
+	}
+	return nil
+}
+
 // Holders returns the leases occupying slots in a pool, oldest first.
 func (l *Ledger) Holders(pool string) ([]int64, error) {
 	var ids []int64
@@ -534,6 +723,30 @@ func (l *Ledger) Holders(pool string) ([]int64, error) {
 	return ids, err
 }
 
+// ActiveHolders returns the live holders of a pool with their process
+// identity details, oldest first.
+func (l *Ledger) ActiveHolders(pool string) ([]HolderInfo, error) {
+	var out []HolderInfo
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		out = nil
+		rows, err := tx.Query(`SELECT id, pid, pgid, token FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts+` ORDER BY id`,
+			pool, leaseHolding, l.clock.BootID(), l.uptimeMS())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var h HolderInfo
+			if err := rows.Scan(&h.ID, &h.PID, &h.PGID, &h.Token); err != nil {
+				return err
+			}
+			out = append(out, h)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 // Queue returns the waiters of a pool in the order they are to be
 // admitted.
 func (l *Ledger) Queue(pool string) ([]int64, error) {
@@ -548,11 +761,52 @@ func (l *Ledger) Queue(pool string) ([]int64, error) {
 // Lease is a slot this process holds. A goroutine keeps it renewed until
 // Release.
 type Lease struct {
-	ledger *Ledger
-	id     int64
-	lost   chan struct{} // closed if the lease lapsed while held
-	stop   chan struct{} // closed by Release
-	kept   chan struct{} // closed when the renewing goroutine has ended
+	ledger      *Ledger
+	id          int64
+	lost        chan struct{} // closed if the lease lapsed while held
+	stop        chan struct{} // closed by Release
+	kept        chan struct{} // closed when the renewing goroutine has ended
+	releaseOnce sync.Once
+	releaseErr  error
+}
+
+// ID returns the ledger row id of this lease.
+func (h *Lease) ID() int64 { return h.id }
+
+// SetProcess records the process id and process group id holding this
+// lease.
+func (h *Lease) SetProcess(pid, pgid int) error {
+	return h.ledger.SetProcess(h.id, pid, pgid, "")
+}
+
+// Adopt attaches a renewal loop to an already-claimed holding lease
+// (such as a detached job lease claimed by StartJob before exec).
+func (l *Ledger) Adopt(id int64) (*Lease, error) {
+	var expiresMS int64
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		now := l.uptimeMS()
+		boot := l.clock.BootID()
+		var exp int64
+		err := tx.QueryRow(`SELECT expires_up_ms FROM lease WHERE id = ? AND state = ? AND `+leaseCounts,
+			id, leaseHolding, boot, now).Scan(&exp)
+		if err != nil {
+			return err
+		}
+		expiresMS = exp
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ledger: adopting lease %d: %w", id, err)
+	}
+	lease := &Lease{
+		ledger: l,
+		id:     id,
+		lost:   make(chan struct{}),
+		stop:   make(chan struct{}),
+		kept:   make(chan struct{}),
+	}
+	go lease.keep(time.Duration(expiresMS) * time.Millisecond)
+	return lease, nil
 }
 
 // AcquireArgs describes a slot to wait for.
@@ -570,7 +824,7 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 		return nil, err
 	}
 	for announced := false; ; {
-		standing, err := l.TryAdmit(id, args.Size)
+		standing, lapsed, err := l.tryAdmit(id, args.Size)
 		if err != nil {
 			return nil, err
 		}
@@ -587,6 +841,15 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 			// taking it from now errs towards a late deadline by less
 			// than the margin every retry already leaves.
 			go lease.keep(l.clock.Uptime() + leaseTTL)
+			// On an exclusive pool, kill any stalled predecessor whose
+			// lease lapsed before letting this holder start its recipe.
+			if args.Size == 1 && l.killStalled != nil {
+				for _, old := range lapsed {
+					if old.PGID > 1 && old.Token != "" {
+						_ = l.killStalled(old.PGID, old.Token)
+					}
+				}
+			}
 			return lease, nil
 		case StandingLapsed:
 			// This process went too long without visiting. Its old
@@ -632,9 +895,12 @@ func (h *Lease) keep(expires time.Duration) {
 // else's.
 func (h *Lease) Lost() <-chan struct{} { return h.lost }
 
-// Release gives the slot back.
+// Release gives the slot back. Safe to call more than once.
 func (h *Lease) Release() error {
-	close(h.stop)
-	<-h.kept
-	return h.ledger.End(h.id)
+	h.releaseOnce.Do(func() {
+		close(h.stop)
+		<-h.kept
+		h.releaseErr = h.ledger.End(h.id)
+	})
+	return h.releaseErr
 }
