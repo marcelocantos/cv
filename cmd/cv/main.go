@@ -5,11 +5,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 
 	"github.com/marcelocantos/cv"
@@ -44,20 +47,29 @@ func realMain() int {
 		agentsGuide = flag.Bool("help-agent", false, "print the cv agents guide")
 		showVersion = flag.Bool("version", false, "print version and exit")
 
-		detach       = flag.Bool("detach", false, "run as a detached job: print a job id and return")
-		webhook      = flag.String("webhook", "", "POST JSON completion notice to `URL` when a detached job ends (or CV_WEBHOOK_URL)")
-		webhookToken = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
-		noNotify     = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
-		status       = flag.Bool("status", false, "list detached jobs")
-		logID        = flag.String("log", "", "print the log of detached job `ID`")
-		followID     = flag.String("follow", "", "print the log of detached job `ID` until the job ends")
-		waitID       = flag.String("wait", "", "wait for detached job `ID`; exit with its exit status")
-		cancelID     = flag.String("cancel", "", "stop detached job `ID` and its recipes")
-		resume       = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
-		cleanJobs    = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
+		detach        = flag.Bool("detach", false, "run as a detached job: print a job id and return")
+		poolFlag      = flag.String("pool", "", "hold a slot in pool `NAME` when running an ad-hoc command after --")
+		webhook       = flag.String("webhook", "", "POST JSON completion notice to `URL` when a detached job ends (or CV_WEBHOOK_URL)")
+		webhookToken  = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
+		noNotify      = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
+		status        = flag.Bool("status", false, "list detached jobs")
+		pools         = flag.Bool("pools", false, "show machine-wide pools, live holders, and queued waiters")
+		jsonOut       = flag.Bool("json", false, "format -status or -pools output as JSON")
+		logID         = flag.String("log", "", "print the log of detached job `ID`")
+		followID      = flag.String("follow", "", "print the log of detached job `ID` until the job ends")
+		waitID        = flag.String("wait", "", "wait for detached job `ID`; exit with its exit status")
+		cancelID      = flag.String("cancel", "", "stop detached job `ID` and its recipes")
+		resume        = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
+		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
+		daemon        = flag.Bool("daemon", false, "run the thin cv daemon on cvd.sock (restart-safe over ledger.db)")
+		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
-	flag.Parse()
+
+	flagPart, cmdArgv, hasCmd := splitDashDash(os.Args[1:])
+	if err := flag.CommandLine.Parse(flagPart); err != nil {
+		return 2
+	}
 
 	args := flag.Args()
 
@@ -77,14 +89,42 @@ func realMain() int {
 		return 0
 	}
 
-	// Job management acts on the registry, not on a cvfile.
-	if *status || *logID != "" || *followID != "" || *waitID != "" || *cancelID != "" || *resume || *cleanJobs {
-		code, err := manageJobs(*status, *logID, *followID, *waitID, *cancelID, *resume, *cleanJobs, args)
+	if *daemon {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		if err := cv.RunDaemon(ctx, &cv.DaemonOptions{
+			Version:       version,
+			ResumeOnStart: *resumeOnStart,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	// Job and pool management act on the machine ledger, not on a cvfile.
+	if *status || *pools || *logID != "" || *followID != "" || *waitID != "" || *cancelID != "" || *resume || *cleanJobs {
+		code, err := manageJobs(*status, *pools, *jsonOut, *logID, *followID, *waitID, *cancelID, *resume, *cleanJobs, args)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}
 		return code
+	}
+
+	if *poolFlag != "" && !hasCmd {
+		fmt.Fprintln(os.Stderr, "cv: -pool applies only to ad-hoc commands after -- (in a cvfile, declare [pool: name] on the rule)")
+		return 1
+	}
+	if hasCmd && len(cmdArgv) == 0 {
+		fmt.Fprintln(os.Stderr, "cv: missing command after --")
+		return 1
+	}
+	if *poolFlag != "" {
+		if err := cv.ValidatePoolName(*poolFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
 	}
 
 	// The job starts where the caller stands, and applies -C itself.
@@ -104,9 +144,11 @@ func realMain() int {
 	if *detach {
 		// Fail here, in front of the caller, for the mistake that would
 		// otherwise only show up in a job log.
-		if _, err := os.Stat(*file); err != nil {
-			fmt.Fprintf(os.Stderr, "cv: cannot open %s: %s\n", *file, err)
-			return 1
+		if !hasCmd {
+			if _, err := os.Stat(*file); err != nil {
+				fmt.Fprintf(os.Stderr, "cv: cannot open %s: %s\n", *file, err)
+				return 1
+			}
 		}
 		notify, err := resolveNotifySpec(*webhook, *webhookToken, *noNotify)
 		if err != nil {
@@ -118,13 +160,17 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}
-		job, err := cv.StartJob(&cv.StartJobArgs{
+		startArgs := &cv.StartJobArgs{
 			Exe:    exe,
 			Dir:    startDir,
 			Args:   withoutDetach(os.Args[1:]),
 			Env:    withoutNotifySecrets(os.Environ()),
 			Notify: notify,
-		})
+		}
+		job, viaDaemon, err := cv.TryDaemonStartJob(startArgs)
+		if !viaDaemon {
+			job, err = cv.StartJob(startArgs)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
@@ -135,11 +181,48 @@ func realMain() int {
 		return 0
 	}
 
+	if hasCmd {
+		code, err := cv.RunAdhocCommand(&cv.AdhocCommandArgs{
+			Pool:     *poolFlag,
+			Priority: *priority,
+			Argv:     cmdArgv,
+		})
+		if err != nil && code == 1 {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+		}
+		return code
+	}
+
 	if err := run(*file, *verbose, *force, *dryRun, *jobs, *priority, *why, *graph, *showState, *complete, *verify, args); err != nil {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 		return 1
 	}
 	return 0
+}
+
+// splitDashDash separates flags before an explicit `--` from an ad-hoc
+// command after `--`. It walks flags the same way flag.Parse does so a
+// flag's value equal to "--" is not mistaken for the separator.
+func splitDashDash(raw []string) (flagPart, cmdArgv []string, hasCmd bool) {
+	for i := 0; i < len(raw); i++ {
+		a := raw[i]
+		if a == "--" {
+			return raw[:i], raw[i+1:], true
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			return raw, nil, false
+		}
+		name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		f := flag.Lookup(name)
+		if f == nil || hasValue {
+			continue
+		}
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
+		i++ // skip flag's separate value
+	}
+	return raw, nil, false
 }
 
 // resolveNotifySpec chooses how a detached job reports completion: an
@@ -227,8 +310,8 @@ func withoutDetach(args []string) []string {
 	return out
 }
 
-// manageJobs carries out the job-registry flags and returns cv's exit code.
-func manageJobs(status bool, logID, followID, waitID, cancelID string, resume, cleanJobs bool, args []string) (int, error) {
+// manageJobs carries out the job- and pool-registry flags and returns cv's exit code.
+func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID string, resume, cleanJobs bool, args []string) (int, error) {
 	if cancelID != "" {
 		if err := cv.CancelJob(cancelID); err != nil {
 			return 1, err
@@ -237,30 +320,43 @@ func manageJobs(status bool, logID, followID, waitID, cancelID string, resume, c
 	}
 
 	if resume {
-		exe, err := os.Executable()
+		resumed, viaDaemon, err := cv.TryDaemonResumeJobs(args)
 		if err != nil {
 			return 1, err
 		}
-		ids := args
-		if len(ids) == 0 {
-			jobs, err := cv.ListJobs()
+		if viaDaemon {
+			for _, id := range resumed {
+				fmt.Println(id)
+			}
+			if len(resumed) == 0 {
+				fmt.Fprintln(os.Stderr, "cv: no interrupted jobs")
+			}
+		} else {
+			exe, err := os.Executable()
 			if err != nil {
 				return 1, err
 			}
-			for _, j := range jobs {
-				if j.State == cv.JobInterrupted {
-					ids = append(ids, j.ID)
+			ids := args
+			if len(ids) == 0 {
+				jobs, err := cv.ListJobs()
+				if err != nil {
+					return 1, err
+				}
+				for _, j := range jobs {
+					if j.State == cv.JobInterrupted {
+						ids = append(ids, j.ID)
+					}
 				}
 			}
-		}
-		for _, id := range ids {
-			if err := cv.ResumeJob(exe, id); err != nil {
-				return 1, err
+			for _, id := range ids {
+				if err := cv.ResumeJob(exe, id); err != nil {
+					return 1, err
+				}
+				fmt.Println(id)
 			}
-			fmt.Println(id)
-		}
-		if len(ids) == 0 {
-			fmt.Fprintln(os.Stderr, "cv: no interrupted jobs")
+			if len(ids) == 0 {
+				fmt.Fprintln(os.Stderr, "cv: no interrupted jobs")
+			}
 		}
 	}
 
@@ -296,17 +392,81 @@ func manageJobs(status bool, logID, followID, waitID, cancelID string, resume, c
 		if err != nil {
 			return 1, err
 		}
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "ID\tSTATE\tEXIT\tSTARTED\tDIR\tARGS")
-		for _, j := range jobs {
-			exit := "-"
-			if j.State == cv.JobDone || j.State == cv.JobFailed {
-				exit = fmt.Sprint(j.ExitCode)
+		if jsonOut {
+			if jobs == nil {
+				jobs = []*cv.JobStatus{}
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, exit,
-				j.Created.Local().Format("2006-01-02 15:04"), j.Dir, strings.Join(j.Args, " "))
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(jobs); err != nil {
+				return 1, err
+			}
+		} else {
+			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(w, "ID\tSTATE\tEXIT\tPOOL\tSTARTED\tDIR\tARGS")
+			for _, j := range jobs {
+				exit := "-"
+				if j.State == cv.JobDone || j.State == cv.JobFailed {
+					exit = fmt.Sprint(j.ExitCode)
+				}
+				poolCol := formatJobPools(j.Leases)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, exit, poolCol,
+					j.Created.Local().Format("2006-01-02 15:04"), j.Dir, strings.Join(j.Args, " "))
+			}
+			w.Flush()
 		}
-		w.Flush()
+	}
+
+	if pools {
+		sizes, err := cv.LoadPoolSizes()
+		if err != nil {
+			return 1, err
+		}
+		ledger, err := cv.OpenLedger("")
+		if err != nil {
+			return 1, err
+		}
+		snaps, err := ledger.PoolSnapshots(sizes)
+		ledger.Close()
+		if err != nil {
+			return 1, err
+		}
+		if jsonOut {
+			if snaps == nil {
+				snaps = []cv.PoolSnapshot{}
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(snaps); err != nil {
+				return 1, err
+			}
+		} else {
+			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(w, "POOL\tSIZE\tHOLDING\tWAITING\tDETAIL")
+			for _, p := range snaps {
+				var parts []string
+				for _, h := range p.Holders {
+					lbl := h.Owner
+					if h.JobID != "" {
+						lbl = fmt.Sprintf("job:%s (%s)", h.JobID, h.Owner)
+					}
+					parts = append(parts, fmt.Sprintf("hold:%s[p%d]", lbl, h.Priority))
+				}
+				for _, wt := range p.Waiters {
+					lbl := wt.Owner
+					if wt.JobID != "" {
+						lbl = fmt.Sprintf("job:%s (%s)", wt.JobID, wt.Owner)
+					}
+					parts = append(parts, fmt.Sprintf("wait#%d:%s[p%d->%d]", wt.QueuePos, lbl, wt.Priority, wt.EffectivePriority))
+				}
+				detail := "-"
+				if len(parts) > 0 {
+					detail = strings.Join(parts, ", ")
+				}
+				fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%s\n", p.Name, p.Size, len(p.Holders), len(p.Waiters), detail)
+			}
+			w.Flush()
+		}
 	}
 
 	if waitID != "" {
@@ -325,6 +485,21 @@ func manageJobs(status bool, logID, followID, waitID, cancelID string, resume, c
 		}
 	}
 	return 0, nil
+}
+
+func formatJobPools(leases []cv.LeaseSnapshot) string {
+	if len(leases) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(leases))
+	for _, l := range leases {
+		if l.State == "waiting" {
+			parts = append(parts, fmt.Sprintf("wait:%s(#%d)", l.Pool, l.QueuePos))
+		} else {
+			parts = append(parts, fmt.Sprintf("hold:%s", l.Pool))
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func run(file string, verbose, force, dryRun bool, jobs, priority int, why, graph, showState, complete, verify bool, args []string) error {

@@ -1,0 +1,547 @@
+// Copyright 2026 The cv Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Thin, stateless, restart-safe daemon (`cv -daemon`).
+//
+// Like iTerm2's session restoration, control (cv -daemon) is separated from
+// execution (detached cv worker processes). Workers run in their own
+// session (Setsid: true), hold their own 30-second SQLite leases in
+// ledger.db, write straight to their own log files, and release their
+// leases + send their webhooks when done.
+//
+// Because all durable state lives in ledger.db and workers are detached:
+//   - Submitting via cvd.sock detaches jobs from T3 Code threads and
+//     caller cgroups/daemons.
+//   - Upgrading or restarting `cv -daemon` (under launchd with
+//     AbandonProcessGroup=true or systemd with KillMode=process) kills zero
+//     running jobs; the new daemon opens ledger.db and sees every live job.
+//   - Jobs spawned during this daemon's lifetime are reaped via cmd.Wait()
+//     for zero zombies and instant crash/OOM webhook delivery; jobs
+//     inherited across a daemon restart fall back to the 30-second lease.
+//   - When no daemon is running (CI, Docker, tests), `cv -d` and `cv -wait`
+//     fall back seamlessly to direct SQLite execution.
+
+package cv
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	daemonSocketName   = "cvd.sock"
+	defaultSweepPeriod = 2 * time.Second
+	maxUnixSocketPath  = 96 // macOS sun_path is 104 bytes including NUL
+)
+
+// DaemonSocketPath returns the Unix socket path for cv -daemon under the
+// current state home. If the state-home path exceeds Unix sun_path limits
+// (common in nested test temp dirs on macOS), a deterministic short path
+// under /tmp keyed by the state home hash is used.
+func DaemonSocketPath() (string, error) {
+	if explicit := os.Getenv("CV_DAEMON_SOCKET"); explicit != "" {
+		return explicit, nil
+	}
+	jobs, err := JobsHome()
+	if err != nil {
+		return "", err
+	}
+	stateDir := filepath.Dir(jobs)
+	candidate := filepath.Join(stateDir, daemonSocketName)
+	if len(candidate) <= maxUnixSocketPath {
+		return candidate, nil
+	}
+	sum := sha256.Sum256([]byte(stateDir))
+	return filepath.Join("/tmp", "cvd-"+hex.EncodeToString(sum[:8])+".sock"), nil
+}
+
+// DaemonOptions configures RunDaemon.
+type DaemonOptions struct {
+	Exe           string        // cv binary for spawning workers; defaults to os.Executable()
+	Version       string        // reported by /health
+	ResumeOnStart bool          // resume interrupted jobs on startup
+	SweepInterval time.Duration // periodic sweep of lapsed notices; default 2s
+}
+
+type daemonStartReq struct {
+	Dir    string      `json:"dir"`
+	Args   []string    `json:"args"`
+	Env    []string    `json:"env"`
+	Notify *NotifySpec `json:"notify,omitempty"`
+}
+
+type daemonResumeReq struct {
+	IDs []string `json:"ids,omitempty"`
+}
+
+type daemonResumeResp struct {
+	Resumed []string `json:"resumed"`
+}
+
+type daemonHealthResp struct {
+	OK      bool   `json:"ok"`
+	PID     int    `json:"pid"`
+	Version string `json:"version"`
+}
+
+type daemonErrorResp struct {
+	Error string `json:"error"`
+}
+
+type daemonState struct {
+	exe     string
+	version string
+	ledger  *Ledger
+
+	mu      sync.Mutex
+	waiters map[string][]chan struct{} // closed when a managed worker exits
+}
+
+func (d *daemonState) subscribe(jobID string) (chan struct{}, func()) {
+	ch := make(chan struct{})
+	d.mu.Lock()
+	d.waiters[jobID] = append(d.waiters[jobID], ch)
+	d.mu.Unlock()
+	return ch, func() {
+		d.mu.Lock()
+		list := d.waiters[jobID]
+		for i, c := range list {
+			if c == ch {
+				d.waiters[jobID] = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(d.waiters[jobID]) == 0 {
+			delete(d.waiters, jobID)
+		}
+		d.mu.Unlock()
+	}
+}
+
+func (d *daemonState) notifyExited(jobID string) {
+	d.mu.Lock()
+	list := d.waiters[jobID]
+	delete(d.waiters, jobID)
+	d.mu.Unlock()
+	for _, ch := range list {
+		close(ch)
+	}
+}
+
+// reapWorker waits for a worker spawned by this daemon to exit. If the
+// worker died abruptly without releasing its lease, MarkLapsed ends the
+// lease immediately (0 ms instead of 30 s) and delivers its notice at once.
+func (d *daemonState) reapWorker(jobID string, leaseID int64, cmd *exec.Cmd) {
+	_ = cmd.Wait()
+	_ = d.ledger.MarkLapsed(leaseID)
+	d.ledger.DeliverJobNotice(jobID)
+	d.notifyExited(jobID)
+}
+
+// RunDaemon starts the thin cv daemon on DaemonSocketPath() and serves
+// until ctx is cancelled. Shutdown closes the socket cleanly without
+// signalling any running detached workers.
+func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
+	if opts == nil {
+		opts = &DaemonOptions{}
+	}
+	exe := opts.Exe
+	if exe == "" {
+		var err error
+		if exe, err = os.Executable(); err != nil {
+			return err
+		}
+	}
+	sweep := opts.SweepInterval
+	if sweep <= 0 {
+		sweep = defaultSweepPeriod
+	}
+
+	sockPath, err := DaemonSocketPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return err
+	}
+	// Refuse a second daemon if the existing socket answers /health;
+	// otherwise remove the stale socket left by an earlier crash or reboot.
+	if daemonHealthy(sockPath) {
+		return fmt.Errorf("cv daemon is already running on %s", sockPath)
+	}
+	_ = os.Remove(sockPath)
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listening on %s: %w", sockPath, err)
+	}
+	_ = os.Chmod(sockPath, 0o600)
+	defer func() {
+		ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return err
+	}
+	defer ledger.Close()
+
+	st := &daemonState{
+		exe:     exe,
+		version: opts.Version,
+		ledger:  ledger,
+		waiters: map[string][]chan struct{}{},
+	}
+
+	if opts.ResumeOnStart {
+		st.resumeInterrupted()
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", st.handleHealth)
+	mux.HandleFunc("/jobs/start", st.handleStart)
+	mux.HandleFunc("/jobs/resume", st.handleResume)
+	mux.HandleFunc("/jobs/wait", st.handleWait)
+
+	srv := &http.Server{Handler: mux}
+
+	// Background sweep for notifications of workers inherited across a
+	// daemon restart whose leases later lapse.
+	sweepStop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(sweep)
+		defer t.Stop()
+		for {
+			select {
+			case <-sweepStop:
+				return
+			case <-t.C:
+				st.ledger.SweepJobNotices()
+			}
+		}
+	}()
+	defer close(sweepStop)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+
+	select {
+	case <-ctx.Done():
+		// Close listener and in-flight HTTP handlers without touching any
+		// running worker processes.
+		_ = srv.Close()
+		return nil
+	case err := <-errCh:
+		if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func (d *daemonState) resumeInterrupted() {
+	jobs, err := ListJobs()
+	if err != nil {
+		return
+	}
+	for _, j := range jobs {
+		if j.State != JobInterrupted {
+			continue
+		}
+		cmd, leaseID, err := resumeJobProcess(d.exe, j.ID)
+		if err != nil {
+			continue
+		}
+		go d.reapWorker(j.ID, leaseID, cmd)
+	}
+}
+
+func (d *daemonState) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeDaemonJSON(w, http.StatusOK, daemonHealthResp{
+		OK:      true,
+		PID:     os.Getpid(),
+		Version: d.version,
+	})
+}
+
+func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeDaemonJSON(w, http.StatusMethodNotAllowed, daemonErrorResp{Error: "method not allowed"})
+		return
+	}
+	var req daemonStartReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
+		return
+	}
+	job, cmd, leaseID, err := startJobProcess(&StartJobArgs{
+		Exe:    d.exe,
+		Dir:    req.Dir,
+		Args:   req.Args,
+		Env:    req.Env,
+		Notify: req.Notify,
+	})
+	if err != nil {
+		writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
+		return
+	}
+	go d.reapWorker(job.ID, leaseID, cmd)
+	writeDaemonJSON(w, http.StatusOK, job)
+}
+
+func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeDaemonJSON(w, http.StatusMethodNotAllowed, daemonErrorResp{Error: "method not allowed"})
+		return
+	}
+	var req daemonResumeReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
+		return
+	}
+	ids := req.IDs
+	if len(ids) == 0 {
+		jobs, err := ListJobs()
+		if err != nil {
+			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
+			return
+		}
+		for _, j := range jobs {
+			if j.State == JobInterrupted {
+				ids = append(ids, j.ID)
+			}
+		}
+	}
+	resumed := make([]string, 0, len(ids))
+	for _, id := range ids {
+		cmd, leaseID, err := resumeJobProcess(d.exe, id)
+		if err != nil {
+			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
+			return
+		}
+		go d.reapWorker(id, leaseID, cmd)
+		resumed = append(resumed, id)
+	}
+	writeDaemonJSON(w, http.StatusOK, daemonResumeResp{Resumed: resumed})
+}
+
+func (d *daemonState) handleWait(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	dir, err := jobDir(id)
+	if err != nil {
+		writeDaemonJSON(w, http.StatusNotFound, daemonErrorResp{Error: err.Error()})
+		return
+	}
+	exited, unsub := d.subscribe(id)
+	defer unsub()
+
+	ticker := time.NewTicker(jobPollInterval)
+	defer ticker.Stop()
+	for {
+		running, err := jobIsRunningWithLedger(d.ledger, id)
+		if err != nil {
+			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
+			return
+		}
+		if !running {
+			d.ledger.DeliverJobNotice(id)
+			st, err := readJobStatusWithLedger(d.ledger, dir)
+			if err != nil {
+				writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
+				return
+			}
+			writeDaemonJSON(w, http.StatusOK, st)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-exited:
+			// Worker exited; loop once to read final status.
+			exited = nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func writeDaemonJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func daemonHTTPClient(sockPath string, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+}
+
+func daemonHealthy(sockPath string) bool {
+	if _, err := os.Stat(sockPath); err != nil {
+		return false
+	}
+	client := daemonHTTPClient(sockPath, 2*time.Second)
+	resp, err := client.Get("http://cvd/health")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var h daemonHealthResp
+	return json.NewDecoder(resp.Body).Decode(&h) == nil && h.OK
+}
+
+// isDaemonUnavailable reports whether err means no daemon is listening on
+// the socket (so the CLI should fall back to direct SQLite execution).
+func isDaemonUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// TryDaemonStartJob submits a detached job to cv -daemon if one is running.
+// ok is false when no daemon is reachable so the caller can fall back to
+// local StartJob.
+func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
+	sockPath, err := DaemonSocketPath()
+	if err != nil {
+		return nil, false, nil
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		return nil, false, nil
+	}
+	body, err := json.Marshal(daemonStartReq{
+		Dir:    args.Dir,
+		Args:   args.Args,
+		Env:    args.Env,
+		Notify: args.Notify,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	client := daemonHTTPClient(sockPath, 15*time.Second)
+	resp, err := client.Post("http://cvd/jobs/start", "application/json", bytes.NewReader(body))
+	if err != nil {
+		if isDaemonUnavailable(err) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var er daemonErrorResp
+		_ = json.NewDecoder(resp.Body).Decode(&er)
+		if er.Error == "" {
+			er.Error = fmt.Sprintf("daemon returned HTTP %d", resp.StatusCode)
+		}
+		return nil, true, errors.New(er.Error)
+	}
+	var j Job
+	if err := json.NewDecoder(resp.Body).Decode(&j); err != nil {
+		return nil, true, err
+	}
+	return &j, true, nil
+}
+
+// TryDaemonResumeJobs asks cv -daemon to resume interrupted jobs (or ids)
+// if a daemon is running.
+func TryDaemonResumeJobs(ids []string) (resumed []string, ok bool, err error) {
+	sockPath, err := DaemonSocketPath()
+	if err != nil {
+		return nil, false, nil
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		return nil, false, nil
+	}
+	body, err := json.Marshal(daemonResumeReq{IDs: ids})
+	if err != nil {
+		return nil, false, err
+	}
+	client := daemonHTTPClient(sockPath, 15*time.Second)
+	resp, err := client.Post("http://cvd/jobs/resume", "application/json", bytes.NewReader(body))
+	if err != nil {
+		if isDaemonUnavailable(err) {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var er daemonErrorResp
+		_ = json.NewDecoder(resp.Body).Decode(&er)
+		if er.Error == "" {
+			er.Error = fmt.Sprintf("daemon returned HTTP %d", resp.StatusCode)
+		}
+		return nil, true, errors.New(er.Error)
+	}
+	var r daemonResumeResp
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return nil, true, err
+	}
+	return r.Resumed, true, nil
+}
+
+// tryDaemonWaitJob waits for job id via cv -daemon if one is running. If
+// the daemon is absent or restarts mid-wait, ok is false so WaitJob falls
+// back transparently to polling ledger.db.
+func tryDaemonWaitJob(id string) (st *JobStatus, ok bool, err error) {
+	sockPath, err := DaemonSocketPath()
+	if err != nil {
+		return nil, false, nil
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		return nil, false, nil
+	}
+	client := daemonHTTPClient(sockPath, 0) // no timeout; blocks until job ends
+	resp, err := client.Get("http://cvd/jobs/wait?id=" + url.QueryEscape(id))
+	if err != nil {
+		// Daemon not running, or restarted mid-wait: fall back to ledger.db.
+		return nil, false, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var er daemonErrorResp
+		_ = json.NewDecoder(resp.Body).Decode(&er)
+		if er.Error == "" {
+			return nil, false, nil
+		}
+		return nil, true, errors.New(er.Error)
+	}
+	var status JobStatus
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		return nil, false, nil
+	}
+	return &status, true, nil
+}

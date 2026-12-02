@@ -70,7 +70,7 @@ const (
 
 	ledgerFileName      = "ledger.db"
 	ledgerDriver        = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion = 2
+	ledgerSchemaVersion = 3
 )
 
 // errPoolBusy is returned by ClaimImmediate when the pool is already held.
@@ -103,6 +103,7 @@ CREATE TABLE lease (
     pid           INTEGER NOT NULL,
     pgid          INTEGER NOT NULL DEFAULT 0,
     token         TEXT    NOT NULL DEFAULT '',
+    job_id        TEXT    NOT NULL DEFAULT '',
     boot_id       TEXT    NOT NULL CHECK (boot_id <> ''),
     queued_up_ms  INTEGER NOT NULL,
     expires_up_ms INTEGER NOT NULL,
@@ -167,6 +168,10 @@ CREATE TABLE job_notify (
     claim_up_ms   INTEGER NOT NULL DEFAULT 0,
     claim_boot_id TEXT    NOT NULL DEFAULT ''
 ) STRICT;
+`
+
+const ledgerMigrateV2ToV3 = `
+ALTER TABLE lease ADD COLUMN job_id TEXT NOT NULL DEFAULT '';
 `
 
 // machineClock is what the ledger needs to know about time on this
@@ -261,13 +266,20 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 			return nil
 		case version > ledgerSchemaVersion:
 			return fmt.Errorf("%s was written by a newer cv (schema %d, this cv knows %d)", path, version, ledgerSchemaVersion)
-		case version == 1:
-			if _, err := tx.Exec(ledgerMigrateV1ToV2); err != nil {
+		case version == 0:
+			if _, err := tx.Exec(ledgerSchema); err != nil {
 				return err
 			}
 		default:
-			if _, err := tx.Exec(ledgerSchema); err != nil {
-				return err
+			if version < 2 {
+				if _, err := tx.Exec(ledgerMigrateV1ToV2); err != nil {
+					return err
+				}
+			}
+			if version < 3 {
+				if _, err := tx.Exec(ledgerMigrateV2ToV3); err != nil {
+					return err
+				}
 			}
 		}
 		// PRAGMA takes no bound parameters; the value is a constant.
@@ -369,6 +381,7 @@ type LeaseRequest struct {
 	Priority int    // higher is admitted first
 	Owner    string // who is asking, for people reading the ledger
 	Token    string // UUID identifying the process/recipe holding this lease
+	JobID    string // detached job id owning this pool request, if any
 }
 
 // HolderInfo identifies a lease's holding process group.
@@ -387,9 +400,9 @@ func (l *Ledger) Enqueue(req *LeaseRequest) (int64, error) {
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		now := l.uptimeMS()
 		res, err := tx.Exec(`
-			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, boot_id, queued_up_ms, expires_up_ms, queued_at)
-			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, l.clock.BootID(),
+			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, boot_id, queued_up_ms, expires_up_ms, queued_at)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, req.JobID, l.clock.BootID(),
 			now, now+leaseTTL.Milliseconds(), l.wallText())
 		if err != nil {
 			return err
@@ -428,9 +441,9 @@ func (l *Ledger) ClaimImmediate(req *LeaseRequest) (int64, error) {
 			return err
 		}
 		res, err := tx.Exec(`
-			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, boot_id, queued_up_ms, expires_up_ms, queued_at, admitted_at)
-			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
-			req.Pool, req.Priority, leaseHolding, req.Owner, os.Getpid(), req.Token, boot,
+			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, boot_id, queued_up_ms, expires_up_ms, queued_at, admitted_at)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+			req.Pool, req.Priority, leaseHolding, req.Owner, os.Getpid(), req.Token, req.JobID, boot,
 			now, now+leaseTTL.Milliseconds(), wall, wall)
 		if err != nil {
 			return err
@@ -903,4 +916,152 @@ func (h *Lease) Release() error {
 		h.releaseErr = h.ledger.End(h.id)
 	})
 	return h.releaseErr
+}
+
+// MarkLapsed immediately marks an open lease row as lapsed. Used by the
+// daemon when waitpid confirms a worker died without releasing its lease.
+func (l *Ledger) MarkLapsed(id int64) error {
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE lease SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL`,
+			l.wallText(), endLapsed, id)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("ledger: marking lease %d lapsed: %w", id, err)
+	}
+	return nil
+}
+
+// LeaseSnapshot is a read-only view of one live lease row, for `cv -pools`
+// and `cv -status`.
+type LeaseSnapshot struct {
+	ID                int64  `json:"id"`
+	Pool              string `json:"pool"`
+	State             string `json:"state"` // "holding" or "waiting"
+	Owner             string `json:"owner"`
+	JobID             string `json:"job_id,omitempty"`
+	PID               int    `json:"pid"`
+	PGID              int    `json:"pgid,omitempty"`
+	Priority          int    `json:"priority"`
+	EffectivePriority int64  `json:"effective_priority"`
+	QueuedAt          string `json:"queued_at"`
+	AdmittedAt        string `json:"admitted_at,omitempty"`
+	ExpiresInMS       int64  `json:"expires_in_ms"`
+	WaitedMS          int64  `json:"waited_ms"`
+	QueuePos          int    `json:"queue_pos,omitempty"` // 1-based for waiters
+}
+
+// PoolSnapshot is a read-only view of one user pool's capacity, live
+// holders, and queued waiters in admission order.
+type PoolSnapshot struct {
+	Name    string          `json:"name"`
+	Size    int             `json:"size"`
+	Holders []LeaseSnapshot `json:"holders"`
+	Waiters []LeaseSnapshot `json:"waiters"`
+}
+
+// PoolSnapshots returns every configured or active user pool (excluding
+// internal "job:*" liveness leases), sorted by pool name, with holders in
+// admission order and waiters in priority+aging order.
+func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error) {
+	byPool := map[string]*PoolSnapshot{}
+	for name, size := range configured {
+		byPool[name] = &PoolSnapshot{
+			Name:    name,
+			Size:    size,
+			Holders: []LeaseSnapshot{},
+			Waiters: []LeaseSnapshot{},
+		}
+	}
+
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		now := l.uptimeMS()
+		boot := l.clock.BootID()
+		rows, err := tx.Query(`
+			SELECT id, pool, state, owner, job_id, pid, pgid, priority,
+			       queued_up_ms, expires_up_ms, queued_at, COALESCE(admitted_at, '')
+			FROM lease
+			WHERE pool NOT LIKE 'job:%' AND `+leaseCounts+`
+			ORDER BY id`,
+			boot, now)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s LeaseSnapshot
+			var queuedUp, expiresUp int64
+			if err := rows.Scan(
+				&s.ID, &s.Pool, &s.State, &s.Owner, &s.JobID, &s.PID, &s.PGID, &s.Priority,
+				&queuedUp, &expiresUp, &s.QueuedAt, &s.AdmittedAt,
+			); err != nil {
+				return err
+			}
+			s.WaitedMS = max(0, now-queuedUp)
+			s.ExpiresInMS = max(0, expiresUp-now)
+			s.EffectivePriority = int64(s.Priority) + s.WaitedMS/agingInterval.Milliseconds()
+
+			ps := byPool[s.Pool]
+			if ps == nil {
+				size := defaultPoolSize
+				if sz, ok := configured[s.Pool]; ok {
+					size = sz
+				}
+				ps = &PoolSnapshot{
+					Name:    s.Pool,
+					Size:    size,
+					Holders: []LeaseSnapshot{},
+					Waiters: []LeaseSnapshot{},
+				}
+				byPool[s.Pool] = ps
+			}
+			if s.State == leaseHolding {
+				ps.Holders = append(ps.Holders, s)
+			} else {
+				ps.Waiters = append(ps.Waiters, s)
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]PoolSnapshot, 0, len(byPool))
+	for _, ps := range byPool {
+		sort.Slice(ps.Waiters, func(i, j int) bool {
+			if ps.Waiters[i].EffectivePriority != ps.Waiters[j].EffectivePriority {
+				return ps.Waiters[i].EffectivePriority > ps.Waiters[j].EffectivePriority
+			}
+			return ps.Waiters[i].ID < ps.Waiters[j].ID
+		})
+		for i := range ps.Waiters {
+			ps.Waiters[i].QueuePos = i + 1
+		}
+		out = append(out, *ps)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// JobLeases returns active user-pool leases grouped by detached job id.
+func (l *Ledger) JobLeases() (map[string][]LeaseSnapshot, error) {
+	pools, err := l.PoolSnapshots(nil)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]LeaseSnapshot{}
+	for _, p := range pools {
+		for _, h := range p.Holders {
+			if h.JobID != "" {
+				out[h.JobID] = append(out[h.JobID], h)
+			}
+		}
+		for _, w := range p.Waiters {
+			if w.JobID != "" {
+				out[w.JobID] = append(out[w.JobID], w)
+			}
+		}
+	}
+	return out, nil
 }

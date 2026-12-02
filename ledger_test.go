@@ -908,3 +908,65 @@ VALUES ('lab', 0, 'holding', 'old', 100, 'boot-0', 1000, 31000, '2026-11-30T00:0
 		t.Fatalf("RegisterJobNotice after migration: %v", err)
 	}
 }
+
+func TestPoolSnapshotsShowHoldersWaitersAndAgingOrder(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+
+	hID, err := l.Enqueue(&LeaseRequest{Pool: "lab", Priority: 0, Owner: "device-test", JobID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := visit(t, l, hID, 1); got != StandingHolding {
+		t.Fatalf("holder standing = %d, want holding", got)
+	}
+	// Internal job lease must be excluded from user PoolSnapshots.
+	if _, err := l.ClaimImmediate(&LeaseRequest{Pool: "job:1", Owner: "job 1", JobID: "1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	lowID, err := l.Enqueue(&LeaseRequest{Pool: "lab", Priority: 0, Owner: "low-job", JobID: "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Age lowID by 2 minutes (effective priority becomes 2).
+	for waited := time.Duration(0); waited < 2*agingInterval; waited += leaseRenewAfter {
+		clock.up += leaseRenewAfter
+		renew(t, l, clock, hID)
+		visit(t, l, lowID, 1)
+	}
+	midID, err := l.Enqueue(&LeaseRequest{Pool: "lab", Priority: 1, Owner: "mid-job", JobID: "3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snaps, err := l.PoolSnapshots(map[string]int{"lab": 1, "unity": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) != 2 || snaps[0].Name != "lab" || snaps[1].Name != "unity" {
+		t.Fatalf("unexpected pools: %+v", snaps)
+	}
+	lab := snaps[0]
+	if len(lab.Holders) != 1 || lab.Holders[0].ID != hID || lab.Holders[0].JobID != "1" {
+		t.Fatalf("lab holders = %+v", lab.Holders)
+	}
+	if len(lab.Waiters) != 2 {
+		t.Fatalf("lab waiters = %+v, want 2", lab.Waiters)
+	}
+	// Aged lowID (priority 0 + 2 aging = 2) must precede midID (priority 1).
+	if lab.Waiters[0].ID != lowID || lab.Waiters[0].EffectivePriority != 2 || lab.Waiters[0].QueuePos != 1 {
+		t.Errorf("waiter[0] = %+v, want id=%d eff=2 pos=1", lab.Waiters[0], lowID)
+	}
+	if lab.Waiters[1].ID != midID || lab.Waiters[1].EffectivePriority != 1 || lab.Waiters[1].QueuePos != 2 {
+		t.Errorf("waiter[1] = %+v, want id=%d eff=1 pos=2", lab.Waiters[1], midID)
+	}
+
+	byJob, err := l.JobLeases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byJob["1"]) != 1 || len(byJob["2"]) != 1 || len(byJob["3"]) != 1 {
+		t.Fatalf("JobLeases = %+v", byJob)
+	}
+}

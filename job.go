@@ -60,13 +60,20 @@ const (
 	JobInterrupted JobState = "interrupted" // its lease lapsed without a result
 )
 
-// JobStatus is a Job together with its current state.
+// JobStatus is a Job together with its current state and active pool leases.
 type JobStatus struct {
 	Job
-	State    JobState
-	ExitCode int       // meaningful for JobDone and JobFailed
-	Finished time.Time // zero unless the job wrote a result
+	State    JobState        `json:"state"`
+	ExitCode int             `json:"exit_code"`          // meaningful for JobDone and JobFailed
+	Finished time.Time       `json:"finished,omitempty"` // zero unless the job wrote a result
+	Leases   []LeaseSnapshot `json:"leases,omitempty"`   // active user-pool leases held/waited by this job
 }
+
+var currentJobID string
+
+// CurrentJobID returns this process's detached job id, or "" if not a
+// detached job.
+func CurrentJobID() string { return currentJobID }
 
 // jobResult is what a job writes as it ends.
 type jobResult struct {
@@ -136,12 +143,27 @@ type StartJobArgs struct {
 // StartJob registers a new job and starts it. It returns once the job's
 // process is running in its own session and holds its liveness lease.
 func StartJob(args *StartJobArgs) (*Job, error) {
-	home, err := JobsHome()
+	job, cmd, _, err := startJobProcess(args)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
+	// The job is now on its own; this short-lived caller must not wait for it.
+	if err := cmd.Process.Release(); err != nil {
 		return nil, err
+	}
+	return job, nil
+}
+
+// startJobProcess registers a new job and starts its detached worker
+// without calling Process.Release(), so a long-lived daemon can wait on
+// cmd for zero zombies and instant crash detection.
+func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
+	home, err := JobsHome()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return nil, nil, 0, err
 	}
 
 	// Allocate the next id. Mkdir is the atomic step: two callers racing
@@ -149,7 +171,7 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 	next := uint64(1)
 	entries, err := os.ReadDir(home)
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
 	for _, e := range entries {
 		if n, err := strconv.ParseUint(e.Name(), 10, 63); err == nil && n >= next {
@@ -164,7 +186,7 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return nil, err
+			return nil, nil, 0, err
 		}
 		next++
 	}
@@ -176,21 +198,22 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 		Env:     args.Env,
 		Created: time.Now(),
 	}
-	if err := launchJob(args.Exe, dir, job, args.Notify); err != nil {
+	cmd, leaseID, err := launchJobProcess(args.Exe, dir, job, args.Notify)
+	if err != nil {
 		os.RemoveAll(dir)
-		return nil, err
+		return nil, nil, 0, err
 	}
-	return job, nil
+	return job, cmd, leaseID, nil
 }
 
-// launchJob claims the job's liveness lease, starts the job's process, and
-// records the attempt. Claiming the lease before starting the process
-// ensures there is no moment at which a started job looks interrupted and
-// no two callers can launch the same job at once.
-func launchJob(exe, dir string, job *Job, notify *NotifySpec) error {
+// launchJobProcess claims the job's liveness lease, starts the job's
+// process, and records the attempt. Claiming the lease before starting
+// the process ensures there is no moment at which a started job looks
+// interrupted and no two callers can launch the same job at once.
+func launchJobProcess(exe, dir string, job *Job, notify *NotifySpec) (*exec.Cmd, int64, error) {
 	ledger, err := OpenLedger("")
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	defer ledger.Close()
 
@@ -199,12 +222,13 @@ func launchJob(exe, dir string, job *Job, notify *NotifySpec) error {
 		Pool:  jobPool(job.ID),
 		Owner: fmt.Sprintf("job %s in %s", job.ID, job.Dir),
 		Token: token,
+		JobID: job.ID,
 	})
 	if errors.Is(err, errPoolBusy) {
-		return fmt.Errorf("job %s is already running", job.ID)
+		return nil, 0, fmt.Errorf("job %s is already running", job.ID)
 	}
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	started := false
 	defer func() {
@@ -221,11 +245,11 @@ func launchJob(exe, dir string, job *Job, notify *NotifySpec) error {
 	job.LeaseID = leaseID
 	job.Token = token
 	if err := writeJSONFile(filepath.Join(dir, "job.json"), job); err != nil {
-		return err
+		return nil, 0, err
 	}
 	if notify != nil {
 		if err := ledger.RegisterJobNotice(job.ID, leaseID, notify); err != nil {
-			return err
+			return nil, 0, err
 		}
 	} else {
 		_ = ledger.UpdateJobNoticeLease(job.ID, leaseID)
@@ -233,7 +257,7 @@ func launchJob(exe, dir string, job *Job, notify *NotifySpec) error {
 
 	log, err := os.OpenFile(filepath.Join(dir, "log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	defer log.Close()
 	if job.Attempts > 1 {
@@ -258,16 +282,15 @@ func launchJob(exe, dir string, job *Job, notify *NotifySpec) error {
 	cmd.Stderr = log
 	cmd.SysProcAttr = detachedProcAttr()
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting job: %w", err)
+		return nil, 0, fmt.Errorf("starting job: %w", err)
 	}
 	started = true
 	pid := cmd.Process.Pid
 	_ = ledger.SetProcess(leaseID, pid, pid, token)
-	// The job is now on its own; this process must not wait for it.
-	if err := cmd.Process.Release(); err != nil {
-		return err
+	if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		return cmd, leaseID, err
 	}
-	return os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
+	return cmd, leaseID, nil
 }
 
 // EnterJob is called by cv at startup, before flag parsing. If this
@@ -291,6 +314,7 @@ func EnterJob() (finish func(exitCode int)) {
 	os.Unsetenv(jobLeaseEnv)
 
 	jobID := filepath.Base(dir)
+	currentJobID = jobID
 	var ledger *Ledger
 	var lease *Lease
 	if leaseID, err := strconv.ParseInt(leaseStr, 10, 64); err == nil && leaseID > 0 {
@@ -424,6 +448,7 @@ func ListJobs() ([]*JobStatus, error) {
 	}
 	defer ledger.Close()
 	ledger.SweepJobNotices()
+	leasesByJob, _ := ledger.JobLeases()
 
 	var jobs []*JobStatus
 	for _, n := range ids {
@@ -431,13 +456,29 @@ func ListJobs() ([]*JobStatus, error) {
 		if err != nil {
 			continue // a directory still being created, or damaged
 		}
+		if st.State == JobRunning {
+			st.Leases = leasesByJob[st.ID]
+		}
 		jobs = append(jobs, st)
 	}
 	return jobs, nil
 }
 
 // WaitJob blocks until the job is no longer running and returns its status.
+// When cv daemon is running it waits on the daemon for instant wakeup,
+// falling back seamlessly to polling ledger.db if the daemon is absent or
+// restarts mid-wait.
 func WaitJob(id string) (*JobStatus, error) {
+	if _, err := jobDir(id); err != nil {
+		return nil, err
+	}
+	if st, ok, err := tryDaemonWaitJob(id); ok {
+		return st, err
+	}
+	return waitJobLedger(id)
+}
+
+func waitJobLedger(id string) (*JobStatus, error) {
 	dir, err := jobDir(id)
 	if err != nil {
 		return nil, err
@@ -543,15 +584,23 @@ func CancelJob(id string) error {
 // ResumeJob starts a job again from its stored description. A running job
 // is refused; any other state is accepted, so a failed job can be retried.
 func ResumeJob(exe, id string) error {
-	dir, err := jobDir(id)
+	cmd, _, err := resumeJobProcess(exe, id)
 	if err != nil {
 		return err
 	}
+	return cmd.Process.Release()
+}
+
+func resumeJobProcess(exe, id string) (*exec.Cmd, int64, error) {
+	dir, err := jobDir(id)
+	if err != nil {
+		return nil, 0, err
+	}
 	var job Job
 	if err := readJSONFile(filepath.Join(dir, "job.json"), &job); err != nil {
-		return err
+		return nil, 0, err
 	}
-	return launchJob(exe, dir, &job, nil)
+	return launchJobProcess(exe, dir, &job, nil)
 }
 
 // RemoveJob deletes a job's record. A running job is refused.

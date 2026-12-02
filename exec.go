@@ -266,6 +266,7 @@ func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error)
 			Priority: e.priority,
 			Owner:    fmt.Sprintf("%s in %s", rule.target, dir),
 			Token:    token,
+			JobID:    CurrentJobID(),
 		},
 		Size: size,
 		Waiting: func() {

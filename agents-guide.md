@@ -427,14 +427,16 @@ For a run that must outlive the shell or agent session that started it.
 There is no daemon: the job is a cv process in its own session.
 
 ```
-id=$(cv -d test)        # start; prints the job id and returns
-cv --wait $id           # block until it ends; exit status is the job's
-cv --log $id            # output so far      (--follow $id: until it ends)
-cv --status             # every job and its state
-cv --cancel $id         # stop the job and its recipes
-cv --resume             # restart every interrupted job
-cv --resume $id         # restart one job, e.g. a failed one
-cv --clean-jobs         # delete records of jobs that are not running
+id=$(cv -d test)                 # start; prints the job id and returns
+id=$(cv -d -pool lab -- cmd ...) # ad-hoc command without a cvfile
+cv --wait $id                    # block until it ends; exit status is the job's
+cv --log $id                     # output so far      (--follow $id: until it ends)
+cv --status [--json]             # every job, its state, and active pool leases
+cv --pools [--json]              # machine-wide pools, live holders, and queued waiters
+cv --cancel $id                  # stop the job and its recipes
+cv --resume [$id...]             # restart interrupted jobs (or given ids)
+cv --clean-jobs                  # delete records of jobs that are not running
+cv --daemon                      # optional thin restart-safe daemon on cvd.sock
 ```
 
 | State | Meaning |

@@ -883,16 +883,42 @@ process, started in its own session, and one directory per job under
 | Flag | Meaning |
 |------|---------|
 | `-d`, `--detach` | Start the run as a job; print its id |
+| `--pool NAME` | Hold a slot in pool `NAME` for an ad-hoc command after `--` |
 | `--webhook URL` | POST a JSON notice to `URL` when the job ends (or `CV_WEBHOOK_URL`) |
 | `--webhook-token TOK` | Optional bearer token for `--webhook` (prefer `CV_WEBHOOK_TOKEN`) |
 | `--no-notify` | Disable automatic end-of-job notifications |
-| `--status` | List jobs and their states |
+| `--status` | List jobs, their states, and active pool leases |
+| `--pools` | Show configured and active pools, live holders, and queued waiters |
+| `--json` | Format `--status` or `--pools` output as JSON |
 | `--log ID` | Print the job's output so far |
 | `--follow ID` | Print the job's output until the job ends |
 | `--wait ID` | Block until the job ends; exit with its status |
 | `--cancel ID` | Stop the job and its recipes |
 | `--resume [ID...]` | Restart the given jobs, or every interrupted job |
 | `--clean-jobs` | Delete the records of jobs that are not running |
+| `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
+| `--resume-on-start` | With `--daemon`, automatically resume interrupted jobs on startup (default true) |
+
+**Ad-hoc commands (`-- <cmd>`).** Passing `--` followed by a command runs
+that command directly without requiring a `cvfile`. Combine with `--pool`,
+`--priority`, `-d`, and `--webhook` to queue plain commands alongside
+project builds in the same machine-wide pools.
+
+**Optional thin daemon (`cv --daemon`).** When `cv --daemon` is running
+(listening on `~/.local/state/cv/cvd.sock`), `cv -d` submits jobs over the
+socket so they launch inside the daemon's own LaunchAgent / systemd unit,
+completely detached from caller threads and cgroups. Like iTerm2's session
+restoration, control and execution are split: every worker still runs in
+its own session (`Setsid: true`), holds its own SQLite lease in
+`ledger.db`, and writes straight to its own log file. Upgrading or
+restarting `cv --daemon` (under `AbandonProcessGroup=true` on macOS or
+`KillMode=process` on Linux) kills zero running jobs; the replacement
+daemon reads `ledger.db` and immediately sees every live worker, while
+`cv --wait` falls back transparently to `ledger.db` if the socket drops
+mid-wait. Workers spawned during the daemon's lifetime are reaped via
+`waitpid` for zero zombies and instant crash/OOM webhook delivery. When no
+daemon is running (CI, containers, tests), `cv -d` falls back directly to
+local detached execution.
 
 **Liveness is a lease in the ledger, not a flock or pid.** Each detached
 job holds an exclusive 30-second lease in `~/.local/state/cv/ledger.db`
