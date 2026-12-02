@@ -833,6 +833,21 @@ UUID, so a reused PID is never signalled.
 The pool is not part of a rule's identity: changing or removing the
 annotation does not make its target stale.
 
+### Machine capacity
+
+```
+!bench [needs: mem=8G cpu=4]: build/app
+    ./bench $input
+```
+
+`[needs: <spec>]` declares free machine resources required before a
+recipe starts (`mem=<size>`, `cpu=<cores|pct%>`, `disk=<size>`). Waiters
+queue on the ledger's `sys:capacity` pool in `--priority` (plus aging)
+order and check live free capacity from `loadmon`
+(`GET http://127.0.0.1:18746/v1/pressure`, overridable via
+`CV_LOADMON_URL`). On a machine without loadmon, cv admits the work and
+warns once. For ad-hoc commands, `--needs` provides the same gate.
+
 ---
 
 ## 13. Command-line interface

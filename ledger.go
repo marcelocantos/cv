@@ -1044,6 +1044,122 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 	return out, nil
 }
 
+// AcquireCapacityArgs describes a machine-capacity gate.
+type AcquireCapacityArgs struct {
+	LeaseRequest
+	Needs       CapacityNeeds
+	Source      CapacitySource
+	Waiting     func(reason string)   // called once if held back
+	Unavailable func(endpoint string) // called once if capacity monitor is absent
+}
+
+// AcquireCapacity waits in priority order on the ledger's "sys:capacity"
+// queue until Source reports enough free capacity for Needs (or admits at
+// once and calls Unavailable if the monitor is unreachable).
+func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
+	req := args.LeaseRequest
+	req.Pool = capacityPoolName
+	id, err := l.Enqueue(&req)
+	if err != nil {
+		return nil, err
+	}
+	announcedWait := false
+	announcedUnavail := false
+	for {
+		reading, _ := args.Source.Read()
+		fits := true
+		reason := ""
+		if !reading.Available {
+			if !announcedUnavail && args.Unavailable != nil {
+				announcedUnavail = true
+				args.Unavailable(args.Source.Endpoint())
+			}
+		} else {
+			fits, reason = reading.Fits(args.Needs)
+		}
+
+		standing, err := l.tryAdmitCapacity(id, fits)
+		if err != nil {
+			return nil, err
+		}
+		switch standing {
+		case StandingHolding:
+			lease := &Lease{
+				ledger: l,
+				id:     id,
+				lost:   make(chan struct{}),
+				stop:   make(chan struct{}),
+				kept:   make(chan struct{}),
+			}
+			go lease.keep(l.clock.Uptime() + leaseTTL)
+			return lease, nil
+		case StandingLapsed:
+			if err := l.End(id); err != nil {
+				return nil, err
+			}
+			if id, err = l.Enqueue(&req); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if !announcedWait && args.Waiting != nil {
+			announcedWait = true
+			if reason == "" {
+				reason = "higher-priority work queued ahead"
+			}
+			args.Waiting(reason)
+		}
+		l.sleep(l.jittered(poolPollInterval))
+	}
+}
+
+func (l *Ledger) tryAdmitCapacity(id int64, fits bool) (Standing, error) {
+	var standing Standing
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		now := l.uptimeMS()
+		boot := l.clock.BootID()
+
+		var state string
+		var expires int64
+		err := tx.QueryRow(`SELECT state, expires_up_ms FROM lease WHERE id = ? AND `+leaseCounts,
+			id, boot, now).Scan(&state, &expires)
+		if errors.Is(err, sql.ErrNoRows) {
+			standing = StandingLapsed
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if state == leaseHolding {
+			standing = StandingHolding
+			return nil
+		}
+
+		if fits {
+			queue, err := queueOrder(tx, capacityPoolName, boot, now)
+			if err != nil {
+				return err
+			}
+			if len(queue) > 0 && queue[0] == id {
+				_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ? WHERE id = ?`,
+					leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), id)
+				standing = StandingHolding
+				return err
+			}
+		}
+
+		standing = StandingWaiting
+		if expires-now <= (leaseTTL - leaseRenewAfter).Milliseconds() {
+			_, err = tx.Exec(`UPDATE lease SET expires_up_ms = ? WHERE id = ?`, now+leaseTTL.Milliseconds(), id)
+		}
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("ledger: capacity lease %d: %w", id, err)
+	}
+	return standing, nil
+}
+
 // JobLeases returns active user-pool leases grouped by detached job id.
 func (l *Ledger) JobLeases() (map[string][]LeaseSnapshot, error) {
 	pools, err := l.PoolSnapshots(nil)

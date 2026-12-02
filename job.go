@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -328,12 +329,16 @@ func EnterJob() (finish func(exitCode int)) {
 		}
 	}
 
+	// Serialize shutdown between SIGTERM and normal return so SIGTERM never
+	// calls os.Exit mid-webhook-delivery while holding a 30 s delivery claim.
+	var finishMu sync.Mutex
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM)
 	doneCh := make(chan struct{})
 	go func() {
 		select {
 		case <-sigCh:
+			finishMu.Lock()
 			killActiveRecipes(3 * time.Second)
 			if lease != nil {
 				_ = lease.Release()
@@ -349,17 +354,24 @@ func EnterJob() (finish func(exitCode int)) {
 	return func(exitCode int) {
 		signal.Stop(sigCh)
 		close(doneCh)
+		finishMu.Lock()
+		defer finishMu.Unlock()
+		cancelled := fileExists(filepath.Join(dir, "cancelled"))
 		// Write the result before releasing the lease so the instant the
 		// lease ends, any reader sees the terminal verdict rather than
 		// "interrupted".
-		if !fileExists(filepath.Join(dir, "cancelled")) {
+		if !cancelled {
 			_ = writeJSONFile(filepath.Join(dir, "result"), &jobResult{ExitCode: exitCode, Finished: time.Now()})
 		}
 		if lease != nil {
 			_ = lease.Release()
 		}
 		if ledger != nil {
-			ledger.DeliverJobNotice(jobID)
+			// When cancelled, CancelJob delivers the notice once the process
+			// group has exited, avoiding a race on the single-use claim.
+			if !cancelled {
+				ledger.DeliverJobNotice(jobID)
+			}
 			_ = ledger.Close()
 		}
 	}

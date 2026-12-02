@@ -40,6 +40,7 @@ type Rule struct {
 	Keep             bool   // [keep] annotation
 	Once             bool   // [once] annotation — a task that is done once per input state
 	Pool             string // [pool: <name>] annotation — machine-wide concurrency limit
+	Needs            string // [needs: <spec>] annotation — required free machine capacity (e.g. mem=8G cpu=4)
 	Fingerprint      string // [fingerprint: command] for non-file artifacts
 	DepsFormat       string // [deps: <format>] — gcc, makefile, etc.
 	Scan             string // [scan: <command>] — cheap pre-pass producing schedulable soft edges

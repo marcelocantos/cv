@@ -264,6 +264,11 @@ runs, so the slot of a cv process that dies is free within 30 seconds.
 Waiting recipes are admitted highest `-priority N` first (default 0), then
 in order of arrival; waiting a minute is worth one level of priority.
 
+`[needs: mem=8G cpu=4 disk=10G]` holds a recipe in priority order until
+live free machine capacity (from loadmon at `127.0.0.1:18746`, or
+`$CV_LOADMON_URL`) satisfies the requirement. If loadmon is unavailable,
+cv admits the work and warns once.
+
 ## Configs
 
 ```

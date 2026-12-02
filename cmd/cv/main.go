@@ -49,6 +49,7 @@ func realMain() int {
 
 		detach        = flag.Bool("detach", false, "run as a detached job: print a job id and return")
 		poolFlag      = flag.String("pool", "", "hold a slot in pool `NAME` when running an ad-hoc command after --")
+		needsFlag     = flag.String("needs", "", "machine capacity `SPEC` required before running an ad-hoc command after -- (e.g. 'mem=8G cpu=4')")
 		webhook       = flag.String("webhook", "", "POST JSON completion notice to `URL` when a detached job ends (or CV_WEBHOOK_URL)")
 		webhookToken  = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
 		noNotify      = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
@@ -116,12 +117,24 @@ func realMain() int {
 		fmt.Fprintln(os.Stderr, "cv: -pool applies only to ad-hoc commands after -- (in a cvfile, declare [pool: name] on the rule)")
 		return 1
 	}
+	if *needsFlag != "" && !hasCmd {
+		fmt.Fprintln(os.Stderr, "cv: -needs applies only to ad-hoc commands after -- (in a cvfile, declare [needs: ...] on the rule)")
+		return 1
+	}
 	if hasCmd && len(cmdArgv) == 0 {
 		fmt.Fprintln(os.Stderr, "cv: missing command after --")
 		return 1
 	}
 	if *poolFlag != "" {
 		if err := cv.ValidatePoolName(*poolFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+	}
+	var adhocNeeds cv.CapacityNeeds
+	if *needsFlag != "" {
+		var err error
+		if adhocNeeds, err = cv.ParseCapacityNeeds(*needsFlag); err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}
@@ -184,6 +197,7 @@ func realMain() int {
 	if hasCmd {
 		code, err := cv.RunAdhocCommand(&cv.AdhocCommandArgs{
 			Pool:     *poolFlag,
+			Needs:    adhocNeeds,
 			Priority: *priority,
 			Argv:     cmdArgv,
 		})

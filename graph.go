@@ -36,16 +36,17 @@ type resolvedRule struct {
 	orderOnlyPrereqs []string
 	recipe           []string
 	isTask           bool
-	keep             bool   // [keep] annotation — don't delete on error
-	once             bool   // [once] annotation — task recorded as done per input state
-	fingerprint      string // [fingerprint: command] for non-file artifacts
-	depsFormat       string // [deps: <format>] — gcc, makefile, ...
-	scan             string // [scan: <command>] — pre-pass producing schedulable soft edges
-	scanFormat       string // [scan-format: <format>] — defaults to "gcc"
-	writes           string // [writes: <spec>] — dynamic outputs (manifest path, trace, ...)
-	reads            string // [reads: <glob>…] — declared read envelope
-	pool             string // [pool: <name>] — slot held while the recipe runs
-	stem             string // first capture value from pattern match
+	keep             bool          // [keep] annotation — don't delete on error
+	once             bool          // [once] annotation — task recorded as done per input state
+	fingerprint      string        // [fingerprint: command] for non-file artifacts
+	depsFormat       string        // [deps: <format>] — gcc, makefile, ...
+	scan             string        // [scan: <command>] — pre-pass producing schedulable soft edges
+	scanFormat       string        // [scan-format: <format>] — defaults to "gcc"
+	writes           string        // [writes: <spec>] — dynamic outputs (manifest path, trace, ...)
+	reads            string        // [reads: <glob>…] — declared read envelope
+	pool             string        // [pool: <name>] — slot held while the recipe runs
+	needs            CapacityNeeds // [needs: <spec>] — free machine capacity required
+	stem             string        // first capture value from pattern match
 }
 
 // tracksState reports whether the rule's runs are recorded in the build
@@ -103,6 +104,7 @@ type patternRule struct {
 	writes                  string
 	reads                   string
 	pool                    string
+	needs                   CapacityNeeds
 }
 
 // BuildGraph constructs a dependency graph from a parsed file.
@@ -312,6 +314,14 @@ func (g *Graph) addRule(r Rule) error {
 		return fmt.Errorf("line %d: invalid pool name %q: use letters, digits, '.', '_' and '-'", r.Line, r.Pool)
 	}
 
+	var parsedNeeds CapacityNeeds
+	if r.Needs != "" {
+		var err error
+		if parsedNeeds, err = ParseCapacityNeeds(r.Needs); err != nil {
+			return fmt.Errorf("line %d: %w", r.Line, err)
+		}
+	}
+
 	// Check if any target is a pattern
 	isPattern := false
 	for _, t := range expandedTargets {
@@ -332,6 +342,7 @@ func (g *Graph) addRule(r Rule) error {
 			writes:      r.Writes,
 			reads:       r.Reads,
 			pool:        r.Pool,
+			needs:       parsedNeeds,
 		}
 		for _, t := range expandedTargets {
 			p, _, err := ParsePattern(t)
@@ -373,6 +384,7 @@ func (g *Graph) addRule(r Rule) error {
 			writes:           r.Writes,
 			reads:            r.Reads,
 			pool:             r.Pool,
+			needs:            parsedNeeds,
 		})
 	}
 
@@ -617,6 +629,7 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				merged.writes = writes
 				merged.reads = pr.reads
 				merged.pool = pr.pool
+				merged.needs = pr.needs
 				merged.stem = stem
 			}
 

@@ -35,11 +35,13 @@ type Executor struct {
 	outputMu sync.Mutex              // serializes buffered output flushes
 	cache    *HashCache              // file content hash cache
 
-	priority  int // standing of this run's pool requests; higher goes first
-	poolOnce  sync.Once
-	poolSizes map[string]int // machine-wide pool sizes, read on first use
-	ledger    *Ledger        // the machine's ledger, opened on first use
-	poolErr   error
+	priority    int // standing of this run's pool requests; higher goes first
+	poolOnce    sync.Once
+	poolSizes   map[string]int // machine-wide pool sizes, read on first use
+	ledger      *Ledger        // the machine's ledger, opened on first use
+	poolErr     error
+	capSource   CapacitySource // live capacity signal (default loadmon)
+	capWarnOnce sync.Once      // warns at most once if loadmon is unavailable
 
 	checkpointMu      sync.Mutex
 	lastCheckpoint    time.Time // when the build database was last saved mid-run
@@ -62,13 +64,14 @@ type buildResult struct {
 // zero value is a reasonable serial-debug mode (one job at a time, no
 // extras). `Jobs == -1` (the conventional "auto") is mapped to NumCPU.
 type ExecutorArgs struct {
-	Verbose      bool
-	Force        bool   // -B: unconditional rebuild
-	DryRun       bool   // -n: print commands without executing
-	Verify       bool   // --verify: error on undeclared in-graph reads
-	Jobs         int    // 0 = unlimited, -1 = NumCPU
-	ConfigSuffix string // partitions depfile/state paths
-	Priority     int    // standing in pool queues; higher is admitted first
+	Verbose        bool
+	Force          bool           // -B: unconditional rebuild
+	DryRun         bool           // -n: print commands without executing
+	Verify         bool           // --verify: error on undeclared in-graph reads
+	Jobs           int            // 0 = unlimited, -1 = NumCPU
+	ConfigSuffix   string         // partitions depfile/state paths
+	Priority       int            // standing in pool queues; higher is admitted first
+	CapacitySource CapacitySource // optional override for live machine capacity (default loadmon)
 }
 
 // NewExecutor constructs an Executor. Pass nil for args to take all
@@ -99,6 +102,7 @@ func NewExecutor(graph *Graph, state *BuildState, vars *Vars, args *ExecutorArgs
 		verify:       args.Verify,
 		configSuffix: args.ConfigSuffix,
 		priority:     args.Priority,
+		capSource:    args.CapacitySource,
 		building:     make(map[string]*buildResult),
 		sem:          sem,
 		cache:        NewHashCache(),
@@ -199,8 +203,21 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		return nil
 	}
 
-	// Take the rule's pool slot before a -j slot: a recipe waiting for a
-	// shared resource must not also hold up unrelated recipes.
+	// Take machine capacity and pool slots before a -j slot: a recipe
+	// waiting for a shared resource must not also hold up unrelated recipes.
+	var capLease *Lease
+	if !rule.needs.Empty() && !e.dryRun {
+		var err error
+		if capLease, err = e.acquireCapacity(rule); err != nil {
+			return err
+		}
+		defer func() {
+			if capLease != nil {
+				_ = capLease.Release()
+			}
+		}()
+	}
+
 	var lease *Lease
 	var leaseToken string
 	if rule.pool != "" && !e.dryRun {
@@ -218,8 +235,13 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 	}
 
 	err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, lease, leaseToken)
+	var relErr error
+	if capLease != nil {
+		relErr = capLease.Release()
+		capLease = nil
+	}
 	if lease == nil {
-		return err
+		return errors.Join(err, relErr)
 	}
 	// A lease lost while the recipe ran means the pool may have admitted
 	// someone else alongside it. The recipe's result cannot be trusted as
@@ -230,7 +252,52 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		err = errors.Join(fmt.Errorf("%q lost its lease on pool %q while its recipe ran", rule.target, rule.pool), err)
 	default:
 	}
-	return errors.Join(err, lease.Release())
+	return errors.Join(err, lease.Release(), relErr)
+}
+
+func (e *Executor) ensureLedger() error {
+	e.poolOnce.Do(func() {
+		if e.poolSizes, e.poolErr = LoadPoolSizes(); e.poolErr == nil {
+			e.ledger, e.poolErr = OpenLedger("")
+		}
+	})
+	return e.poolErr
+}
+
+// acquireCapacity waits until live machine capacity satisfies rule.needs.
+func (e *Executor) acquireCapacity(rule *resolvedRule) (*Lease, error) {
+	if err := e.ensureLedger(); err != nil {
+		return nil, err
+	}
+	src := e.capSource
+	if src == nil {
+		src = NewLoadmonSource()
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	return e.ledger.AcquireCapacity(&AcquireCapacityArgs{
+		LeaseRequest: LeaseRequest{
+			Priority: e.priority,
+			Owner:    fmt.Sprintf("%s (%s) in %s", rule.target, rule.needs.String(), dir),
+			JobID:    CurrentJobID(),
+		},
+		Needs:  rule.needs,
+		Source: src,
+		Waiting: func(reason string) {
+			e.outputMu.Lock()
+			fmt.Fprintf(os.Stderr, "cv: %q is waiting for capacity (%s)\n", rule.target, reason)
+			e.outputMu.Unlock()
+		},
+		Unavailable: func(endpoint string) {
+			e.capWarnOnce.Do(func() {
+				e.outputMu.Lock()
+				fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; admitting work without capacity check\n", endpoint)
+				e.outputMu.Unlock()
+			})
+		},
+	})
 }
 
 // Close releases resources held by the executor (such as its ledger
@@ -244,13 +311,8 @@ func (e *Executor) Close() error {
 
 // acquirePool takes a slot in the rule's pool, waiting for one if need be.
 func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error) {
-	e.poolOnce.Do(func() {
-		if e.poolSizes, e.poolErr = LoadPoolSizes(); e.poolErr == nil {
-			e.ledger, e.poolErr = OpenLedger("")
-		}
-	})
-	if e.poolErr != nil {
-		return nil, e.poolErr
+	if err := e.ensureLedger(); err != nil {
+		return nil, err
 	}
 	size, ok := e.poolSizes[rule.pool]
 	if !ok {

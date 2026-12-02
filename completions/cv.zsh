@@ -13,6 +13,7 @@ _cv() {
         '--priority[standing in pool queues; higher is admitted first]:priority:'
         '(-d --detach)'{-d,--detach}'[run as a detached job and print its id]'
         '--pool[hold a pool slot for an ad-hoc command after --]:pool:'
+        '--needs[machine capacity required for an ad-hoc command after --]:spec:'
         '--webhook[POST JSON completion notice to URL when detached job ends]:url:'
         '--webhook-token[bearer token for --webhook]:token:'
         '--no-notify[disable automatic end-of-job notifications]'

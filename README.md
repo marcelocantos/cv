@@ -177,10 +177,14 @@ for the rationale and prior art.
 | `--graph` | Print dependency subgraph |
 | `--state` | Show build database entries |
 | `--verify` | Error on undeclared reads of in-graph targets (DESIGN.md §11) |
-| `--priority N` | Standing in `[pool:]` queues: higher is admitted first |
+| `--priority N` | Standing in `[pool:]` and `[needs:]` queues: higher is admitted first |
 | `-d`, `--detach` | Run as a job that outlives the calling session; prints a job id |
-| `--status`, `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Inspect and control detached jobs |
+| `--pool NAME`, `--needs SPEC` | Pool slot and machine-capacity gate for an ad-hoc command after `--` |
+| `--webhook URL`, `--webhook-token TOK` | POST JSON completion notice when a detached job ends (or `CV_WEBHOOK_URL`/`CV_WEBHOOK_TOKEN`) |
+| `--status`, `--pools`, `--json` | Inspect detached jobs, machine-wide pools, and queued waiters |
+| `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Read logs, wait for completion, or stop a detached job |
 | `--resume [ID...]` | Restart interrupted jobs; finished rules are skipped |
+| `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
 
 ## License
 

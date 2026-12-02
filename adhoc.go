@@ -26,17 +26,18 @@ func ValidatePoolName(name string) error {
 // AdhocCommandArgs configures a plain command run (after `--`).
 type AdhocCommandArgs struct {
 	Pool     string
+	Needs    CapacityNeeds
 	Priority int
 	Argv     []string
 }
 
-// RunAdhocCommand runs argv directly, optionally holding a slot in Pool at
-// Priority. It returns the command's exit status.
+// RunAdhocCommand runs argv directly, optionally gating on Needs and
+// holding a slot in Pool at Priority. It returns the command's exit status.
 func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 	if len(args.Argv) == 0 {
 		return 1, fmt.Errorf("missing command after --")
 	}
-	if args.Pool == "" {
+	if args.Pool == "" && args.Needs.Empty() {
 		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
@@ -45,16 +46,10 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		return exitCodeOf(err), err
 	}
 
-	if err := ValidatePoolName(args.Pool); err != nil {
-		return 1, err
-	}
-	sizes, err := LoadPoolSizes()
-	if err != nil {
-		return 1, err
-	}
-	size, ok := sizes[args.Pool]
-	if !ok {
-		size = defaultPoolSize
+	if args.Pool != "" {
+		if err := ValidatePoolName(args.Pool); err != nil {
+			return 1, err
+		}
 	}
 	ledger, err := OpenLedger("")
 	if err != nil {
@@ -66,6 +61,65 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+
+	var capLease *Lease
+	if !args.Needs.Empty() {
+		src := NewLoadmonSource()
+		warned := false
+		capLease, err = ledger.AcquireCapacity(&AcquireCapacityArgs{
+			LeaseRequest: LeaseRequest{
+				Priority: args.Priority,
+				Owner:    fmt.Sprintf("%s (%s) in %s", strings.Join(args.Argv, " "), args.Needs.String(), dir),
+				JobID:    CurrentJobID(),
+			},
+			Needs:  args.Needs,
+			Source: src,
+			Waiting: func(reason string) {
+				fmt.Fprintf(os.Stderr, "cv: %q is waiting for capacity (%s)\n", args.Argv[0], reason)
+			},
+			Unavailable: func(endpoint string) {
+				if !warned {
+					warned = true
+					fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; admitting work without capacity check\n", endpoint)
+				}
+			},
+		})
+		if err != nil {
+			return 1, err
+		}
+		defer func() {
+			if capLease != nil {
+				_ = capLease.Release()
+			}
+		}()
+	}
+
+	if args.Pool == "" {
+		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		err = cmd.Run()
+		relErr := capLease.Release()
+		capLease = nil
+		if err != nil {
+			return exitCodeOf(err), errors.Join(err, relErr)
+		}
+		if relErr != nil {
+			return 1, relErr
+		}
+		return 0, nil
+	}
+
+	sizes, err := LoadPoolSizes()
+	if err != nil {
+		return 1, err
+	}
+	size, ok := sizes[args.Pool]
+	if !ok {
+		size = defaultPoolSize
+	}
+
 	token := newToken()
 	lease, err := ledger.Acquire(&AcquireArgs{
 		LeaseRequest: LeaseRequest{
@@ -91,6 +145,10 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 	default:
 	}
 	relErr := lease.Release()
+	if capLease != nil {
+		relErr = errors.Join(relErr, capLease.Release())
+		capLease = nil
+	}
 	if err != nil {
 		return exitCodeOf(err), errors.Join(err, relErr)
 	}
