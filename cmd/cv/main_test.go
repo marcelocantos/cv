@@ -20,7 +20,27 @@ import (
 
 var cvBin string
 
+// outsideWorld lists the variables through which a cv process reaches
+// beyond its test: the caller's T3 thread, a webhook, a running daemon.
+// The suite starts thousands of cv processes, and each would otherwise
+// inherit them. On 2026-12-05 a soak run from an agent's thread posted a
+// "job done" message into that thread for every detached job it started.
+// A test that wants one of these sets it on its own command.
+var outsideWorld = []string{
+	"T3CODE_THREAD_ID",
+	"T3CODE_CLI_PATH",
+	"CV_WEBHOOK_URL",
+	"CV_WEBHOOK_TOKEN",
+	"CV_DAEMON_SOCKET",
+}
+
 func TestMain(m *testing.M) {
+	for _, name := range outsideWorld {
+		if err := os.Unsetenv(name); err != nil {
+			fmt.Fprintf(os.Stderr, "clearing %s: %v\n", name, err)
+			os.Exit(1)
+		}
+	}
 	dir, err := os.MkdirTemp("", "cv-bin-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -34,6 +54,14 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+func TestTheSuiteCannotReachTheOutsideWorld(t *testing.T) {
+	for _, name := range outsideWorld {
+		if value, set := os.LookupEnv(name); set {
+			t.Errorf("%s=%q is set; every cv the suite starts would inherit it", name, value)
+		}
+	}
 }
 
 // project is a directory holding one cvfile.
