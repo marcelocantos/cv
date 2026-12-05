@@ -44,7 +44,10 @@ import (
 )
 
 const (
-	daemonSocketName   = "cvd.sock"
+	daemonSocketName = "cvd.sock"
+	// How long a stopping daemon lets requests in flight finish. A start
+	// request takes milliseconds; this bounds a stuck one.
+	daemonDrainTimeout = 10 * time.Second
 	defaultSweepPeriod = 2 * time.Second
 	maxUnixSocketPath  = 96 // macOS sun_path is 104 bytes including NUL
 )
@@ -76,6 +79,10 @@ type DaemonOptions struct {
 	Version       string        // reported by /health
 	ResumeOnStart bool          // resume interrupted jobs on startup
 	SweepInterval time.Duration // periodic sweep of lapsed notices; default 2s
+
+	// startHook, when set, runs in each start request before the job is
+	// created. Tests use it to hold a request in flight.
+	startHook func()
 }
 
 type daemonStartReq struct {
@@ -83,6 +90,8 @@ type daemonStartReq struct {
 	Args   []string    `json:"args"`
 	Env    []string    `json:"env"`
 	Notify *NotifySpec `json:"notify,omitempty"`
+	// Submission makes the start idempotent (StartJobArgs.Submission).
+	Submission string `json:"submission,omitempty"`
 }
 
 type daemonResumeReq struct {
@@ -110,6 +119,8 @@ type daemonState struct {
 
 	mu      sync.Mutex
 	waiters map[string][]chan struct{} // closed when a managed worker exits
+
+	startHook func() // DaemonOptions.startHook
 }
 
 func (d *daemonState) subscribe(jobID string) (chan struct{}, func()) {
@@ -207,6 +218,8 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 		version: opts.Version,
 		ledger:  ledger,
 		waiters: map[string][]chan struct{}{},
+
+		startHook: opts.startHook,
 	}
 
 	if opts.ResumeOnStart {
@@ -219,7 +232,15 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 	mux.HandleFunc("/jobs/resume", st.handleResume)
 	mux.HandleFunc("/jobs/wait", st.handleWait)
 
-	srv := &http.Server{Handler: mux}
+	// Requests see reqCtx, which shutdown cancels: a long `cv -wait`
+	// then returns at once (its client reads the ledger instead) rather
+	// than holding up the drain below.
+	reqCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+	srv := &http.Server{
+		Handler:     mux,
+		BaseContext: func(net.Listener) context.Context { return reqCtx },
+	}
 
 	// Background sweep for notifications of workers inherited across a
 	// daemon restart whose leases later lapse.
@@ -245,9 +266,17 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 
 	select {
 	case <-ctx.Done():
-		// Close listener and in-flight HTTP handlers without touching any
-		// running worker processes.
-		_ = srv.Close()
+		// Stop accepting, then let requests in flight finish. A start
+		// request cut off after it claimed its submission but before it
+		// launched the worker leaves a job that nobody runs until the next
+		// resume: the client's local retry finds the submission taken.
+		// Workers are in their own sessions and are not touched.
+		cancelRequests()
+		drain, cancelDrain := context.WithTimeout(context.Background(), daemonDrainTimeout)
+		defer cancelDrain()
+		if err := srv.Shutdown(drain); err != nil {
+			_ = srv.Close()
+		}
 		return nil
 	case err := <-errCh:
 		if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {
@@ -292,18 +321,25 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
 		return
 	}
+	if d.startHook != nil {
+		d.startHook()
+	}
 	job, cmd, leaseID, err := startJobProcess(&StartJobArgs{
 		Exe:    d.exe,
 		Dir:    req.Dir,
 		Args:   req.Args,
 		Env:    req.Env,
 		Notify: req.Notify,
+
+		Submission: req.Submission,
 	})
 	if err != nil {
 		writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 		return
 	}
-	go d.reapWorker(job.ID, leaseID, cmd)
+	if cmd != nil { // nil: a start of the same submission launched it already
+		go d.reapWorker(job.ID, leaseID, cmd)
+	}
 	writeDaemonJSON(w, http.StatusOK, job)
 }
 
@@ -447,6 +483,8 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 		Args:   args.Args,
 		Env:    args.Env,
 		Notify: args.Notify,
+
+		Submission: args.Submission,
 	})
 	if err != nil {
 		return nil, false, err

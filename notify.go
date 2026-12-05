@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,12 +33,36 @@ const (
 	NotifyWebhook = "webhook"
 	NotifyT3      = "t3"
 
-	notifyClaimTTL     = 30 * time.Second
 	notifyHTTPTimeout  = 10 * time.Second
 	notifyMaxAttempts  = 4
 	notifyBackoffStart = 100 * time.Millisecond
 	notifyBackoffCap   = 2 * time.Second
+
+	// The longest one delivery can take: every attempt running to its
+	// timeout, with the longest pause between each. A claim must outlast
+	// it, or a second cv process claims the notice and sends it again
+	// while the first is still sending.
+	notifyWorstDelivery = notifyMaxAttempts*(max(notifyHTTPTimeout, notifyT3TimeoutDefault)+notifyT3PipeGrace) +
+		(notifyMaxAttempts-1)*notifyBackoffCap
+	notifyClaimTTL = notifyWorstDelivery + notifyClaimMargin
+	// Room for the ledger writes around the sends.
+	notifyClaimMargin = 10 * time.Second
+
+	// `t3 thread send` starts the T3 app's command-line client, which can
+	// take several seconds on a loaded machine.
+	notifyT3TimeoutDefault = 30 * time.Second
+	notifyT3PipeGrace      = time.Second
 )
+
+// notifyT3Timeout bounds one `t3 thread send`. A variable so a test can
+// reach a timeout without waiting for the real one.
+var notifyT3Timeout = notifyT3TimeoutDefault
+
+// errSendUncertain marks a send that may have been delivered: it timed
+// out after the receiver could already have accepted it. Sending again
+// risks a duplicate, so such a notice is recorded as sent, with the
+// uncertainty as its last error.
+var errSendUncertain = errors.New("may have been delivered")
 
 // NotifySpec describes how cv notifies the caller when a detached job ends.
 type NotifySpec struct {
@@ -297,7 +322,7 @@ func (l *Ledger) deliverClaimedNotice(p *pendingNotice) {
 			}
 		}
 		permanent, sendErr = sendNotice(p, &payload)
-		if sendErr == nil || permanent {
+		if sendErr == nil || permanent || errors.Is(sendErr, errSendUncertain) {
 			break
 		}
 	}
@@ -306,7 +331,7 @@ func (l *Ledger) deliverClaimedNotice(p *pendingNotice) {
 		_ = l.finishNotice(p.jobID, p.kind, p.target, st.State, "")
 		return
 	}
-	if permanent {
+	if permanent || errors.Is(sendErr, errSendUncertain) {
 		_ = l.finishNotice(p.jobID, p.kind, p.target, st.State, sendErr.Error())
 		return
 	}
@@ -366,10 +391,19 @@ func sendT3Notice(cliPath, threadID string, payload *JobNoticePayload) (permanen
 		return true, fmt.Errorf("missing t3 cli path or thread id")
 	}
 	msg := formatT3Message(payload)
-	ctx, cancel := context.WithTimeout(context.Background(), notifyHTTPTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), notifyT3Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cliPath, "thread", "send", threadID, msg)
+	// A client stopped at the timeout may leave children holding its
+	// output open; stop waiting for them after this long.
+	cmd.WaitDelay = notifyT3PipeGrace
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		// T3 may have accepted the message before the client was
+		// stopped, and a thread message cannot be taken back. Cleared
+		// on 2026-12-05 after a slow client sent each notice twice.
+		return false, fmt.Errorf("t3 thread send timed out after %v and %w", notifyT3Timeout, errSendUncertain)
+	}
 	if err != nil {
 		return false, fmt.Errorf("t3 thread send: %w: %s", err, strings.TrimSpace(string(out)))
 	}

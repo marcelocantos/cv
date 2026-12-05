@@ -6,6 +6,18 @@ include std/go.cv
 !clean:
     rm -f cv
 
+# Run the full test suite (including the model test and multi-process ledger
+# harness) with the race detector.
+!gate:
+    $go vet ./...
+    $go test ./... -race -count=1
+
+# Run the 1,000-cycle multi-process real-time soak harness (>= 8 concurrent
+# cv processes, live daemon restarts, preemption, and independent P1/P5/P10
+# checks).
+!soak:
+    CV_SOAK=1 $go test ./cmd/cv -run TestMultiProcessSoak -v -count=1 -timeout 20m
+
 # Plant each known fault in the ledger, one at a time, and check that a
 # named test fails for it. A fault no test catches is a property nobody is
 # checking. Takes a few minutes: two of the faults need a lease to run out.

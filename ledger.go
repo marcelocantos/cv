@@ -71,7 +71,7 @@ const (
 
 	ledgerFileName       = "ledger.db"
 	ledgerDriver         = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion  = 4
+	ledgerSchemaVersion  = 5
 	preemptCheckInterval = 500 * time.Millisecond
 )
 
@@ -159,6 +159,22 @@ CREATE TABLE job_notify (
     claim_up_ms   INTEGER NOT NULL DEFAULT 0,
     claim_boot_id TEXT    NOT NULL DEFAULT ''
 ) STRICT;
+
+CREATE TABLE job_submission (
+    submission   TEXT PRIMARY KEY CHECK (submission <> ''),
+    job_id       TEXT NOT NULL CHECK (job_id <> ''),
+    submitted_at TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER job_submission_is_final BEFORE UPDATE ON job_submission
+BEGIN
+    SELECT RAISE(ABORT, 'a submission belongs to one job for good');
+END;
+
+CREATE TRIGGER job_submission_never_deleted BEFORE DELETE ON job_submission
+BEGIN
+    SELECT RAISE(ABORT, 'submission rows are never deleted');
+END;
 `
 
 const ledgerMigrateV1ToV2 = `
@@ -188,6 +204,27 @@ ALTER TABLE lease ADD COLUMN job_id TEXT NOT NULL DEFAULT '';
 const ledgerMigrateV3ToV4 = `
 ALTER TABLE lease ADD COLUMN preempt TEXT NOT NULL DEFAULT 'never' CHECK (preempt IN ('never', 'kill', 'pause'));
 ALTER TABLE lease ADD COLUMN preempt_action TEXT NOT NULL DEFAULT '' CHECK (preempt_action IN ('', 'kill', 'pause'));
+`
+
+// A detached job's submission key (job.go) is claimed here exactly once,
+// so a request that reaches the daemon and is then retried locally
+// launches one job, not two.
+const ledgerMigrateV4ToV5 = `
+CREATE TABLE job_submission (
+    submission   TEXT PRIMARY KEY CHECK (submission <> ''),
+    job_id       TEXT NOT NULL CHECK (job_id <> ''),
+    submitted_at TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER job_submission_is_final BEFORE UPDATE ON job_submission
+BEGIN
+    SELECT RAISE(ABORT, 'a submission belongs to one job for good');
+END;
+
+CREATE TRIGGER job_submission_never_deleted BEFORE DELETE ON job_submission
+BEGIN
+    SELECT RAISE(ABORT, 'submission rows are never deleted');
+END;
 `
 
 // machineClock is what the ledger needs to know about time on this
@@ -299,6 +336,11 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 			}
 			if version < 4 {
 				if _, err := tx.Exec(ledgerMigrateV3ToV4); err != nil {
+					return err
+				}
+			}
+			if version < 5 {
+				if _, err := tx.Exec(ledgerMigrateV4ToV5); err != nil {
 					return err
 				}
 			}
@@ -1397,4 +1439,39 @@ func (l *Ledger) JobLeases() (map[string][]LeaseSnapshot, error) {
 		}
 	}
 	return out, nil
+}
+
+// ClaimSubmission records that a submission key belongs to jobID, unless
+// another job claimed it first. It returns the job that owns the key:
+// jobID when this call won, the earlier job otherwise.
+func (l *Ledger) ClaimSubmission(submission, jobID string) (owner string, err error) {
+	err = l.write(l.patience(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT INTO job_submission (submission, job_id, submitted_at) VALUES (?, ?, ?)
+			ON CONFLICT (submission) DO NOTHING`, submission, jobID, l.wallText()); err != nil {
+			return err
+		}
+		return tx.QueryRow(`SELECT job_id FROM job_submission WHERE submission = ?`, submission).Scan(&owner)
+	})
+	if err != nil {
+		return "", fmt.Errorf("ledger: claiming submission for job %s: %w", jobID, err)
+	}
+	return owner, nil
+}
+
+// SubmissionOwner returns the job that claimed a submission key, or ""
+// when no job has claimed it yet.
+func (l *Ledger) SubmissionOwner(submission string) (string, error) {
+	var owner string
+	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		err := tx.QueryRow(`SELECT job_id FROM job_submission WHERE submission = ?`, submission).Scan(&owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			owner = ""
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("ledger: reading submission: %w", err)
+	}
+	return owner, nil
 }

@@ -179,6 +179,9 @@ func realMain() int {
 			Args:   withoutDetach(os.Args[1:]),
 			Env:    withoutNotifySecrets(os.Environ()),
 			Notify: notify,
+			// A request the daemon received but did not answer is retried
+			// locally below; the key makes the two one job.
+			Submission: cv.NewSubmissionKey(),
 		}
 		job, viaDaemon, err := cv.TryDaemonStartJob(startArgs)
 		if !viaDaemon {

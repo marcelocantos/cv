@@ -907,6 +907,9 @@ VALUES ('lab', 0, 'holding', 'old', 100, 'boot-0', 1000, 31000, '2026-11-30T00:0
 	if err := l.RegisterJobNotice("1", id, &NotifySpec{Kind: NotifyWebhook, Target: "http://example.invalid/hook"}); err != nil {
 		t.Fatalf("RegisterJobNotice after migration: %v", err)
 	}
+	if owner, err := l.ClaimSubmission("key-mig", "1"); err != nil || owner != "1" {
+		t.Fatalf("ClaimSubmission after migration: owner %q, err %v", owner, err)
+	}
 }
 
 func TestPoolSnapshotsShowHoldersWaitersAndAgingOrder(t *testing.T) {
@@ -968,5 +971,29 @@ func TestPoolSnapshotsShowHoldersWaitersAndAgingOrder(t *testing.T) {
 	}
 	if len(byJob["1"]) != 1 || len(byJob["2"]) != 1 || len(byJob["3"]) != 1 {
 		t.Fatalf("JobLeases = %+v", byJob)
+	}
+}
+
+func TestASubmissionBelongsToTheFirstJobThatClaimsIt(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	if owner, err := l.SubmissionOwner("key"); err != nil || owner != "" {
+		t.Fatalf("unclaimed key: owner %q, err %v; want none", owner, err)
+	}
+	if owner, err := l.ClaimSubmission("key", "7"); err != nil || owner != "7" {
+		t.Fatalf("first claim: owner %q, err %v; want 7", owner, err)
+	}
+	if owner, err := l.ClaimSubmission("key", "8"); err != nil || owner != "7" {
+		t.Fatalf("second claim: owner %q, err %v; want the first job, 7", owner, err)
+	}
+	if owner, err := l.SubmissionOwner("key"); err != nil || owner != "7" {
+		t.Fatalf("after both claims: owner %q, err %v; want 7", owner, err)
+	}
+	for _, forbidden := range []string{
+		`UPDATE job_submission SET job_id = '8' WHERE submission = 'key'`,
+		`DELETE FROM job_submission WHERE submission = 'key'`,
+	} {
+		if _, err := l.db.Exec(forbidden); err == nil {
+			t.Errorf("%s succeeded; the schema should refuse it", forbidden)
+		}
 	}
 }

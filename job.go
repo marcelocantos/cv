@@ -48,7 +48,17 @@ type Job struct {
 	Attempts int       `json:"attempts"`           // how many times the job has been started
 	LeaseID  int64     `json:"lease_id,omitempty"` // ledger lease of the latest attempt
 	Token    string    `json:"token,omitempty"`    // UUID identifying the latest attempt's process group
+	// Submission is the key of the request that created the job. A job
+	// with a key exists only once the ledger says the key is its own; see
+	// startJobProcess.
+	Submission string `json:"submission,omitempty"`
 }
+
+// errJobNotClaimed marks a job directory whose submission key the ledger
+// gives to another job, or to none yet. Such a job is not shown, waited
+// on or resumed: it lost a race to launch the same request, or its
+// launcher died before claiming the key.
+var errJobNotClaimed = errors.New("job does not own its submission")
 
 // JobState is where a job stands, derived from the ledger and its directory.
 type JobState string
@@ -139,6 +149,11 @@ type StartJobArgs struct {
 	Args   []string    // cv arguments, without --detach
 	Env    []string    // environment for the run
 	Notify *NotifySpec // optional end-of-job webhook or T3 notice
+	// Submission, when set, makes the start idempotent: of all starts
+	// carrying the same key, one launches a job and the rest return it.
+	// cv -d sets it, because a request the daemon received but did not
+	// answer is retried locally.
+	Submission string
 }
 
 // StartJob registers a new job and starts it. It returns once the job's
@@ -147,6 +162,9 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 	job, cmd, _, err := startJobProcess(args)
 	if err != nil {
 		return nil, err
+	}
+	if cmd == nil {
+		return job, nil // another start of the same submission launched it
 	}
 	// The job is now on its own; this short-lived caller must not wait for it.
 	if err := cmd.Process.Release(); err != nil {
@@ -157,7 +175,9 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 
 // startJobProcess registers a new job and starts its detached worker
 // without calling Process.Release(), so a long-lived daemon can wait on
-// cmd for zero zombies and instant crash detection.
+// cmd for zero zombies and instant crash detection. When another start
+// of the same submission got there first, it returns that job and a nil
+// cmd, and launches nothing.
 func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 	home, err := JobsHome()
 	if err != nil {
@@ -198,6 +218,26 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		Args:    args.Args,
 		Env:     args.Env,
 		Created: time.Now(),
+
+		Submission: args.Submission,
+	}
+	if args.Submission != "" {
+		// The record is written before the key is claimed, so a job that
+		// owns its key always has a record, and a launcher that dies after
+		// claiming leaves a job that reads as interrupted and resumes.
+		if err := writeJSONFile(filepath.Join(dir, "job.json"), job); err != nil {
+			os.RemoveAll(dir)
+			return nil, nil, 0, err
+		}
+		owner, err := claimSubmission(args.Submission, job.ID)
+		if err != nil {
+			os.RemoveAll(dir)
+			return nil, nil, 0, err
+		}
+		if owner != job.ID {
+			os.RemoveAll(dir)
+			return &Job{ID: owner, Dir: args.Dir, Args: args.Args, Submission: args.Submission}, nil, 0, nil
+		}
 	}
 	cmd, leaseID, err := launchJobProcess(args.Exe, dir, job, args.Notify)
 	if err != nil {
@@ -396,6 +436,15 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 	st := &JobStatus{}
 	if err := readJSONFile(filepath.Join(dir, "job.json"), &st.Job); err != nil {
 		return nil, err
+	}
+	if st.Submission != "" {
+		owner, err := ledger.SubmissionOwner(st.Submission)
+		if err != nil {
+			return nil, err
+		}
+		if owner != st.ID {
+			return nil, errJobNotClaimed
+		}
 	}
 	running, err := jobIsRunningWithLedger(ledger, st.ID)
 	if err != nil {
@@ -655,3 +704,15 @@ func readJSONFile(path string, v any) error {
 	}
 	return json.Unmarshal(data, v)
 }
+
+func claimSubmission(submission, jobID string) (string, error) {
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return "", err
+	}
+	defer ledger.Close()
+	return ledger.ClaimSubmission(submission, jobID)
+}
+
+// NewSubmissionKey returns a fresh key for StartJobArgs.Submission.
+func NewSubmissionKey() string { return newToken() }
