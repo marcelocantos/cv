@@ -52,6 +52,8 @@ type Job struct {
 	// with a key exists only once the ledger says the key is its own; see
 	// startJobProcess.
 	Submission string `json:"submission,omitempty"`
+	// Label is a free-form name for people reading the job list.
+	Label string `json:"label,omitempty"`
 }
 
 // errJobNotClaimed marks a job directory whose submission key the ledger
@@ -97,6 +99,13 @@ const (
 	jobLeaseEnv       = "CV_JOB_LEASE"    // ledger lease id held by the job's process
 	jobTokenEnv       = "CV_JOB_TOKEN"    // UUID identifying the job's process group
 	jobTokenArgPrefix = "--cv-job-token=" // internal first arg keeping the UUID in the kernel cmdline
+
+	// The job's end-of-job notice, kept beside job.json until its first
+	// launch registers it in the ledger. Whoever launches the job, its
+	// original launcher or another process finishing a launch that one
+	// died in, registers the same notice. Not in job.json, because that
+	// is what -status -json prints and the notice may carry a token.
+	jobNotifyFile = "notify.json"
 
 	// How long --cancel waits after SIGTERM before it sends SIGKILL.
 	cancelGrace = 5 * time.Second
@@ -149,6 +158,7 @@ type StartJobArgs struct {
 	Args   []string    // cv arguments, without --detach
 	Env    []string    // environment for the run
 	Notify *NotifySpec // optional end-of-job webhook or T3 notice
+	Label  string      // optional name shown by -status
 	// Submission, when set, makes the start idempotent: of all starts
 	// carrying the same key, one launches a job and the rest return it.
 	// cv -d sets it, because a request the daemon received but did not
@@ -220,15 +230,22 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		Created: time.Now(),
 
 		Submission: args.Submission,
+		Label:      args.Label,
 	}
-	if args.Submission != "" {
-		// The record is written before the key is claimed, so a job that
-		// owns its key always has a record, and a launcher that dies after
-		// claiming leaves a job that reads as interrupted and resumes.
-		if err := writeJSONFile(filepath.Join(dir, "job.json"), job); err != nil {
+	// The record and its notice are written before the key is claimed, so
+	// a job that owns its key always has them, and whoever finishes a
+	// launch its launcher died in launches the job as it was submitted.
+	if err := writeJSONFile(filepath.Join(dir, "job.json"), job); err != nil {
+		os.RemoveAll(dir)
+		return nil, nil, 0, err
+	}
+	if args.Notify != nil {
+		if err := writeJSONFile(filepath.Join(dir, jobNotifyFile), args.Notify); err != nil {
 			os.RemoveAll(dir)
 			return nil, nil, 0, err
 		}
+	}
+	if args.Submission != "" {
 		owner, err := claimSubmission(args.Submission, job.ID)
 		if err != nil {
 			os.RemoveAll(dir)
@@ -236,10 +253,19 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		}
 		if owner != job.ID {
 			os.RemoveAll(dir)
-			return &Job{ID: owner, Dir: args.Dir, Args: args.Args, Submission: args.Submission}, nil, 0, nil
+			// The start that claimed the key may have died before
+			// launching. Then this start launches it; if that start is
+			// alive, the ledger lets only one of the two launch.
+			return launchNeverStarted(args.Exe, owner)
+		}
+		if afterSubmissionClaimed != nil {
+			afterSubmissionClaimed()
 		}
 	}
-	cmd, leaseID, err := launchJobProcess(args.Exe, dir, job, args.Notify)
+	cmd, leaseID, err := launchJobProcess(args.Exe, dir, job, 1)
+	if errors.Is(err, errAttemptTaken) {
+		return job, nil, 0, nil // a waiter launched it first
+	}
 	if err != nil {
 		os.RemoveAll(dir)
 		return nil, nil, 0, err
@@ -247,11 +273,55 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 	return job, cmd, leaseID, nil
 }
 
-// launchJobProcess claims the job's liveness lease, starts the job's
-// process, and records the attempt. Claiming the lease before starting
-// the process ensures there is no moment at which a started job looks
-// interrupted and no two callers can launch the same job at once.
-func launchJobProcess(exe, dir string, job *Job, notify *NotifySpec) (*exec.Cmd, int64, error) {
+// afterSubmissionClaimed, when set by a test, runs between claiming a
+// submission key and launching its job: where a launcher that dies
+// leaves a job nobody has started.
+var afterSubmissionClaimed func()
+
+// launchNeverStarted launches job id if it has never been started, and
+// returns the job. The cmd is nil when the job had already been launched,
+// by this or any other process.
+func launchNeverStarted(exe, id string) (*Job, *exec.Cmd, int64, error) {
+	dir, err := jobDir(id)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	st, err := readJobStatusWithLedger(ledger, dir)
+	if err != nil {
+		ledger.Close()
+		return nil, nil, 0, err
+	}
+	launches, err := ledger.Launches(jobPool(id))
+	ledger.Close()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	job := st.Job
+	if launches > 0 {
+		return &job, nil, 0, nil
+	}
+	cmd, leaseID, err := launchJobProcess(exe, dir, &job, 1)
+	if errors.Is(err, errAttemptTaken) {
+		return &job, nil, 0, nil
+	}
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return &job, cmd, leaseID, nil
+}
+
+// launchJobProcess starts the job's attempt-th run: it claims the job's
+// liveness lease, starts the job's process, and records the attempt.
+// Claiming the lease before starting the process ensures there is no
+// moment at which a started job looks interrupted. The claim succeeds
+// only if attempt-1 runs came before it (errAttemptTaken otherwise), so
+// launchers that saw the same history cannot both start the job, even
+// one after the other.
+func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64, error) {
 	ledger, err := OpenLedger("")
 	if err != nil {
 		return nil, 0, err
@@ -260,11 +330,15 @@ func launchJobProcess(exe, dir string, job *Job, notify *NotifySpec) (*exec.Cmd,
 
 	token := newToken()
 	leaseID, err := ledger.ClaimImmediate(&LeaseRequest{
-		Pool:  jobPool(job.ID),
-		Owner: fmt.Sprintf("job %s in %s", job.ID, job.Dir),
-		Token: token,
-		JobID: job.ID,
+		Pool:    jobPool(job.ID),
+		Owner:   fmt.Sprintf("job %s in %s", job.ID, job.Dir),
+		Token:   token,
+		JobID:   job.ID,
+		Attempt: attempt,
 	})
+	if errors.Is(err, errAttemptTaken) {
+		return nil, 0, fmt.Errorf("job %s attempt %d: %w", job.ID, attempt, err)
+	}
 	if errors.Is(err, errPoolBusy) {
 		return nil, 0, fmt.Errorf("job %s is already running", job.ID)
 	}
@@ -282,16 +356,20 @@ func launchJobProcess(exe, dir string, job *Job, notify *NotifySpec) (*exec.Cmd,
 	os.Remove(filepath.Join(dir, "result"))
 	os.Remove(filepath.Join(dir, "cancelled"))
 
-	job.Attempts++
+	job.Attempts = attempt
 	job.LeaseID = leaseID
 	job.Token = token
 	if err := writeJSONFile(filepath.Join(dir, "job.json"), job); err != nil {
 		return nil, 0, err
 	}
-	if notify != nil {
-		if err := ledger.RegisterJobNotice(job.ID, leaseID, notify); err != nil {
+	notifyPath := filepath.Join(dir, jobNotifyFile)
+	var notify NotifySpec
+	if attempt == 1 && readJSONFile(notifyPath, &notify) == nil {
+		if err := ledger.RegisterJobNotice(job.ID, leaseID, &notify); err != nil {
 			return nil, 0, err
 		}
+		// The ledger holds it now, and scrubs its token once delivered.
+		os.Remove(notifyPath)
 	} else {
 		_ = ledger.UpdateJobNoticeLease(job.ID, leaseID)
 	}
@@ -526,12 +604,22 @@ func ListJobs() ([]*JobStatus, error) {
 }
 
 // WaitJob blocks until the job is no longer running and returns its status.
+// A job whose launcher died before starting it is started first, with exe.
 // When cv daemon is running it waits on the daemon for instant wakeup,
 // falling back seamlessly to polling ledger.db if the daemon is absent or
 // restarts mid-wait.
-func WaitJob(id string) (*JobStatus, error) {
+func WaitJob(exe, id string) (*JobStatus, error) {
 	if _, err := jobDir(id); err != nil {
 		return nil, err
+	}
+	_, cmd, _, err := launchNeverStarted(exe, id)
+	if err != nil {
+		return nil, err
+	}
+	if cmd != nil {
+		if err := cmd.Process.Release(); err != nil {
+			return nil, err
+		}
 	}
 	if st, ok, err := tryDaemonWaitJob(id); ok {
 		return st, err
@@ -645,23 +733,92 @@ func CancelJob(id string) error {
 // ResumeJob starts a job again from its stored description. A running job
 // is refused; any other state is accepted, so a failed job can be retried.
 func ResumeJob(exe, id string) error {
-	cmd, _, err := resumeJobProcess(exe, id)
+	cmd, _, err := resumeJobProcess(exe, id, false)
 	if err != nil {
 		return err
 	}
 	return cmd.Process.Release()
 }
 
-func resumeJobProcess(exe, id string) (*exec.Cmd, int64, error) {
+// ResumeInterrupted starts every interrupted job again and returns their
+// ids. A job another process resumes first is skipped, not started twice.
+func ResumeInterrupted(exe string) ([]string, error) {
+	cmds, err := resumeInterruptedProcesses(exe)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, c := range cmds {
+		if err := c.cmd.Process.Release(); err != nil {
+			return ids, err
+		}
+		ids = append(ids, c.id)
+	}
+	return ids, nil
+}
+
+type resumedJob struct {
+	id      string
+	cmd     *exec.Cmd
+	leaseID int64
+}
+
+func resumeInterruptedProcesses(exe string) ([]resumedJob, error) {
+	jobs, err := ListJobs()
+	if err != nil {
+		return nil, err
+	}
+	var resumed []resumedJob
+	for _, j := range jobs {
+		if j.State != JobInterrupted {
+			continue
+		}
+		cmd, leaseID, err := resumeJobProcess(exe, j.ID, true)
+		if errors.Is(err, errAttemptTaken) || errors.Is(err, errJobNotInterrupted) {
+			continue
+		}
+		if err != nil {
+			return resumed, err
+		}
+		resumed = append(resumed, resumedJob{j.ID, cmd, leaseID})
+	}
+	return resumed, nil
+}
+
+// errJobNotInterrupted: a resume of interrupted jobs found this one
+// running or finished by the time it looked again.
+var errJobNotInterrupted = errors.New("job is no longer interrupted")
+
+// resumeJobProcess starts job id once more. With onlyInterrupted, it
+// starts the job only if it is interrupted. The launch is the one after
+// the launches counted here, so of two resumers that counted the same
+// history, one starts the job.
+func resumeJobProcess(exe, id string, onlyInterrupted bool) (*exec.Cmd, int64, error) {
 	dir, err := jobDir(id)
 	if err != nil {
 		return nil, 0, err
 	}
-	var job Job
-	if err := readJSONFile(filepath.Join(dir, "job.json"), &job); err != nil {
+	ledger, err := OpenLedger("")
+	if err != nil {
 		return nil, 0, err
 	}
-	return launchJobProcess(exe, dir, &job, nil)
+	// Count before reading the state: a launch after the count makes the
+	// claim below fail, whatever the state read says.
+	launches, err := ledger.Launches(jobPool(id))
+	if err != nil {
+		ledger.Close()
+		return nil, 0, err
+	}
+	st, err := readJobStatusWithLedger(ledger, dir)
+	ledger.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+	if onlyInterrupted && st.State != JobInterrupted {
+		return nil, 0, errJobNotInterrupted
+	}
+	job := st.Job
+	return launchJobProcess(exe, dir, &job, launches+1)
 }
 
 // RemoveJob deletes a job's record. A running job is refused.

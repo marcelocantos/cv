@@ -90,6 +90,7 @@ type daemonStartReq struct {
 	Args   []string    `json:"args"`
 	Env    []string    `json:"env"`
 	Notify *NotifySpec `json:"notify,omitempty"`
+	Label  string      `json:"label,omitempty"`
 	// Submission makes the start idempotent (StartJobArgs.Submission).
 	Submission string `json:"submission,omitempty"`
 }
@@ -287,19 +288,9 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 }
 
 func (d *daemonState) resumeInterrupted() {
-	jobs, err := ListJobs()
-	if err != nil {
-		return
-	}
-	for _, j := range jobs {
-		if j.State != JobInterrupted {
-			continue
-		}
-		cmd, leaseID, err := resumeJobProcess(d.exe, j.ID)
-		if err != nil {
-			continue
-		}
-		go d.reapWorker(j.ID, leaseID, cmd)
+	resumed, _ := resumeInterruptedProcesses(d.exe)
+	for _, r := range resumed {
+		go d.reapWorker(r.id, r.leaseID, r.cmd)
 	}
 }
 
@@ -330,6 +321,7 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 		Args:   req.Args,
 		Env:    req.Env,
 		Notify: req.Notify,
+		Label:  req.Label,
 
 		Submission: req.Submission,
 	})
@@ -353,22 +345,22 @@ func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
 		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
 		return
 	}
-	ids := req.IDs
-	if len(ids) == 0 {
-		jobs, err := ListJobs()
+	resumed := make([]string, 0, len(req.IDs))
+	if len(req.IDs) == 0 {
+		started, err := resumeInterruptedProcesses(d.exe)
+		for _, r := range started {
+			go d.reapWorker(r.id, r.leaseID, r.cmd)
+			resumed = append(resumed, r.id)
+		}
 		if err != nil {
 			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 			return
 		}
-		for _, j := range jobs {
-			if j.State == JobInterrupted {
-				ids = append(ids, j.ID)
-			}
-		}
+		writeDaemonJSON(w, http.StatusOK, daemonResumeResp{Resumed: resumed})
+		return
 	}
-	resumed := make([]string, 0, len(ids))
-	for _, id := range ids {
-		cmd, leaseID, err := resumeJobProcess(d.exe, id)
+	for _, id := range req.IDs {
+		cmd, leaseID, err := resumeJobProcess(d.exe, id, false)
 		if err != nil {
 			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 			return
@@ -483,6 +475,7 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 		Args:   args.Args,
 		Env:    args.Env,
 		Notify: args.Notify,
+		Label:  args.Label,
 
 		Submission: args.Submission,
 	})

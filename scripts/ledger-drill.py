@@ -20,6 +20,7 @@ Each fault is tagged with the property it breaks:
   P8  lapsed exclusive holders are killed, and reused PIDs are never killed
   P9  a detached job releases its lease immediately on exit
   P10 a higher-priority waiter preempts a [preempt: kill] holder
+  P11 a submitted job is launched exactly once, even if its launcher dies
 
 Usage: ledger-drill.py <repository root>
 Exit status: 0 if every fault was caught, 1 if one was missed, 2 if a
@@ -37,6 +38,7 @@ BIN_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "Pool|Priori
 BIN_JOB_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestJobLeaseIsReleasedImmediatelyOnExitAndUsesNoFlockFile"]
 BIN_PREEMPT_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestPreemptKillYieldsPoolToHigherPriorityAndRequeues"]
 def bin_slow(name): return ["go", "test", "./cmd/cv", "-count=1", "-run", name]
+LAUNCH = ["go", "test", ".", "-count=1", "-run", "Launch|Rescuers|Attempt|Waiter|Retried|CountedTooEarly|SinceFinished"]
 
 # (property, fault, [(relpath, old, new)], [commands])
 FAULTS = [
@@ -93,6 +95,16 @@ FAULTS = [
  ("P10", "higher-priority waiter does not preempt [preempt: kill] holder",
   [("ledger.go", "WHERE pool = ? AND state = ? AND preempt = 'kill' AND preempt_action = '' AND priority < ? AND ",
     "WHERE pool = ? AND state = ? AND preempt = 'never_match' AND preempt_action = '' AND priority < ? AND ")], [BIN_PREEMPT_FAST]),
+ ("P11", "a launch does not check the attempt it claims",
+  [("ledger.go", "if launches != req.Attempt-1 {", "if false {")], [LAUNCH]),
+ ("P11", "a waiter does not start a job nobody started",
+  [("job.go", "_, cmd, _, err := launchNeverStarted(exe, id)", "var cmd *exec.Cmd; var err error; _ = exe")], [LAUNCH]),
+ ("P11", "a retried start does not start the job its first launcher claimed",
+  [("job.go", "return launchNeverStarted(args.Exe, owner)", "return &Job{ID: owner}, nil, 0, nil")], [LAUNCH]),
+ ("P11", "a resume of interrupted jobs ignores what it finds",
+  [("job.go", "if onlyInterrupted && st.State != JobInterrupted {", "if false {")], [LAUNCH]),
+ ("P11", "a job started by a rescuer drops its notice",
+  [("job.go", "if attempt == 1 && readJSONFile(notifyPath, &notify) == nil {", "if attempt == -1 && readJSONFile(notifyPath, &notify) == nil {")], [LAUNCH]),
 ]
 
 originals = {}

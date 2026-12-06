@@ -71,7 +71,7 @@ const (
 
 	ledgerFileName       = "ledger.db"
 	ledgerDriver         = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion  = 5
+	ledgerSchemaVersion  = 6
 	preemptCheckInterval = 500 * time.Millisecond
 )
 
@@ -84,6 +84,10 @@ const (
 
 // errPoolBusy is returned by ClaimImmediate when the pool is already held.
 var errPoolBusy = errors.New("pool is already held")
+
+// errAttemptTaken means a claim asked to be a pool's Nth lease and the
+// pool already has N or more: another launcher started that attempt.
+var errAttemptTaken = errors.New("another launcher started this attempt")
 
 // States of a lease that has not ended.
 const (
@@ -127,6 +131,9 @@ CREATE TABLE lease (
 ) STRICT;
 
 CREATE INDEX lease_open ON lease (pool) WHERE ended_at IS NULL;
+
+-- Every lease a pool has had, ended or not: a job's launches.
+CREATE INDEX lease_pool ON lease (pool);
 
 CREATE TRIGGER lease_never_deleted BEFORE DELETE ON lease
 BEGIN
@@ -204,6 +211,12 @@ ALTER TABLE lease ADD COLUMN job_id TEXT NOT NULL DEFAULT '';
 const ledgerMigrateV3ToV4 = `
 ALTER TABLE lease ADD COLUMN preempt TEXT NOT NULL DEFAULT 'never' CHECK (preempt IN ('never', 'kill', 'pause'));
 ALTER TABLE lease ADD COLUMN preempt_action TEXT NOT NULL DEFAULT '' CHECK (preempt_action IN ('', 'kill', 'pause'));
+`
+
+// Version 6 indexes every lease by pool, so a launch can count the job's
+// earlier launches without scanning the whole history.
+const ledgerMigrateV5ToV6 = `
+CREATE INDEX lease_pool ON lease (pool);
 `
 
 // A detached job's submission key (job.go) is claimed here exactly once,
@@ -344,6 +357,11 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 					return err
 				}
 			}
+			if version < 6 {
+				if _, err := tx.Exec(ledgerMigrateV5ToV6); err != nil {
+					return err
+				}
+			}
 		}
 		// PRAGMA takes no bound parameters; the value is a constant.
 		_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", ledgerSchemaVersion))
@@ -446,6 +464,12 @@ type LeaseRequest struct {
 	Token    string // UUID identifying the process/recipe holding this lease
 	JobID    string // detached job id owning this pool request, if any
 	Preempt  string // PreemptNever (default), PreemptKill, or PreemptPause
+	// Attempt, when positive, makes ClaimImmediate a compare-and-set: the
+	// claim succeeds only as the pool's Attempt-th lease ever. A job's
+	// launches are the leases on its job pool, so a launcher that saw N
+	// launches asks for attempt N+1, and of every launcher that saw the
+	// same N, one wins.
+	Attempt int
 }
 
 func normalizePreempt(p string) string {
@@ -499,6 +523,17 @@ func (l *Ledger) ClaimImmediate(req *LeaseRequest) (int64, error) {
 		boot := l.clock.BootID()
 		wall := l.wallText()
 
+		// The attempt is checked first: a launcher whose attempt another
+		// took has nothing to do, whether that launch is running or over.
+		if req.Attempt > 0 {
+			var launches int
+			if err := tx.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ?`, req.Pool).Scan(&launches); err != nil {
+				return err
+			}
+			if launches != req.Attempt-1 {
+				return errAttemptTaken
+			}
+		}
 		var holders int
 		if err := tx.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts,
 			req.Pool, leaseHolding, boot, now).Scan(&holders); err != nil {
@@ -525,12 +560,22 @@ func (l *Ledger) ClaimImmediate(req *LeaseRequest) (int64, error) {
 		return err
 	})
 	if err != nil {
-		if errors.Is(err, errPoolBusy) {
+		if errors.Is(err, errPoolBusy) || errors.Is(err, errAttemptTaken) {
 			return 0, err
 		}
 		return 0, fmt.Errorf("ledger: claiming %q: %w", req.Pool, err)
 	}
 	return id, nil
+}
+
+// Launches returns how many leases a pool has ever had. For a job's pool
+// that is how many times the job has been started.
+func (l *Ledger) Launches(pool string) (int, error) {
+	var n int
+	if err := l.db.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ?`, pool).Scan(&n); err != nil {
+		return 0, fmt.Errorf("ledger: counting launches of %q: %w", pool, err)
+	}
+	return n, nil
 }
 
 // SetProcess records the live process id, process group id, and identity

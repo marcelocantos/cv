@@ -53,6 +53,7 @@ func realMain() int {
 		webhook       = flag.String("webhook", "", "POST JSON completion notice to `URL` when a detached job ends (or CV_WEBHOOK_URL)")
 		webhookToken  = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
 		noNotify      = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
+		label         = flag.String("label", "", "with -d, name the job `NAME` in -status")
 		status        = flag.Bool("status", false, "list detached jobs")
 		pools         = flag.Bool("pools", false, "show machine-wide pools, live holders, and queued waiters")
 		jsonOut       = flag.Bool("json", false, "format -status or -pools output as JSON")
@@ -113,6 +114,10 @@ func realMain() int {
 		return code
 	}
 
+	if *label != "" && !*detach {
+		fmt.Fprintln(os.Stderr, "cv: -label applies only to detached jobs (-d)")
+		return 1
+	}
 	if *poolFlag != "" && !hasCmd {
 		fmt.Fprintln(os.Stderr, "cv: -pool applies only to ad-hoc commands after -- (in a cvfile, declare [pool: name] on the rule)")
 		return 1
@@ -179,6 +184,7 @@ func realMain() int {
 			Args:   withoutDetach(os.Args[1:]),
 			Env:    withoutNotifySecrets(os.Environ()),
 			Notify: notify,
+			Label:  *label,
 			// A request the daemon received but did not answer is retried
 			// locally below; the key makes the two one job.
 			Submission: cv.NewSubmissionKey(),
@@ -309,7 +315,7 @@ func withoutDetach(args []string) []string {
 		if name == "d" || name == "detach" || name == "no-notify" {
 			continue
 		}
-		if name == "webhook" || name == "webhook-token" {
+		if name == "webhook" || name == "webhook-token" || name == "label" {
 			if !hasValue && i+1 < len(args) {
 				i++
 			}
@@ -355,21 +361,20 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 			}
 			ids := args
 			if len(ids) == 0 {
-				jobs, err := cv.ListJobs()
+				ids, err = cv.ResumeInterrupted(exe)
+				for _, id := range ids {
+					fmt.Println(id)
+				}
 				if err != nil {
 					return 1, err
 				}
-				for _, j := range jobs {
-					if j.State == cv.JobInterrupted {
-						ids = append(ids, j.ID)
+			} else {
+				for _, id := range ids {
+					if err := cv.ResumeJob(exe, id); err != nil {
+						return 1, err
 					}
+					fmt.Println(id)
 				}
-			}
-			for _, id := range ids {
-				if err := cv.ResumeJob(exe, id); err != nil {
-					return 1, err
-				}
-				fmt.Println(id)
 			}
 			if len(ids) == 0 {
 				fmt.Fprintln(os.Stderr, "cv: no interrupted jobs")
@@ -420,15 +425,19 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 			}
 		} else {
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tSTATE\tEXIT\tPOOL\tSTARTED\tDIR\tARGS")
+			fmt.Fprintln(w, "ID\tSTATE\tEXIT\tPOOL\tSTARTED\tLABEL\tDIR\tARGS")
 			for _, j := range jobs {
 				exit := "-"
 				if j.State == cv.JobDone || j.State == cv.JobFailed {
 					exit = fmt.Sprint(j.ExitCode)
 				}
 				poolCol := formatJobPools(j.Leases)
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, exit, poolCol,
-					j.Created.Local().Format("2006-01-02 15:04"), j.Dir, strings.Join(j.Args, " "))
+				label := j.Label
+				if label == "" {
+					label = "-"
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, exit, poolCol,
+					j.Created.Local().Format("2006-01-02 15:04"), label, j.Dir, strings.Join(j.Args, " "))
 			}
 			w.Flush()
 		}
@@ -487,7 +496,11 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 	}
 
 	if waitID != "" {
-		st, err := cv.WaitJob(waitID)
+		exe, err := os.Executable()
+		if err != nil {
+			return 1, err
+		}
+		st, err := cv.WaitJob(exe, waitID)
 		if err != nil {
 			return 1, err
 		}

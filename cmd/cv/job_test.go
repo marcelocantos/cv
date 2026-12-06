@@ -4,6 +4,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -337,5 +338,45 @@ func TestJobLeaseIsReleasedImmediatelyOnExitAndUsesNoFlockFile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".registry", "jobs", id, "lock")); err == nil {
 		t.Fatalf("unexpected flock lock file exists in job directory")
+	}
+}
+
+// A label names a job in -status for the people reading the list, the
+// way pueue add --label did. It is not passed on to the job's own cv.
+func TestALabelNamesTheJobInStatus(t *testing.T) {
+	dir := project(t, "")
+	id := detach(t, dir, "-label", "nightly build", "--", "true")
+	if code := waitJob(t, dir, id); code != 0 {
+		t.Fatalf("cv -wait exited %d, want 0\n%s", code, jobLog(t, dir, id))
+	}
+
+	out, err := runCV(dir, "-status", "-json").Output()
+	if err != nil {
+		t.Fatalf("cv -status -json: %v", err)
+	}
+	var jobs []struct {
+		ID    string   `json:"id"`
+		Label string   `json:"label"`
+		Args  []string `json:"args"`
+	}
+	if err := json.Unmarshal(out, &jobs); err != nil {
+		t.Fatalf("cv -status -json: %v\n%s", err, out)
+	}
+	if len(jobs) != 1 || jobs[0].ID != id || jobs[0].Label != "nightly build" {
+		t.Fatalf("cv -status -json = %s, want job %s labelled %q", out, id, "nightly build")
+	}
+	if strings.Join(jobs[0].Args, " ") != "-- true" {
+		t.Errorf("job args = %q, want the label left out of them", jobs[0].Args)
+	}
+	table, err := runCV(dir, "-status").Output()
+	if err != nil {
+		t.Fatalf("cv -status: %v", err)
+	}
+	if !strings.Contains(string(table), "nightly build") {
+		t.Errorf("cv -status does not show the label:\n%s", table)
+	}
+
+	if err := runCV(dir, "-label", "x", "--", "true").Run(); err == nil {
+		t.Error("cv -label without -d succeeded; a label names only a detached job")
 	}
 }
