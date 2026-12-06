@@ -276,13 +276,17 @@ func Observe(ctx context.Context, args *ObserveArgs) error {
 
 	fmt.Fprintf(args.Out, "observer pass: %d new finding(s)\n", found)
 
+	// A dry run leaves no trace: no verdict, baseline or report.
+	if args.DryRun {
+		return nil
+	}
 	// File the findings, one report per kind. The state is saved first:
 	// a finding is recorded as found even if filing fails, and filing is
 	// retried each pass until it has a report.
 	if err := writeJSONFile(args.StatePath, state); err != nil {
 		return err
 	}
-	if args.DryRun || !unfiled(state) {
+	if !unfiled(state) {
 		return nil
 	}
 	if args.reporter == nil {

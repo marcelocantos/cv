@@ -365,3 +365,23 @@ func TestObserverFilesThroughBullseyeMCP(t *testing.T) {
 		t.Fatalf("Open(achieved) = %v, %v; want false", open, err)
 	}
 }
+
+// A dry run judges and prints, and leaves no state behind.
+func TestObserverDryRunLeavesNoTrace(t *testing.T) {
+	w := newObserverWorld(t)
+	w.run(t, "owner", w.silent, "true")
+	var out strings.Builder
+	err := Observe(context.Background(), &ObserveArgs{
+		StatePath: w.state, Since: w.start, Grace: time.Minute, DryRun: true, Out: &out,
+		now: func() time.Time { return time.Now().Add(2 * time.Hour) }, threads: w.threads, reporter: w.reporter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), findingMissedDelivery) {
+		t.Fatalf("the dry run printed %q; want the missed delivery", out.String())
+	}
+	if _, err := os.Stat(w.state); !errors.Is(err, os.ErrNotExist) || len(w.reporter.calls) != 0 {
+		t.Fatalf("the dry run left state (%v) or filed %v", err, w.reporter.calls)
+	}
+}

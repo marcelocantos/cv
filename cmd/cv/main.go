@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/marcelocantos/cv"
 )
@@ -68,6 +69,7 @@ func realMain() int {
 		observe       = flag.Bool("observe", false, "run one pass of the notice observer: check ended jobs' T3 notices and follow-through, and file actionable findings in cv's support ledger")
 		observeDry    = flag.Bool("observe-dry-run", false, "with -observe, print findings and file nothing")
 		observeGrace  = flag.Duration("observe-grace", 0, "with -observe, how long after a job ends before its notice is judged (default 10m)")
+		observeSince  = flag.Duration("observe-since", 0, "with -observe, also judge jobs that ended within this long before now, ahead of the observer's baseline (backfill)")
 		observeFollow = flag.Duration("observe-follow", 0, "with -observe, how long a thread has to answer a failure (default 1h)")
 		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
@@ -113,7 +115,12 @@ func realMain() int {
 	if *observe {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 		defer stop()
+		var since time.Time
+		if *observeSince > 0 {
+			since = time.Now().Add(-*observeSince)
+		}
 		if err := cv.Observe(ctx, &cv.ObserveArgs{
+			Since:  since,
 			Grace:  *observeGrace,
 			Follow: *observeFollow,
 			DryRun: *observeDry,
