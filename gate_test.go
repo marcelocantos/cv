@@ -4,6 +4,7 @@
 package cv
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -400,5 +401,38 @@ func TestGateOwnerKeyMustBeRootOwned(t *testing.T) {
 	}
 	if err := checkRootOwned("/"); err != nil {
 		t.Fatalf("/: %v", err)
+	}
+}
+
+// cvd serves the gate pages and the answer endpoint where it serves the
+// job pages: the helper app and the notification reach them there.
+func TestCvdServesGates(t *testing.T) {
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	ln, err := ListenMCP("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ServeMCP(ctx, ln, &MCPArgs{}) }()
+	defer func() { cancel(); <-done }()
+	base := "http://" + ln.Addr().String()
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/gates", http.StatusOK},
+		{"GET", "/gates/" + newToken() + "/status.json", http.StatusNotFound},
+		{"POST", "/gates/" + newToken() + "/answer", http.StatusUnsupportedMediaType},
+	} {
+		req, _ := http.NewRequest(c.method, base+c.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != c.want {
+			t.Errorf("%s %s: HTTP %d, want %d", c.method, c.path, resp.StatusCode, c.want)
+		}
 	}
 }

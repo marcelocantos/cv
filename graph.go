@@ -282,9 +282,14 @@ func (g *Graph) addRule(r Rule) error {
 	g.rawRules = append(g.rawRules, rawRuleEntry{rule: r, scopePrefix: g.scopePrefix})
 
 	// Expand variable references in targets and prereqs
+	// A variable can hold several outputs ("outputs = one/a two/b"), so a
+	// target expands to whitespace-separated paths, as a prerequisite does.
 	var expandedTargets []string
 	for _, t := range r.Targets {
-		expandedTargets = append(expandedTargets, g.vars.Expand(t))
+		expandedTargets = append(expandedTargets, strings.Fields(g.vars.Expand(t))...)
+	}
+	if len(expandedTargets) == 0 {
+		return fmt.Errorf("line %d: the rule's targets %q expand to nothing", r.Line, strings.Join(r.Targets, " "))
 	}
 
 	var expandedPrereqs []string

@@ -160,3 +160,27 @@ out.txt [once]:
 		t.Fatalf("BuildGraph error = %v, want a [once] error", err)
 	}
 }
+
+// 🎯T16: a [once] alias with no recipe stands for its inputs. Its
+// dependents stay cached while those inputs are unchanged, rerun when they
+// change, and behave as they would under an alias with a no-op recipe.
+func TestRecipeFreeOnceAliasKeepsDependentsCached(t *testing.T) {
+	for _, alias := range []string{"!alias [once]: artifact\n", "!alias [once]: artifact\n    true\n"} {
+		h := newOnceHarness(t, alias+`
+!probe [once]: alias
+    echo probe >> log.txt
+`)
+		os.WriteFile("artifact", []byte("payload"), 0o644)
+		h.mustBuild("probe")
+		h.mustBuild("probe")
+		if got := h.runs("probe"); got != 1 {
+			t.Fatalf("%q: with the artifact unchanged, probe ran %d times, want 1", alias, got)
+		}
+		os.WriteFile("artifact", []byte("payload 2"), 0o644)
+		h.mustBuild("probe")
+		h.mustBuild("probe")
+		if got := h.runs("probe"); got != 2 {
+			t.Fatalf("%q: after one change to the artifact, probe ran %d times, want 2", alias, got)
+		}
+	}
+}

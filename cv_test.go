@@ -2562,3 +2562,39 @@ func createTarball(t *testing.T, dir, name string, files []string) {
 		t.Fatalf("creating tarball: %s: %v", string(out), err)
 	}
 }
+
+// 🎯T15: a variable holding several outputs makes one multi-output rule,
+// alone or after a literal output, and no directory is named after the
+// joined list.
+func TestVariableOutputListIsSeveralTargets(t *testing.T) {
+	for _, header := range []string{"$outputs:", "first $outputs:"} {
+		h := newOnceHarness(t, `
+outputs = one/a two/b
+`+header+`
+    mkdir -p one two
+    touch first one/a two/b
+    echo built >> log.txt
+!check: one/a two/b
+`)
+		h.mustBuild("check")
+		h.mustBuild("check")
+		if got := h.runs("built"); got != 1 {
+			t.Fatalf("%q: the recipe ran %d times over two unchanged builds, want 1", header, got)
+		}
+		os.Remove("two/b")
+		h.mustBuild("check")
+		if got := h.runs("built"); got != 2 {
+			t.Fatalf("%q: after deleting an output the recipe ran %d times in all, want 2", header, got)
+		}
+		entries, _ := os.ReadDir("one")
+		for _, e := range entries {
+			if strings.Contains(e.Name(), " ") {
+				t.Fatalf("%q: made a directory entry %q", header, e.Name())
+			}
+		}
+	}
+	f, _ := Parse(strings.NewReader("nothing =\n$nothing:\n    true\n"))
+	if _, err := BuildGraph(f, NewVars(), &BuildState{Targets: map[string]*TargetState{}}, nil); err == nil {
+		t.Fatal("a rule whose targets expand to nothing was accepted")
+	}
+}

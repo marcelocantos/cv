@@ -122,7 +122,9 @@ gen/{name}.pb.h gen/{name}.pb.cc: proto/{name}.proto
 ```
 
 Multiple targets = one recipe invocation producing all outputs. Tracked
-together in build database.
+together in build database. A variable holding several paths
+(`outputs = one/a two/b`, then `$outputs:`) gives several targets, as it
+does on the prerequisite side.
 
 ### Order-only prerequisites
 
@@ -272,7 +274,10 @@ runs and other actions that leave nothing to hash:
     ./run-smoke
 ```
 
-A failed `[once]` recipe is not recorded. `-B` forces a re-run.
+A failed `[once]` recipe is not recorded. `-B` forces a re-run. A `[once]`
+task with no recipe is an alias for its prerequisites: it is recorded like
+any other, so `!device [once]: build/app.ipa` keeps its dependents cached
+until the app changes.
 
 `[pool: name]` on any rule = hold a slot in a machine-wide pool while the
 recipe runs. Use it for a resource that every cv process shares (device

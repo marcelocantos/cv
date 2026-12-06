@@ -163,9 +163,11 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		}
 	}
 
-	// No recipe = leaf node or prerequisite-only rule. A gated rule with
-	// no recipe is a checkpoint: it still waits at its gate.
-	if len(rule.recipe) == 0 && rule.gate == "" {
+	// No recipe = leaf node or prerequisite-only rule. Two kinds still go
+	// on: a gated rule with no recipe is a checkpoint that waits at its
+	// gate, and a [once] task with no recipe (an alias) is recorded, so
+	// that its dependents see the same run stamp until its inputs change.
+	if len(rule.recipe) == 0 && rule.gate == "" && !rule.once {
 		return nil
 	}
 
@@ -214,16 +216,19 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		if err := e.passGate(rule); err != nil {
 			return err
 		}
-		if len(rule.recipe) == 0 {
-			if rule.once && !e.dryRun { // a passed [once] checkpoint is not asked again
-				e.state.Record(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, nil, nil, e.cache)
-				e.checkpoint(rule.once)
-			}
-			return nil
+	}
+	if len(rule.recipe) == 0 {
+		// Nothing to run. A [once] alias or checkpoint is recorded: its
+		// fresh run stamp is what tells its dependents its inputs changed,
+		// and a passed checkpoint is not asked again.
+		if rule.once && !e.dryRun {
+			e.state.Record(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, nil, nil, e.cache)
+			e.checkpoint(rule.once)
 		}
-		if currentJobID != "" && !e.dryRun {
-			e.logf("%sRun %s\n", stepPrefix, rule.target)
-		}
+		return nil
+	}
+	if rule.gate != "" && currentJobID != "" && !e.dryRun {
+		e.logf("%sRun %s\n", stepPrefix, rule.target)
 	}
 
 	// Acquire machine capacity and pool slots before a -j slot: a recipe
