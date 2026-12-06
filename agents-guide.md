@@ -485,6 +485,22 @@ must be on the loopback interface. Two tools:
 | `cv_jobs` | Which jobs need attention? Jobs newest first, filtered by `attention`, `states`, `label`, `pool`, `dir`, `t3_thread`, `limit` |
 | `cv_job` | What happened to this job? State, exit status, every launch (`running`, `exited`, `interrupted`, `cancelled`), recovery links, owning T3 thread, and the last `log_lines` of its log |
 
+Setting it up is several steps, and it is not set up until all of them
+succeed:
+
+1. Install cv (`brew install marcelocantos/tap/cv`).
+2. Run the daemon with `-mcp`: install `deploy/com.marcelocantos.cvd.plist`
+   (macOS LaunchAgent) or `deploy/cvd.service` (systemd user unit), both
+   of which pass `-daemon -mcp 127.0.0.1:18748`, and load it.
+3. Check it listens: `lsof -iTCP:18748 -sTCP:LISTEN`. Do not probe it with
+   a plain `curl`: an MCP endpoint answers only a JSON-RPC POST, so a GET
+   says nothing about whether it works.
+4. Register it with each agent:
+   - Claude Code: `claude mcp add --scope user --transport http cv http://127.0.0.1:18748/mcp`
+   - Grok Build: `grok mcp add --transport http cv http://127.0.0.1:18748/mcp`
+   - Other clients: `{"mcpServers": {"cv": {"type": "http", "url": "http://127.0.0.1:18748/mcp"}}}`
+5. Restart the agent session, then call `cv_jobs` with `{"limit": 1}`.
+
 A job `needs_attention` when it failed or was interrupted and no later job
 ran the same command in the same directory to success; that later job is
 its `recovered_by`. A response carries only listed fields: never the
