@@ -33,11 +33,21 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # -timeout makes a hung test fail with every goroutine's stack in the
-      # log, instead of holding the job until GitHub's six-hour limit.
+      # The tests run in a session of their own. They create sessions and
+      # process groups, stop processes and kill them. Run in the runner's
+      # own process group on macOS, the full suite wedged the runner every
+      # time (v0.13.0): the job never ended, not even at the step timeout,
+      # and kept no log. In its own session it passes (🎯T8 tracks the
+      # cause). -timeout makes a hung test fail with every goroutine's
+      # stack in the log.
       - name: Run tests
         timeout-minutes: 20
-        run: go test -v -timeout 10m ./...
+        run: |
+          perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' \
+            go test -v -timeout 10m ./... 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          grep -E "^(--- FAIL|FAIL|ok|panic)" test.log || true
+          exit $status
 
       - name: Build binary
         run: |
