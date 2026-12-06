@@ -65,6 +65,10 @@ func realMain() int {
 		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
 		daemon        = flag.Bool("daemon", false, "run the thin cv daemon on cvd.sock (restart-safe over ledger.db)")
 		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")
+		observe       = flag.Bool("observe", false, "run one pass of the notice observer: check ended jobs' T3 notices and follow-through, and file actionable findings in cv's support ledger")
+		observeDry    = flag.Bool("observe-dry-run", false, "with -observe, print findings and file nothing")
+		observeGrace  = flag.Duration("observe-grace", 0, "with -observe, how long after a job ends before its notice is judged (default 10m)")
+		observeFollow = flag.Duration("observe-follow", 0, "with -observe, how long a thread has to answer a failure (default 1h)")
 		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
@@ -101,6 +105,21 @@ func realMain() int {
 			MCPAddr:       *mcpAddr,
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if *observe {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		if err := cv.Observe(ctx, &cv.ObserveArgs{
+			Grace:  *observeGrace,
+			Follow: *observeFollow,
+			DryRun: *observeDry,
+			Out:    os.Stdout,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: observe: %s\n", err)
 			return 1
 		}
 		return 0

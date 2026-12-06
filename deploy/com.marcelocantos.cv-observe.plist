@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  cv notice observer LaunchAgent template (macOS).
+  Install to ~/Library/LaunchAgents/com.marcelocantos.cv-observe.plist,
+  replace /path/to/cv and the log path as needed, then load with:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marcelocantos.cv-observe.plist
+
+  Every two minutes it runs one `cv -observe` pass. Each pass resumes from
+  observer.json beside ledger.db, so a pass missed while the machine slept
+  is caught up by the next one.
+-->
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>Label</key>
+	<string>com.marcelocantos.cv-observe</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/cv</string>
+		<string>-observe</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>120</integer>
+	<key>StandardErrorPath</key>
+	<string>/tmp/cv-observe.log</string>
+	<key>StandardOutPath</key>
+	<string>/tmp/cv-observe.log</string>
+</dict>
+</plist>

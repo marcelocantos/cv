@@ -185,7 +185,15 @@ for the rationale and prior art.
 | `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Read logs, wait for completion, or stop a detached job |
 | `--resume [ID...]` | Restart interrupted jobs; finished rules are skipped |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
-| `-mcp ADDR` | Serve the read-only MCP interface (`cv_jobs`, `cv_job`) at `http://ADDR/mcp` on loopback; with `--daemon`, alongside it |
+| `-observe` | One pass of the notice observer: are ended jobs' T3 notices in their threads, and answered? Files actionable findings in cv's ledger |
+| `-mcp ADDR` | Serve the read-only MCP interface (`cv_jobs`, `cv_job`, `cv_support`) at `http://ADDR/mcp` on loopback; with `--daemon`, alongside it |
+
+## Reporting problems
+
+Open an issue at https://github.com/marcelocantos/cv/issues. An agent on
+a machine running cv's MCP server can call `cv_support`, which gives the
+route into cv's own ledger and what evidence to include (see "Reporting a
+problem with cv" in `cv -help-agent`).
 
 ## License
 

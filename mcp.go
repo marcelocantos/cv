@@ -168,6 +168,9 @@ func jobInputSchema() *jsonschema.Schema {
 	return s
 }
 
+// supportInput is cv_support's (empty) input.
+type supportInput struct{}
+
 var jobStates = []JobState{JobRunning, JobDone, JobFailed, JobCancelled, JobInterrupted}
 
 // MCPArgs configures NewMCPHandler.
@@ -187,7 +190,8 @@ func NewMCPHandler(args *MCPArgs) http.Handler {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "cv", Title: "cv detached jobs", Version: version}, &mcp.ServerOptions{
 		Instructions: "Read-only view of cv's detached jobs (cv -d) on this machine. " +
 			"cv_jobs answers which jobs need attention; cv_job answers what happened to one job. " +
-			"Start, wait for, cancel and resume jobs with the cv command, not here.",
+			"Start, wait for, cancel and resume jobs with the cv command, not here. " +
+			"To report a problem with cv itself, call cv_support: it gives cv's ledger, how to file an evidenced report and get its id, and GitHub Issues.",
 	})
 	t3 := &t3Resolver{cache: map[string]t3Entry{}}
 	closedWorld := false
@@ -218,6 +222,19 @@ func NewMCPHandler(args *MCPArgs) http.Handler {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jobInput) (*mcp.CallToolResult, jobOutput, error) {
 		out, err := inspectMCPJob(ctx, &in, t3)
 		return nil, out, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:         "cv_support",
+		Title:        "How do I report a problem with cv?",
+		InputSchema:  schemaFor[supportInput](),
+		OutputSchema: schemaFor[supportOutput](),
+		Description: "How to report a bug or problem with cv itself, from any repo. " +
+			"Returns cv's bullseye ledger on this machine, resolved and verified, with the exact bullseye_commit call that files a report with evidence and where its id appears. " +
+			"Also returns what evidence to include and the public GitHub Issues URL. Reading this changes nothing.",
+		Annotations: readOnly,
+	}, func(context.Context, *mcp.CallToolRequest, supportInput) (*mcp.CallToolResult, supportOutput, error) {
+		return nil, supportRoute(), nil
 	})
 
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{

@@ -941,6 +941,7 @@ process, started in its own session, and one directory per job under
 | `--clean-jobs` | Delete the records of jobs that are not running |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
 | `--resume-on-start` | With `--daemon`, automatically resume interrupted jobs on startup (default true) |
+| `-observe` | One notice-observer pass (`-observe-dry-run`, `-observe-grace`, `-observe-follow`) |
 | `-mcp ADDR` | Serve the read-only MCP interface at `http://ADDR/mcp` (loopback only); with `--daemon`, alongside it |
 
 **Ad-hoc commands (`-- <cmd>`).** Passing `--` followed by a command runs
@@ -976,6 +977,15 @@ environment, tokens, notice target and other flags never appear. ADDR must
 be loopback, and the SDK refuses non-localhost `Host` headers and
 cross-origin browser requests. The daemon serves it when given `-mcp`; if
 the address is taken it logs that and runs jobs without it.
+
+**Support route and notice observer.** `cv_support` (MCP) tells an agent in
+any repo how to report a cv problem: the resolved cv ledger, the
+`bullseye_commit` call that files a target with evidence, and GitHub
+Issues. `cv -observe` is a small observer, independent of the notice path
+it checks. It compares cv's `job_notify` record with the owning T3
+thread's own messages and follow-through. It files missed deliveries and
+stranded work through that same route, one open report per kind, keeping
+a state file for catch-up and de-duplication.
 
 **Liveness is a lease in the ledger, not a flock or pid.** Each detached
 job holds an exclusive 30-second lease in `~/.local/state/cv/ledger.db`

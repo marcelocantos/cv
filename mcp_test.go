@@ -115,8 +115,8 @@ func TestMCPAnswersWhichJobsNeedAttentionAndWhatHappened(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"cv_job", "cv_jobs"}) {
-		t.Fatalf("tools = %v, want cv_job and cv_jobs", names)
+	if !slices.Equal(names, []string{"cv_job", "cv_jobs", "cv_support"}) {
+		t.Fatalf("tools = %v, want cv_job, cv_jobs and cv_support", names)
 	}
 
 	var raws []string

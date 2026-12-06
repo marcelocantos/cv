@@ -1,0 +1,11 @@
+# cv notice observer: one pass (Linux, systemd user unit, run by
+# cv-observe.timer). Install both to ~/.config/systemd/user/, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cv-observe.timer
+
+[Unit]
+Description=cv notice observer pass
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cv -observe

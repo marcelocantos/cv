@@ -478,10 +478,11 @@ recipe ends.
 
 `-mcp ADDR` serves a read-only MCP interface over Streamable HTTP at
 `http://ADDR/mcp`, for an agent coordinating jobs across projects. ADDR
-must be on the loopback interface. Two tools:
+must be on the loopback interface. Three tools:
 
 | Tool | Answers |
 |---|---|
+| `cv_support` | How do I report a problem with cv? (see below) |
 | `cv_jobs` | Which jobs need attention? Jobs newest first, filtered by `attention`, `states`, `label`, `pool`, `dir`, `t3_thread`, `limit` |
 | `cv_job` | What happened to this job? State, exit status, every launch (`running`, `exited`, `interrupted`, `cancelled`), recovery links, owning T3 thread, and the last `log_lines` of its log |
 
@@ -507,6 +508,56 @@ its `recovered_by`. A response carries only listed fields: never the
 saved environment, process tokens, notice targets, or flags other than
 `-pool` and `-needs`. The interface starts, notifies and sweeps nothing;
 use the cv command to act on jobs.
+
+### Reporting a problem with cv
+
+Found a bug in cv, or behaviour that cost you work? Report it, from any
+repo:
+
+- **Through MCP:** call `cv_support` on the `cv` MCP server. It returns
+  cv's bullseye ledger on this machine (resolved from
+  `$CV_SUPPORT_LEDGER`, else `ledger:` in `~/.config/cv/support.yaml`,
+  else `~/work/github.com/marcelocantos/cv`, and verified against the
+  checkout's git origin). It also returns the exact `bullseye_commit`
+  call that files your report as a target, and what evidence to
+  include.
+- **Filing:** call bullseye's MCP tool `bullseye_commit` with `cwd` set
+  to that ledger's directory, `op: track`, a `name` stating the state cv
+  should be in, `acceptance`, the evidence in `context`, and tags
+  `report` and `from:<your repo>`. The result's `ids: T<n>` line is your
+  report's id; do not guess it. Filing wakes cv's product owner, who
+  records what will happen to it. Do not change other targets in that
+  ledger.
+- **Evidence:** `cv -version`, what you ran and what happened, the job
+  ids and what `cv_job` says about each, and a reproduction if you have
+  one.
+- **Anywhere else, or with no ledger on the machine:** open a public
+  issue at https://github.com/marcelocantos/cv/issues. Leave out secrets
+  and private paths.
+
+### Notice observer
+
+`cv -observe` runs one pass of a small observer that checks cv kept its
+promise to the agents whose jobs it ran. Run it repeatedly (the
+`deploy/com.marcelocantos.cv-observe.plist` LaunchAgent runs it every two
+minutes). For each ended job that had a T3 notice, once
+`-observe-grace` (10m) has passed, it looks for the notice in the owning
+thread itself, not in cv's own record, and for that thread's answer:
+
+| Verdict | When |
+|---|---|
+| healthy | the notice arrived, and the job succeeded, was cancelled, was recovered by a later run of the same command, or the thread answered it |
+| missed delivery | cv recorded the notice as unsent or failed, or as sent though the thread has no such message |
+| stranded | a failure or interruption that nothing recovered, whose thread never answered within `-observe-follow` (1h) |
+
+A thread in a turn holds notices back, so the observer waits for it.
+Verdicts and filed findings are kept in `observer.json` beside
+`ledger.db`. Passes resume from it after downtime, nothing is reported
+twice, and jobs that ended before the first pass are left alone.
+Findings of one kind go into one open report in cv's ledger, filed the
+way `cv_support` describes, with later jobs added as evidence. Once the
+product owner has disposed of that report, a new finding opens a new
+one. `-observe-dry-run` prints verdicts and files nothing.
 
 Records live in `~/.local/state/cv/jobs/<id>/` (`$CV_STATE_HOME` or
 `$XDG_STATE_HOME` relocate it).

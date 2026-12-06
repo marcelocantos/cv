@@ -1,0 +1,13 @@
+# Runs cv-observe.service every two minutes. Persistent=true runs a missed
+# pass after sleep; each pass resumes from observer.json anyway.
+
+[Unit]
+Description=cv notice observer, every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
