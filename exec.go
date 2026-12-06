@@ -163,8 +163,9 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		}
 	}
 
-	// No recipe = leaf node or prerequisite-only rule
-	if len(rule.recipe) == 0 {
+	// No recipe = leaf node or prerequisite-only rule. A gated rule with
+	// no recipe is a checkpoint: it still waits at its gate.
+	if len(rule.recipe) == 0 && rule.gate == "" {
 		return nil
 	}
 
@@ -200,7 +201,29 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 			fmt.Fprintf(os.Stderr, "cv: %q is up to date\n", rule.target)
 			e.outputMu.Unlock()
 		}
+		if rule.gate != "" && currentJobID != "" && !e.dryRun {
+			// Already passed in an earlier run: tick it off the job's plan.
+			e.logf("%s%s\n", stepPrefix, gateStepText(rule.target, e.expandRuleText(rule, rule.gate)))
+		}
 		return nil
+	}
+
+	// A gated rule waits here, before it asks for any pool or capacity,
+	// so a gate held open for hours holds nothing else up.
+	if rule.gate != "" {
+		if err := e.passGate(rule); err != nil {
+			return err
+		}
+		if len(rule.recipe) == 0 {
+			if rule.once && !e.dryRun { // a passed [once] checkpoint is not asked again
+				e.state.Record(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, nil, nil, e.cache)
+				e.checkpoint(rule.once)
+			}
+			return nil
+		}
+		if currentJobID != "" && !e.dryRun {
+			e.logf("%sRun %s\n", stepPrefix, rule.target)
+		}
 	}
 
 	// Acquire machine capacity and pool slots before a -j slot: a recipe

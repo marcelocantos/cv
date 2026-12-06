@@ -162,10 +162,19 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 		return VarAssign{Name: name, Op: OpCondSet, Value: value, Line: lineNum}, nil
 	}
 
-	// Rule or task
-	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, ok := parseRuleHeader(trimmed); ok {
+	// Rule or task. The human-gate annotations are taken out first: their
+	// values are free text, so they are matched with quotes and nested
+	// brackets in mind, which the simpler annotations below are not.
+	header, gate, err := extractGateAnnotations(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("line %d: %w", lineNum, err)
+	}
+	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, ok := parseRuleHeader(header); ok {
 		recipe := p.parseRecipe()
 		return Rule{
+			Gate:             gate.prompt,
+			Until:            gate.until,
+			GateTimeout:      gate.timeout,
 			Targets:          targets,
 			Prereqs:          prereqs,
 			OrderOnlyPrereqs: orderOnly,
@@ -660,4 +669,128 @@ func containsVarRef(value, name string) bool {
 		}
 	}
 	return false
+}
+
+// gateAnnotations are a rule's human-gate annotations (DESIGN.md §12, "Human gates").
+type gateAnnotations struct {
+	prompt  string // [gate: "<prompt>"]
+	until   string // [until: <check>]
+	timeout string // [gate-timeout: <duration>]
+	seen    bool   // any of them appeared
+}
+
+// extractGateAnnotations removes [gate: …], [until: …] and
+// [gate-timeout: …] from the target side of a rule header and returns the
+// header without them. A value ends at the bracket that closes the
+// annotation, skipping brackets inside quotes and nested pairs, so
+// `[until: [ -r "$$HOME/x" ]]` and `[gate: "Ship [beta]?"]` both work.
+// A line that is not a rule header comes back unchanged.
+func extractGateAnnotations(line string) (string, gateAnnotations, error) {
+	var g gateAnnotations
+	for _, key := range []string{"[gate:", "[until:", "[gate-timeout:"} {
+		for {
+			colon := ruleColon(line)
+			idx := strings.Index(line, key)
+			if idx < 0 || (colon >= 0 && idx > colon) {
+				break
+			}
+			end := closingBracket(line[idx:])
+			if end < 0 {
+				return line, g, fmt.Errorf("%s has no closing ']'", key)
+			}
+			value := strings.TrimSpace(line[idx+len(key) : idx+end])
+			line = strings.TrimRight(line[:idx], " \t") + " " + strings.TrimLeft(line[idx+end+1:], " \t")
+			line = strings.TrimSpace(line)
+			g.seen = true
+			switch key {
+			case "[gate:":
+				if g.prompt != "" {
+					return line, g, fmt.Errorf("a rule has one [gate:]")
+				}
+				g.prompt = unquote(value)
+				if g.prompt == "" {
+					return line, g, fmt.Errorf("[gate:] needs a prompt, e.g. [gate: \"Ship build 1.4?\"]")
+				}
+			case "[until:":
+				if g.until != "" {
+					return line, g, fmt.Errorf("a rule has one [until:]")
+				}
+				g.until = value
+				if g.until == "" {
+					return line, g, fmt.Errorf("[until:] needs a check command")
+				}
+			case "[gate-timeout:":
+				g.timeout = value
+			}
+		}
+	}
+	if g.prompt == "" && (g.until != "" || g.timeout != "") {
+		return line, g, fmt.Errorf("[until:] and [gate-timeout:] belong to a gated rule; add [gate: \"<prompt>\"]")
+	}
+	// "!deploy :" after removal reads the same as "!deploy:".
+	if g.seen {
+		line = strings.Replace(line, " :", ":", 1)
+	}
+	return line, g, nil
+}
+
+// ruleColon is the index of the colon that separates targets from
+// prerequisites, ignoring colons inside brackets and quotes; -1 if none.
+func ruleColon(line string) int {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			if depth > 0 {
+				quote = c
+			}
+		case c == '[':
+			depth++
+		case c == ']':
+			depth--
+		case c == ':' && depth == 0:
+			return i
+		}
+	}
+	return -1
+}
+
+// closingBracket returns the index in s (which starts with '[') of the
+// bracket that closes it, or -1.
+func closingBracket(s string) int {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '[':
+			depth++
+		case c == ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// unquote strips one pair of matching surrounding quotes.
+func unquote(s string) string {
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		return s[1 : len(s)-1]
+	}
+	return s
 }

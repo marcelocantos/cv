@@ -109,6 +109,9 @@ type jobPageData struct {
 	Log      []string   `json:"log"`
 	// True while the job runs: the page reloads itself.
 	Live bool `json:"live"`
+	// The job's human gates, and how many gates wait on any job.
+	Gates     []gateView `json:"gates,omitempty"`
+	OpenGates int        `json:"open_gates"`
 }
 
 // parseSteps reads the step lines of a job's log. A resumed job runs its
@@ -238,6 +241,9 @@ func NewJobPageHandler() http.Handler {
 	mux.HandleFunc("GET /jobs", p.list)
 	mux.HandleFunc("GET /jobs/{id}", p.page)
 	mux.HandleFunc("GET /jobs/{id}/status.json", p.status)
+	mux.HandleFunc("GET /gates", p.gates)
+	mux.HandleFunc("GET /gates/{id}/status.json", p.gateStatus)
+	mux.HandleFunc("POST /gates/{id}/answer", p.answerGate)
 	return loopbackHostOnly(mux)
 }
 
@@ -316,6 +322,8 @@ func (p *jobPages) data(id string) (*jobPageData, int, error) {
 		return nil, http.StatusInternalServerError, err
 	}
 	d.Log = tail.Lines
+	d.Gates = jobGates(st.ID)
+	d.OpenGates = openGateCount()
 	return d, http.StatusOK, nil
 }
 
@@ -360,7 +368,7 @@ func (p *jobPages) list(w http.ResponseWriter, r *http.Request) {
 		rows = append(rows, row)
 	}
 	var buf bytes.Buffer
-	if err := jobListTemplate.Execute(&buf, rows); err != nil {
+	if err := jobListTemplate.Execute(&buf, map[string]any{"Rows": rows, "OpenGates": openGateCount()}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -409,13 +417,14 @@ a{color:var(--cur)}
 .muted{color:var(--muted)}
 </style>`
 
-var jobPageTemplate = template.Must(template.New("job").Funcs(pageFuncs).Parse(`<!doctype html>
+var jobPageTemplate = template.Must(template.Must(template.New("job").Funcs(pageFuncs).Parse(gateCards)).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,">
 {{if .Live}}<meta http-equiv="refresh" content="` + fmt.Sprint(jobPageRefreshSeconds) + `">{{end}}
 <title>cv job {{.ID}}{{with .Label}}: {{.}}{{end}} ({{.State}})</title>
-` + pageStyle + `</head><body><main>
+` + pageStyle + gateStyle + `</head><body><main>
+{{if .OpenGates}}<a class="banner" href="/gates">{{.OpenGates}} gate{{if gt .OpenGates 1}}s{{end}} waiting for you</a>{{end}}
 <h1>Job {{.ID}}{{with .Label}}: {{.}}{{end}}</h1>
 <div class="state {{.State}}">{{.State}}{{with .ExitCode}}, exit status {{.}}{{end}}{{if .Live}} <span class="muted">· updates every ` + fmt.Sprint(jobPageRefreshSeconds) + ` s</span>{{end}}</div>
 <dl>
@@ -425,6 +434,8 @@ var jobPageTemplate = template.Must(template.New("job").Funcs(pageFuncs).Parse(`
 {{with .Finished}}<dt>Ended</dt><dd>{{when .}}</dd>{{end}}
 {{if gt .Attempts 1}}<dt>Attempts</dt><dd>{{.Attempts}}</dd>{{end}}
 </dl>
+{{if .Gates}}<h2>Gates</h2>
+{{template "gatecards" .Gates}}{{end}}
 <h2>Steps</h2>
 {{if .Steps}}<ol>{{range .Steps}}<li class="{{.State}}"><span class="m">{{mark .State}}</span><span>{{.Text}}</span><time>{{with .Started}}{{clock .}}{{end}}</time></li>{{end}}</ol>
 {{else}}<p class="muted">No steps reported. A line <code>::step &lt;text&gt;</code> in the job's output starts one.</p>{{end}}
@@ -440,10 +451,11 @@ var jobListTemplate = template.Must(template.New("jobs").Funcs(pageFuncs).Parse(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,">
 <title>cv jobs</title>
-` + pageStyle + `</head><body><main>
+` + pageStyle + gateStyle + `</head><body><main>
+{{if .OpenGates}}<a class="banner" href="/gates">{{.OpenGates}} gate{{if gt .OpenGates 1}}s{{end}} waiting for you</a>{{end}}
 <h1>cv jobs</h1>
 <table><tr><th>Job</th><th>Label</th><th>State</th><th>Started</th><th>Command</th></tr>
-{{range .}}<tr><td><a href="/jobs/{{.ID}}">{{.ID}}</a></td><td>{{.Label}}</td><td class="state {{.State}}">{{.State}}</td><td>{{when .Started}}</td><td><code>{{join .Command}}</code></td></tr>
+{{range .Rows}}<tr><td><a href="/jobs/{{.ID}}">{{.ID}}</a></td><td>{{.Label}}</td><td class="state {{.State}}">{{.State}}</td><td>{{when .Started}}</td><td><code>{{join .Command}}</code></td></tr>
 {{end}}</table>
 </main></body></html>
 `))

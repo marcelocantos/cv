@@ -876,6 +876,82 @@ Ready-to-install service files for `cv --daemon` live in
 `AbandonProcessGroup=true`) and `deploy/cvd.service` (Linux systemd user
 unit with `KillMode=process`).
 
+### Human gates
+
+A step of a plan can need a person: an approval, or something only a
+person can do. The plan is the cvfile, so a gate is an annotation on the
+rule that is that step:
+
+```
+!deploy [gate: "Ship build $version to the store?"]: build
+    ./upload build
+
+!use-mail [gate: "Grant cv Full Disk Access in System Settings"] [until: test -r "$$HOME/Library/Mail"]: deploy
+    ./index-mail
+
+!approve-notes [once] [gate: "Are the release notes right?"]: NOTES.md
+```
+
+When a gated rule is ready (its prerequisites built, and it is stale),
+cv opens a gate instead of running the recipe, before it asks for any
+pool slot or capacity. The gate resolves one of three ways:
+
+- **Detected.** `[until: <check>]` is a command cv runs every two
+  seconds (and once before opening the gate at all). When it succeeds,
+  the work was done and the gate passes with no answer. Prefer this
+  whenever completion is observable: a file appears, a port listens, a
+  process proceeds, a permission is granted.
+- **Answered.** The owner answers proceed or stop. Approving something
+  and reporting "I've done it" are the same answer, proceed.
+- **Timed out**, after `[gate-timeout: <duration>]` (default 24h). A
+  timeout counts as stop.
+
+Proceed runs the recipe; a gated rule without one is a checkpoint. Stop
+fails the rule, so its dependents do not run and the build fails. The
+gate's opening and resolution go into the build's output (a detached
+job's log), and `-n` shows gated rules without opening them. A rule that
+is up to date does not gate: a `[once]` checkpoint passed for the same
+inputs, or a file rule already built, is not asked again, which is also
+how a resumed job skips gates it already passed.
+
+**Only the owner answers.** Every process on the machine can reach cvd's
+loopback port and read its pages, so neither is proof of the owner, and
+an agent with the keyboard could type a password. An answer is a
+signature over `cv-gate-v1`, the gate's id, the answer and the prompt, by
+a P-256 key in the Secure Enclave whose access control requires Touch ID
+(`biometryCurrentSet`, no password fallback). Its public key is pinned
+in `/Library/Application Support/cv/gate-owner.pem` (`/etc/cv` off
+macOS), which cv refuses unless root owns it and its directory and no
+one else can write either, so a process of this user can neither sign an
+answer nor swap the key. `cv -gate-enroll` makes the key and pins it; it
+needs an administrator once.
+
+The helper app `CV Gate.app` (`gate/macos`, built and installed by
+`cv gate-app`) holds the key. When a gate opens, cv asks it, by the URL
+`cvgate://notify?gate=<id>`, to post a notification under its own signed
+identity. Its Proceed and Stop buttons ask for Touch ID and send the
+signed answer to `POST /gates/<id>/answer`; clicking the notification
+opens `/jobs/<id>#gate-<rule>`, which scrolls to the gate and highlights
+it. The page's own buttons are `cvgate://answer` links to the same app.
+cvd checks the signature before it records an answer, and the cv waiting
+at the gate checks it again against the prompt it holds in memory,
+because the gate directory (`~/.local/state/cv/gates`) is writable by
+every process of this user. A gate whose cv has stopped renewing its
+record (every 5 seconds) shows as abandoned.
+
+Pages: a job page shows the job's gates, a banner on every page counts
+the gates waiting, and `/gates` lists them all. A job lists its gated
+rules as pending steps from the start, from the rule graph.
+
+Ad-hoc `-- cmd` jobs have no plan, so no gates; a job that needs one
+uses a cvfile. Off macOS there is no Touch ID key, so a gate passes only
+by its check.
+
+Limits: the guarantee holds against processes that use cv as built. A
+process of this user that rebuilds or replaces the cv binary itself can
+skip any check cv makes; the pinned key keeps the answer out of reach of
+everything short of that.
+
 ---
 
 ## 13. Command-line interface

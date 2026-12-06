@@ -48,6 +48,9 @@ type Rule struct {
 	ScanFormat       string // [scan-format: <format>] — defaults to "gcc"
 	Writes           string // [writes: <spec>] — e.g. "manifest path/to/manifest" or "trace"
 	Reads            string // [reads: <glob>...] — declared read envelope (whitespace-separated globs)
+	Gate             string // [gate: "<prompt>"] — the owner answers before the recipe runs
+	Until            string // [until: <check>] — passes the gate when the check succeeds
+	GateTimeout      string // [gate-timeout: <duration>] — an unanswered gate stops after this
 	Line             int
 }
 

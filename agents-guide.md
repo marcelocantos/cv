@@ -141,6 +141,32 @@ db/schema [fingerprint: ./version]:    # custom staleness check
     migrate up
 ```
 
+### Human gates
+
+A rule can wait for its owner before its recipe runs:
+
+```
+!deploy [gate: "Ship build $version to the store?"]: build
+    ./upload build
+
+!use-mail [gate: "Grant cv Full Disk Access"] [until: test -r "$$HOME/Library/Mail"]: deploy
+    ./index-mail
+```
+
+| Annotation | Meaning |
+|---|---|
+| `[gate: "<prompt>"]` | When the rule is ready, wait for the owner's proceed (run the recipe) or stop (fail the rule). No recipe: a checkpoint. |
+| `[until: <check>]` | Pass the gate, with no answer, as soon as this command succeeds. Give one whenever completion is observable. |
+| `[gate-timeout: <dur>]` | Stop if unresolved after this long (default `24h`). |
+
+Only the owner can answer: the answer is signed by a Touch ID key in the
+Secure Enclave (`cv gate-app` installs the helper, `cv -gate-enroll` makes
+the key). An agent cannot answer a gate, by HTTP, by writing files or by
+clicking. It can only satisfy the `[until:]` check by doing the work. A
+gate shows on its job's page (`/jobs/<id>#gate-<rule>`), on `/gates`,
+and as a macOS notification. `-n` shows gated rules without opening
+them.
+
 #### Discovered dependencies (DESIGN.md §11)
 
 cv replaces Make's `-include *.d` / `-MP` ritual with first-class

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Graph represents the build dependency graph.
@@ -47,6 +48,9 @@ type resolvedRule struct {
 	pool             string        // [pool: <name>] — slot held while the recipe runs
 	needs            CapacityNeeds // [needs: <spec>] — free machine capacity required
 	preempt          string        // [preempt: kill | pause | never] — default "never"
+	gate             string        // [gate: "<prompt>"] — the owner answers before the recipe runs
+	until            string        // [until: <check>] — passes the gate when it succeeds
+	gateTimeout      time.Duration // [gate-timeout: …] — an unresolved gate stops after this
 	stem             string        // first capture value from pattern match
 }
 
@@ -107,6 +111,9 @@ type patternRule struct {
 	pool                    string
 	needs                   CapacityNeeds
 	preempt                 string
+	gate                    string
+	until                   string
+	gateTimeout             time.Duration
 }
 
 // BuildGraph constructs a dependency graph from a parsed file.
@@ -334,6 +341,18 @@ func (g *Graph) addRule(r Rule) error {
 		}
 	}
 
+	var gateTimeout time.Duration
+	if r.Gate != "" {
+		gateTimeout = defaultGateTimeout
+		if r.GateTimeout != "" {
+			d, err := time.ParseDuration(r.GateTimeout)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("line %d: invalid [gate-timeout: %s]: want a duration such as 30m or 4h", r.Line, r.GateTimeout)
+			}
+			gateTimeout = d
+		}
+	}
+
 	// Check if any target is a pattern
 	isPattern := false
 	for _, t := range expandedTargets {
@@ -356,6 +375,9 @@ func (g *Graph) addRule(r Rule) error {
 			pool:        r.Pool,
 			needs:       parsedNeeds,
 			preempt:     preemptMode,
+			gate:        r.Gate,
+			until:       r.Until,
+			gateTimeout: gateTimeout,
 		}
 		for _, t := range expandedTargets {
 			p, _, err := ParsePattern(t)
@@ -399,6 +421,9 @@ func (g *Graph) addRule(r Rule) error {
 			pool:             r.Pool,
 			needs:            parsedNeeds,
 			preempt:          preemptMode,
+			gate:             r.Gate,
+			until:            r.Until,
+			gateTimeout:      gateTimeout,
 		})
 	}
 
@@ -645,6 +670,13 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				merged.pool = pr.pool
 				merged.needs = pr.needs
 				merged.preempt = pr.preempt
+				merged.gate = pr.gate
+				merged.until = pr.until
+				merged.gateTimeout = pr.gateTimeout
+				for k, v := range captures {
+					merged.gate = strings.ReplaceAll(merged.gate, "{"+k+"}", v)
+					merged.until = strings.ReplaceAll(merged.until, "{"+k+"}", v)
+				}
 				merged.stem = stem
 			}
 
