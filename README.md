@@ -186,7 +186,8 @@ for the rationale and prior art.
 | `--resume [ID...]` | Restart interrupted jobs; finished rules are skipped |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
 | `-observe` | One pass of the notice observer: are ended jobs' T3 notices in their threads, and answered? Files actionable findings in cv's ledger |
-| `-mcp ADDR` | Serve the read-only MCP interface (`cv_jobs`, `cv_job`, `cv_support`) at `http://ADDR/mcp` on loopback; with `--daemon`, alongside it |
+| `-mcp ADDR` | Serve the read-only MCP interface (`cv_jobs`, `cv_job`, `cv_support`) at `http://ADDR/mcp` on loopback, and live job pages at `http://ADDR/jobs/<id>`; with `--daemon`, alongside it |
+| `-open` | With `-d`, open the new job's live page in the browser; alone (`cv -open ID`), an existing job's. A job reports steps by printing `::step <text>` lines |
 
 ## Reporting problems
 

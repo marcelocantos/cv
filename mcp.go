@@ -297,10 +297,14 @@ func ListenMCP(addr string) (net.Listener, error) {
 	return ln, nil
 }
 
-// ServeMCP serves the MCP interface on ln until ctx is cancelled.
+// ServeMCP serves the MCP interface, and the job pages (NewJobPageHandler)
+// beside it, on ln until ctx is cancelled.
 func ServeMCP(ctx context.Context, ln net.Listener, args *MCPArgs) error {
 	mux := http.NewServeMux()
 	mux.Handle(mcpPath, NewMCPHandler(args))
+	pages := NewJobPageHandler()
+	mux.Handle("/jobs", pages)
+	mux.Handle("/jobs/", pages)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()

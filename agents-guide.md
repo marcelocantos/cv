@@ -449,6 +449,8 @@ cv --clean-jobs                  # delete records of jobs that are not running
 cv --daemon                      # optional thin restart-safe daemon on cvd.sock
 cv --daemon -mcp 127.0.0.1:18748 # ...also serving the read-only MCP interface
 cv -mcp 127.0.0.1:18748          # the MCP interface alone
+cv -d -open -- ./install.sh      # start, and open the job's live page in the browser
+cv -open $id                     # open an existing job's page
 ```
 
 | State | Meaning |
@@ -473,6 +475,31 @@ skipped by the build database, so mark side-effecting steps `[once]` or
 they run again. Use `-j 1` if you want `--follow` to show a recipe's
 output while it runs; with parallel jobs, output appears when each
 recipe ends.
+
+### Job page
+
+cvd serves a live page for each job at `http://127.0.0.1:18748/jobs/<id>`
+(on its `-mcp` address; `/jobs` lists recent jobs, and
+`/jobs/<id>/status.json` is the same data as JSON). It shows the label,
+command, directory, state, times, a step checklist and the end of the log,
+and reloads every 2 seconds until the job ends. Use it for a job that takes
+down the app you would otherwise watch it from.
+
+The checklist comes from the job's own output, so a script needs nothing
+from cv to report steps:
+
+```
+echo "::plan Relaunch"        # optional: a step still to come, shown pending
+echo "::step Quit the app"    # starts a step; the previous one is done
+echo "::step Install"
+```
+
+When the job ends, its last step is done if it exited 0 and failed
+otherwise. The first step's time is the job's start; a later step's is when
+cvd first saw it, so it is exact only while the page is open. `-open` tells
+you and prints the address when cvd is not serving pages; the job still
+runs. `CV_MCP_ADDR` names cvd's address for `-open` when it is not the
+default.
 
 ### MCP interface
 

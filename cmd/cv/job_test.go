@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -378,5 +379,49 @@ func TestALabelNamesTheJobInStatus(t *testing.T) {
 
 	if err := runCV(dir, "-label", "x", "--", "true").Run(); err == nil {
 		t.Error("cv -label without -d succeeded; a label names only a detached job")
+	}
+}
+
+// -open never costs the job: with no cvd serving pages, cv -d -open still
+// starts the job, says so and prints the page's address, and the job runs
+// without the flag. cv -open on its own fails, with the address.
+func TestOpenWithoutCvdPrintsTheJobPageAddress(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens there now
+
+	dir := t.TempDir()
+	cmd := runCV(dir, "-d", "-open", "-label", "page", "--", "sh", "-c", "echo ::step only")
+	cmd.Env = append(cmd.Env, "CV_MCP_ADDR="+addr)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("cv -d -open: %v\n%s", err, stderr.String())
+	}
+	id := strings.TrimSpace(string(out))
+	url := "http://" + addr + "/jobs/" + id
+	if !strings.Contains(stderr.String(), url) || !strings.Contains(stderr.String(), "not serving job pages") {
+		t.Errorf("cv -d -open stderr = %q, want it to say cvd is not serving and name %s", stderr.String(), url)
+	}
+	if code := waitJob(t, dir, id); code != 0 {
+		t.Fatalf("the job exited %d, want 0; log:\n%s", code, jobLog(t, dir, id))
+	}
+	if log := jobLog(t, dir, id); log != "::step only\n" {
+		t.Errorf("job log = %q; want only the job's own output", log)
+	}
+
+	open := runCV(dir, "-open", id)
+	open.Env = append(open.Env, "CV_MCP_ADDR="+addr)
+	stderr.Reset()
+	open.Stderr = &stderr
+	if err := open.Run(); err == nil || open.ProcessState.ExitCode() != 1 {
+		t.Errorf("cv -open with no cvd: %v; want exit 1", err)
+	}
+	if !strings.Contains(stderr.String(), url) {
+		t.Errorf("cv -open stderr = %q, want %s", stderr.String(), url)
 	}
 }

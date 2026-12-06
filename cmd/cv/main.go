@@ -10,7 +10,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -55,6 +57,7 @@ func realMain() int {
 		webhookToken  = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
 		noNotify      = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
 		label         = flag.String("label", "", "with -d, name the job `NAME` in -status")
+		openPage      = flag.Bool("open", false, "open a detached job's live page in the browser: with -d, the new job's; otherwise the job id given as an argument")
 		status        = flag.Bool("status", false, "list detached jobs")
 		pools         = flag.Bool("pools", false, "show machine-wide pools, live holders, and queued waiters")
 		jsonOut       = flag.Bool("json", false, "format -status or -pools output as JSON")
@@ -142,6 +145,17 @@ func realMain() int {
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if *openPage && !*detach {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "cv: -open takes one job id (cv -open ID), or goes with -d")
+			return 2
+		}
+		if !openJobPage(args[0]) {
 			return 1
 		}
 		return 0
@@ -243,6 +257,9 @@ func realMain() int {
 		// The id alone on stdout, so id=$(cv -d target) works.
 		fmt.Println(job.ID)
 		fmt.Fprintf(os.Stderr, "cv: job %s started; cv -wait %s, cv -log %s, cv -status\n", job.ID, job.ID, job.ID)
+		if *openPage {
+			openJobPage(job.ID) // the job runs whether or not its page opens
+		}
 		return 0
 	}
 
@@ -355,7 +372,7 @@ func withoutDetach(args []string) []string {
 				isBool = true
 			}
 		}
-		if name == "d" || name == "detach" || name == "no-notify" {
+		if name == "d" || name == "detach" || name == "no-notify" || name == "open" {
 			continue
 		}
 		if name == "webhook" || name == "webhook-token" || name == "label" {
@@ -374,6 +391,28 @@ func withoutDetach(args []string) []string {
 		}
 	}
 	return out
+}
+
+// openJobPage opens job id's page, served by cvd, in the default browser.
+// When cvd does not serve it, it says so and prints the address instead.
+// It reports whether the page was opened.
+func openJobPage(id string) bool {
+	addr := os.Getenv(cv.MCPAddrEnv)
+	url := cv.JobPageURL(addr, id)
+	if err := cv.ProbeJobPage(addr, id); err != nil {
+		fmt.Fprintf(os.Stderr, "cv: %s\ncv: job %s's page: %s (served by cv -daemon -mcp ADDR; %s names ADDR)\n", err, id, url, cv.MCPAddrEnv)
+		return false
+	}
+	opener := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		opener = "open"
+	}
+	if err := exec.Command(opener, url).Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "cv: opening %s: %s\n", url, err)
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "cv: opened %s\n", url)
+	return true
 }
 
 // manageJobs carries out the job- and pool-registry flags and returns cv's exit code.

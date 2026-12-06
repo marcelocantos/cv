@@ -3,7 +3,7 @@ _cv() {
 
     # Complete flags
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=($(compgen -W "-C -f -v -B -n -j --priority -d --detach --pool --needs --webhook --webhook-token --no-notify --status --pools --json --log --follow --wait --cancel --resume --clean-jobs --daemon --resume-on-start --why --graph --state --help-agent --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "-C -f -v -B -n -j --priority -d --detach --pool --needs --webhook --webhook-token --no-notify --open --status --pools --json --log --follow --wait --cancel --resume --clean-jobs --daemon --resume-on-start --why --graph --state --help-agent --version" -- "$cur"))
         return
     fi
 

@@ -17,6 +17,7 @@ _cv() {
         '--webhook[POST JSON completion notice to URL when detached job ends]:url:'
         '--webhook-token[bearer token for --webhook]:token:'
         '--no-notify[disable automatic end-of-job notifications]'
+        '--open[open the live page of a detached job in the browser]'
         '--status[list detached jobs]'
         '--pools[show machine-wide pools, live holders, and queued waiters]'
         '--json[format --status or --pools output as JSON]'
