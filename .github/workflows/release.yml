@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+  # A dry run on a branch: tests and builds every platform, uploads nothing.
+  # Run it before tagging when the macOS path has changed.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -30,8 +33,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # -timeout makes a hung test fail with every goroutine's stack in the
+      # log, instead of holding the job until GitHub's six-hour limit.
       - name: Run tests
-        run: go test ./...
+        timeout-minutes: 20
+        run: go test -v -timeout 10m ./...
 
       - name: Build binary
         run: |
@@ -51,6 +57,7 @@ jobs:
           tar czf "cv-${version}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" cv completions/
 
       - name: Upload release asset
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
