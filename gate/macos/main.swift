@@ -1,37 +1,23 @@
 // Copyright 2026 The cv Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// CV Gate: the macOS helper for cv's human gates (DESIGN.md §12, "Human gates").
+// CV Gate: the macOS helper that posts cv's human-gate notifications
+// (DESIGN.md §12, "Human gates"). A command-line program cannot post a
+// notification with buttons or a click action; this app can.
 //
-//   cv-gate enroll             make the owner's Secure Enclave key, which
-//                              signs only after Touch ID, and print its
-//                              public key (cv -gate-enroll pins it)
-//   cvgate://notify?gate=<id>  post a notification for an open gate;
-//                              clicking it opens the gate on its page
-//   cvgate://answer?gate=<id>&answer=proceed|stop
-//                              ask for Touch ID, then send the owner's
-//                              signed answer to cvd
+//   cvgate://notify?gate=<id>  post a notification for an open gate.
+//                              Proceed and Stop answer it; clicking it
+//                              opens the gate on its page.
 //
-// The private key never leaves the Secure Enclave. Its blob, kept in
-// Application Support, is useless without this Mac's Secure Enclave and
-// the owner's finger.
+// Only the user may answer a gate. Agents must not use this app to do so.
 
 import AppKit
-import CryptoKit
 import Foundation
-import LocalAuthentication
-import Security
 import UserNotifications
 
 let cvdBase = "http://" + (ProcessInfo.processInfo.environment["CV_MCP_ADDR"] ?? "127.0.0.1:18748")
-let messageTag = "cv-gate-v1"
 let categoryID = "cv.gate"
 let idleQuit: TimeInterval = 60
-
-var keyURL: URL {
-    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-    return support.appendingPathComponent("cv-gate", isDirectory: true).appendingPathComponent("owner-key")
-}
 
 struct Gate: Decodable {
     let id: String
@@ -49,27 +35,6 @@ enum GateError: LocalizedError {
     }
 }
 
-// MARK: enroll
-
-func enroll() throws {
-    var cfErr: Unmanaged<CFError>?
-    guard let access = SecAccessControlCreateWithFlags(
-        kCFAllocatorDefault, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-        [.privateKeyUsage, .biometryCurrentSet], &cfErr)
-    else {
-        throw cfErr!.takeRetainedValue() as Error
-    }
-    guard SecureEnclave.isAvailable else { throw GateError.message("this Mac has no Secure Enclave") }
-    let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
-    let dir = keyURL.deletingLastPathComponent()
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    try key.dataRepresentation.write(to: keyURL, options: [.atomic])
-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-    print(key.publicKey.pemRepresentation)
-}
-
-// MARK: cvd
-
 func fetchGate(_ id: String) async throws -> Gate {
     guard let url = URL(string: "\(cvdBase)/gates/\(id)/status.json") else { throw GateError.message("bad gate id") }
     let (data, resp) = try await URLSession.shared.data(from: url)
@@ -79,58 +44,31 @@ func fetchGate(_ id: String) async throws -> Gate {
     return try JSONDecoder().decode(Gate.self, from: data)
 }
 
-func sendAnswer(_ gate: Gate, _ answer: String, _ signature: String) async throws {
-    var req = URLRequest(url: URL(string: "\(cvdBase)/gates/\(gate.id)/answer")!)
-    req.httpMethod = "POST"
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = try JSONSerialization.data(withJSONObject: ["answer": answer, "signature": signature])
-    let (data, resp) = try await URLSession.shared.data(for: req)
-    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-    guard code == 200 else {
-        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        throw GateError.message("cvd refused the answer (HTTP \(code)): \(text)")
-    }
-}
-
-// MARK: answer
-
 func describe(_ gate: Gate) -> String {
     var where_ = gate.rule
     if let job = gate.job_id, !job.isEmpty { where_ = "job \(job), \(gate.rule)" }
     return "“\(gate.prompt)” (\(where_))"
 }
 
-func sign(_ gate: Gate, _ answer: String) async throws -> String {
-    guard let blob = try? Data(contentsOf: keyURL) else {
-        throw GateError.message("no owner key on this Mac: run cv -gate-enroll")
-    }
-    let ctx = LAContext()
-    ctx.localizedFallbackTitle = "" // Touch ID only: a typed password could come from an agent
-    let verb = answer == "proceed" ? "proceed with" : "stop at"
-    let reason = "cv will \(verb) \(describe(gate))"
-    try await ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
-    let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: blob, authenticationContext: ctx)
-    let message = Data("\(messageTag)\n\(gate.id)\n\(answer)\n\(gate.prompt)".utf8)
-    return try key.signature(for: message).derRepresentation.base64EncodedString()
-}
-
 func answer(gateID: String, answer: String) async {
     guard answer == "proceed" || answer == "stop" else { return }
     do {
-        let gate = try await fetchGate(gateID)
-        guard gate.state == "open" else {
-            await notice("Gate already \(gate.state)", describe(gate))
-            return
+        var req = URLRequest(url: URL(string: "\(cvdBase)/gates/\(gateID)/answer")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["answer": answer, "via": "notification"])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else {
+            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw GateError.message("cvd refused the answer (HTTP \(code)): \(text)")
         }
-        let signature = try await sign(gate, answer)
-        try await sendAnswer(gate, answer, signature)
-        await notice(answer == "proceed" ? "Proceeding" : "Stopped", describe(gate))
+        let gate = try? await fetchGate(gateID)
+        await notice(answer == "proceed" ? "Proceeding" : "Stopped", gate.map(describe) ?? "")
     } catch {
         await notice("The gate was not answered", error.localizedDescription)
     }
 }
-
-// MARK: notifications
 
 func notice(_ title: String, _ body: String, gate: Gate? = nil) async {
     let center = UNUserNotificationCenter.current()
@@ -159,8 +97,6 @@ func notify(gateID: String) async {
     }
 }
 
-// MARK: app
-
 final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var quitTimer: Timer?
 
@@ -184,19 +120,11 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
     func application(_ application: NSApplication, open urls: [URL]) {
         touch()
         for url in urls {
-            guard url.scheme == "cvgate",
-                  let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-                  let gate = items.first(where: { $0.name == "gate" })?.value
+            guard url.scheme == "cvgate", url.host == "notify",
+                  let gate = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                      .queryItems?.first(where: { $0.name == "gate" })?.value
             else { continue }
-            switch url.host {
-            case "notify":
-                Task { await notify(gateID: gate); self.touch() }
-            case "answer":
-                let a = items.first(where: { $0.name == "answer" })?.value ?? ""
-                Task { await answer(gateID: gate, answer: a); self.touch() }
-            default:
-                continue
-            }
+            Task { await notify(gateID: gate); self.touch() }
         }
     }
 
@@ -225,16 +153,6 @@ final class Delegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
             break
         }
         completionHandler()
-    }
-}
-
-if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "enroll" {
-    do {
-        try enroll()
-        exit(0)
-    } catch {
-        FileHandle.standardError.write(Data("cv-gate: \(error.localizedDescription)\n".utf8))
-        exit(1)
     }
 }
 

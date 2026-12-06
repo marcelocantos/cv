@@ -125,10 +125,11 @@ The `!` prefix means "always run, this isn't a file."
 ```
 
 A gated rule waits, when it is ready, until its `[until:]` check succeeds
-or its owner answers proceed or stop with Touch ID, from a macOS
-notification or the job's page. Nothing else on the machine can answer
-for them. One-time setup: `cv gate-app` in this repo (builds the helper
-app), then `cv -gate-enroll`. See DESIGN.md, "Human gates".
+or the user answers proceed or stop, from a macOS notification or the
+job's page. Only the user answers a gate; agents are told not to, and
+every answer is logged with where it came from. For notifications, run
+`cv gate-app` in this repo once (it builds the helper app). See
+DESIGN.md, "Human gates".
 
 ### Configs
 
@@ -203,7 +204,6 @@ for the rationale and prior art.
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
 | `-observe` | One pass of the notice observer: are ended jobs' T3 notices in their threads, and answered? Files actionable findings in cv's ledger |
 | `-mcp ADDR` | Serve the read-only MCP interface (`cv_jobs`, `cv_job`, `cv_support`) at `http://ADDR/mcp` on loopback, and live job pages at `http://ADDR/jobs/<id>`; with `--daemon`, alongside it |
-| `-gate-enroll` | Make the owner's Touch ID key for human gates and pin it (macOS; asks for an administrator once) |
 | `-open` | With `-d`, open the new job's live page in the browser; alone (`cv -open ID`), an existing job's. A job reports steps by printing `::step <text>` lines |
 
 ## Reporting problems

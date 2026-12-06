@@ -5,12 +5,7 @@ package cv
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -28,17 +23,14 @@ import (
 // holds the rule until one of these happens:
 //
 //   - its [until: <check>] succeeds: the work was detected as done;
-//   - the owner answers proceed or stop;
+//   - the user answers proceed or stop, on the gate's page or its
+//     notification;
 //   - the gate times out, which counts as stop.
 //
-// Proceed runs the recipe; stop fails the rule. Only the owner can
-// answer. An answer is a signature, over the gate's id, the answer and
-// the prompt, by a Secure Enclave key that signs only after Touch ID. Its
-// public key is pinned in a root-owned file, so an agent on this machine
-// can neither sign an answer nor swap the key. cvd checks the signature
-// when an answer arrives, and the cv waiting at the gate checks it again,
-// against the prompt it holds in memory, before acting on it, because the
-// gate directory is writable by every process of this user.
+// Proceed runs the recipe; stop fails the rule. Only the user answers a
+// gate. That is a rule for agents, stated on the buttons and in the docs,
+// not a lock: agents here are trusted, if sometimes over-eager, and every
+// answer records where it came from, so one an agent gave would show.
 //
 // A gate is a JSON record in GatesHome, written by the cv that waits at
 // it, beside an answer file written by cvd. The record's modification
@@ -57,10 +49,6 @@ const (
 	// touch may be before the gate counts as abandoned.
 	gateHeartbeatInterval = 5 * time.Second
 	gateStaleAfter        = 30 * time.Second
-
-	// The first line of every signed answer, so a signature over anything
-	// else can never be taken for one.
-	gateMessageTag = "cv-gate-v1"
 
 	GateProceed = "proceed"
 	GateStop    = "stop"
@@ -89,21 +77,27 @@ type GateRecord struct {
 	PID      int       `json:"pid"`
 	// open, proceeded or stopped; abandoned when read back stale.
 	State string `json:"state"`
-	// How it resolved: "detected" (the [until:] check passed), "owner"
-	// (a signed answer) or "timeout".
+	// How it resolved: "detected" (the [until:] check passed), "answered"
+	// or "timeout"; Via says where an answer came from.
 	How      string     `json:"how,omitempty"`
+	Via      string     `json:"via,omitempty"`
 	Resolved *time.Time `json:"resolved,omitempty"`
 	// Page is where the gate is shown and answered.
 	Page string `json:"page"`
 }
 
-// gateAnswer is what cvd writes beside a gate once an answer's signature
-// checks out.
+// gateAnswer is what cvd writes beside a gate when the user answers.
 type gateAnswer struct {
-	Answer    string    `json:"answer"`
-	Signature string    `json:"signature"` // base64 ASN.1 ECDSA P-256 over SHA-256
-	At        time.Time `json:"at"`
+	Answer string    `json:"answer"`
+	Via    string    `json:"via"` // where it came from: "page" or "notification"
+	At     time.Time `json:"at"`
 }
+
+// Where an answer came from.
+const (
+	GateViaPage         = "page"
+	GateViaNotification = "notification"
+)
 
 // GatesHome returns the directory holding gate records: $CV_STATE_HOME/gates,
 // else $XDG_STATE_HOME/cv/gates, else ~/.local/state/cv/gates.
@@ -115,72 +109,9 @@ func GatesHome() (string, error) {
 	return filepath.Join(filepath.Dir(jobs), "gates"), nil
 }
 
-// GateMessage is the text an owner's answer signs.
-func GateMessage(id, answer, prompt string) []byte {
-	return []byte(gateMessageTag + "\n" + id + "\n" + answer + "\n" + prompt)
-}
-
-// VerifyGateAnswer checks that signature is the owner's answer to gate id
-// with this prompt.
-func VerifyGateAnswer(pub *ecdsa.PublicKey, id, prompt, answer, signature string) error {
-	if answer != GateProceed && answer != GateStop {
-		return fmt.Errorf("answer must be %q or %q", GateProceed, GateStop)
-	}
-	sig, err := base64.StdEncoding.DecodeString(signature)
-	if err != nil {
-		return fmt.Errorf("signature is not base64: %w", err)
-	}
-	digest := sha256.Sum256(GateMessage(id, answer, prompt))
-	if !ecdsa.VerifyASN1(pub, digest[:], sig) {
-		return errors.New("the signature is not the owner's")
-	}
-	return nil
-}
-
-// ParseGateOwnerKey reads a PEM P-256 public key.
-func ParseGateOwnerKey(data []byte) (*ecdsa.PublicKey, error) {
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, errors.New("no PEM block")
-	}
-	key, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	pub, ok := key.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("the owner key is a %T, not an ECDSA key", key)
-	}
-	return pub, nil
-}
-
-// loadGateOwnerKey reads the owner's pinned public key. The file and its
-// directory must belong to root and be writable by no one else; otherwise
-// any process of this user could swap in a key of its own. Tests replace
-// this function; nothing else can redirect it.
-var loadGateOwnerKey = func() (*ecdsa.PublicKey, error) {
-	path := GateOwnerKeyFile
-	if err := checkRootOwned(filepath.Dir(path)); err != nil {
-		return nil, err
-	}
-	if err := checkRootOwned(path); err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return ParseGateOwnerKey(data)
-}
-
 // postGateNotice posts a gate's notification. Tests replace it, so a test
 // run on a machine with the helper installed does not notify its owner.
 var postGateNotice = notifyGate
-
-// errNoOwnerKey explains how to enroll when no owner key is pinned.
-func errNoOwnerKey(err error) error {
-	return fmt.Errorf("no owner key is enrolled (%v); run cv -gate-enroll, which needs Touch ID and an administrator", err)
-}
 
 func gatePath(id string) (string, error) {
 	if !validGateID(id) {
@@ -273,10 +204,15 @@ func ListGates() ([]*GateRecord, error) {
 	return gates, nil
 }
 
-// AnswerGate records the owner's answer to an open gate, after checking
-// its signature against the pinned owner key. The cv waiting at the gate
-// checks it again before acting on it. The first answer stands.
-func AnswerGate(id, answer, signature string) error {
+// AnswerGate records the user's answer to an open gate. The first answer
+// stands.
+func AnswerGate(id, answer, via string) error {
+	if answer != GateProceed && answer != GateStop {
+		return fmt.Errorf("%w: answer must be %q or %q", ErrBadAnswer, GateProceed, GateStop)
+	}
+	if via != GateViaPage && via != GateViaNotification {
+		return fmt.Errorf("%w: via must be %q or %q", ErrBadAnswer, GateViaPage, GateViaNotification)
+	}
 	rec, err := ReadGate(id)
 	if err != nil {
 		return err
@@ -284,15 +220,8 @@ func AnswerGate(id, answer, signature string) error {
 	if rec.State != gateOpen {
 		return fmt.Errorf("%w: gate %s is %s", ErrGateClosed, id, rec.State)
 	}
-	pub, err := loadGateOwnerKey()
-	if err != nil {
-		return errNoOwnerKey(err)
-	}
-	if err := VerifyGateAnswer(pub, id, rec.Prompt, answer, signature); err != nil {
-		return fmt.Errorf("%w: %v", ErrNotOwner, err)
-	}
 	path, _ := gatePath(id)
-	data, err := json.Marshal(gateAnswer{Answer: answer, Signature: signature, At: time.Now()})
+	data, err := json.Marshal(gateAnswer{Answer: answer, Via: via, At: time.Now()})
 	if err != nil {
 		return err
 	}
@@ -311,8 +240,8 @@ func AnswerGate(id, answer, signature string) error {
 }
 
 var (
-	// ErrNotOwner is an answer whose signature is not the owner's.
-	ErrNotOwner = errors.New("not the owner's answer")
+	// ErrBadAnswer is an answer that is neither proceed nor stop.
+	ErrBadAnswer = errors.New("bad answer")
 	// ErrGateClosed is an answer to a gate that is no longer open.
 	ErrGateClosed = errors.New("gate is not open")
 )
@@ -401,7 +330,7 @@ func (e *Executor) PlanGates(targets []string) {
 	}
 }
 
-// passGate holds a gated rule until its check passes, the owner answers,
+// passGate holds a gated rule until its check passes, the user answers,
 // or the gate times out. It returns nil to proceed.
 func (e *Executor) passGate(rule *resolvedRule) error {
 	prompt := e.expandRuleText(rule, rule.gate)
@@ -410,7 +339,7 @@ func (e *Executor) passGate(rule *resolvedRule) error {
 		until = e.expandRuleText(rule, rule.until)
 	}
 	if e.dryRun {
-		e.logf("cv: gate %q would wait for the owner: %s\n", rule.target, prompt)
+		e.logf("cv: gate %q would wait for the user: %s\n", rule.target, prompt)
 		if until != "" {
 			e.logf("  or until: %s\n", until)
 		}
@@ -448,20 +377,17 @@ func (e *Executor) passGate(rule *resolvedRule) error {
 	path, _ := gatePath(rec.ID)
 	answerPath := strings.TrimSuffix(path, ".json") + gateAnswerSuffix
 
-	e.logf("cv: gate %q is waiting for the owner: %s\n  answer at %s (until %s)\n", rule.target, prompt, rec.Page, rec.Deadline.Local().Format("2006-01-02 15:04"))
+	e.logf("cv: gate %q is waiting for the user: %s\n  the user answers at %s (until %s); agents must not answer it\n", rule.target, prompt, rec.Page, rec.Deadline.Local().Format("2006-01-02 15:04"))
 	if until != "" {
 		e.logf("  it passes by itself once this succeeds: %s\n", until)
-	}
-	if _, err := loadGateOwnerKey(); err != nil {
-		e.logf("cv: warning: %v; until then only the check or the timeout can resolve this gate\n", errNoOwnerKey(err))
 	}
 	if err := postGateNotice(rec); err != nil {
 		e.logf("cv: warning: no notification for the gate: %v\n", err)
 	}
 
-	resolve := func(state, how, format string, args ...any) {
+	resolve := func(state, how, via, format string, args ...any) {
 		at := time.Now()
-		rec.State, rec.How, rec.Resolved = state, how, &at
+		rec.State, rec.How, rec.Via, rec.Resolved = state, how, via, &at
 		if err := writeGate(rec); err != nil {
 			e.logf("cv: warning: recording the gate's answer: %v\n", err)
 		}
@@ -472,40 +398,32 @@ func (e *Executor) passGate(rule *resolvedRule) error {
 	defer poll.Stop()
 	nextCheck := time.Now().Add(gateCheckInterval)
 	nextBeat := time.Now().Add(gateHeartbeatInterval)
-	var rejected []byte // the last answer refused, so it is reported once
+	var rejected []byte // the last unreadable answer, so it is reported once
 	for range poll.C {
 		now := time.Now()
 		if data, err := os.ReadFile(answerPath); err == nil && len(data) <= maxGateAnswer && string(data) != string(rejected) {
 			var a gateAnswer
-			err := json.Unmarshal(data, &a)
-			if err == nil {
-				var pub *ecdsa.PublicKey
-				if pub, err = loadGateOwnerKey(); err != nil {
-					err = errNoOwnerKey(err)
-				} else {
-					err = VerifyGateAnswer(pub, rec.ID, prompt, a.Answer, a.Signature)
-				}
-			}
-			if err != nil {
+			switch err := json.Unmarshal(data, &a); {
+			case err != nil || (a.Answer != GateProceed && a.Answer != GateStop):
 				rejected = data
-				e.logf("cv: gate %q ignored an answer that is not the owner's: %v\n", rule.target, err)
-			} else if a.Answer == GateProceed {
-				resolve(gateProceeded, "owner", "proceeds: the owner answered proceed (Touch ID)")
+				e.logf("cv: gate %q ignored an unreadable answer\n", rule.target)
+			case a.Answer == GateProceed:
+				resolve(gateProceeded, "answered", a.Via, "proceeds: the user answered proceed (from the %s)", a.Via)
 				return nil
-			} else {
-				resolve(gateStopped, "owner", "stops: the owner answered stop (Touch ID)")
-				return fmt.Errorf("the owner stopped %q at its gate", rule.target)
+			default:
+				resolve(gateStopped, "answered", a.Via, "stops: the user answered stop (from the %s)", a.Via)
+				return fmt.Errorf("the user stopped %q at its gate", rule.target)
 			}
 		}
 		if until != "" && !now.Before(nextCheck) {
 			if runGateCheck(ctx, until, e.vars.Environ()) {
-				resolve(gateProceeded, "detected", "proceeds: its check succeeded (%s)", until)
+				resolve(gateProceeded, "detected", "", "proceeds: its check succeeded (%s)", until)
 				return nil
 			}
 			nextCheck = time.Now().Add(gateCheckInterval)
 		}
 		if !now.Before(rec.Deadline) {
-			resolve(gateStopped, "timeout", "stops: nobody answered within %s", rule.gateTimeout)
+			resolve(gateStopped, "timeout", "", "stops: nobody answered within %s", rule.gateTimeout)
 			return fmt.Errorf("the gate for %q timed out after %s", rule.target, rule.gateTimeout)
 		}
 		if !now.Before(nextBeat) {

@@ -71,7 +71,6 @@ func realMain() int {
 		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")
 		observe       = flag.Bool("observe", false, "run one pass of the notice observer: check ended jobs' T3 notices and follow-through, and file actionable findings in cv's support ledger")
 		observeDry    = flag.Bool("observe-dry-run", false, "with -observe, print findings and file nothing")
-		gateEnroll    = flag.Bool("gate-enroll", false, "make the owner's Touch ID key for human gates and pin it (macOS; asks for an administrator)")
 		observeGrace  = flag.Duration("observe-grace", 0, "with -observe, how long after a job ends before its notice is judged (default 10m)")
 		observeSince  = flag.Duration("observe-since", 0, "with -observe, also judge jobs that ended within this long before now, ahead of the observer's baseline (backfill)")
 		observeFollow = flag.Duration("observe-follow", 0, "with -observe, how long a thread has to answer a failure (default 1h)")
@@ -113,15 +112,6 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}
-		return 0
-	}
-
-	if *gateEnroll {
-		if err := cv.EnrollGateOwner(); err != nil {
-			fmt.Fprintf(os.Stderr, "cv: gate-enroll: %s\n", err)
-			return 1
-		}
-		fmt.Printf("cv: the owner's gate key is pinned in %s\n", cv.GateOwnerKeyFile)
 		return 0
 	}
 

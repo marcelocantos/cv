@@ -157,17 +157,19 @@ A rule can wait for its owner before its recipe runs:
 
 | Annotation | Meaning |
 |---|---|
-| `[gate: "<prompt>"]` | When the rule is ready, wait for the owner's proceed (run the recipe) or stop (fail the rule). No recipe: a checkpoint. |
+| `[gate: "<prompt>"]` | When the rule is ready, wait for the user's proceed (run the recipe) or stop (fail the rule). No recipe: a checkpoint. |
 | `[until: <check>]` | Pass the gate, with no answer, as soon as this command succeeds. Give one whenever completion is observable. |
 | `[gate-timeout: <dur>]` | Stop if unresolved after this long (default `24h`). |
 
-Only the owner can answer: the answer is signed by a Touch ID key in the
-Secure Enclave (`cv gate-app` installs the helper, `cv -gate-enroll` makes
-the key). An agent cannot answer a gate, by HTTP, by writing files or by
-clicking. It can only satisfy the `[until:]` check by doing the work. A
-gate shows on its job's page (`/jobs/<id>#gate-<rule>`), on `/gates`,
-and as a macOS notification. `-n` shows gated rules without opening
-them.
+**Only the user answers a gate. Agents must never answer one**: do not
+press its buttons, POST to `/gates/<id>/answer`, write its answer file,
+or act on its notification, even when the gate blocks your own work. An
+agent may satisfy a gate's `[until:]` check by doing the work it
+describes, and may tell the user that a gate is waiting and where. Every
+answer is logged with where it came from. A gate shows on its job's page
+(`/jobs/<id>#gate-<rule>`), on `/gates`, and as a macOS notification
+(`cv gate-app` installs the helper that posts it). `-n` shows gated
+rules without opening them.
 
 #### Discovered dependencies (DESIGN.md §11)
 

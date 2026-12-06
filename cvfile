@@ -30,9 +30,9 @@ include std/go.cv
     ./scripts/release-tap.sh
 
 # Build, sign and install CV Gate.app, the macOS helper for human gates
-# (gate/macos): it posts a gate's notification and signs the owner's answer
-# after Touch ID. Signs with CV_SIGN_IDENTITY, else the one Developer ID
-# Application identity in the keychain. Then run `cv -gate-enroll` once.
+# (gate/macos): it posts a gate's notification, whose Proceed and Stop
+# answer the gate. Signs with CV_SIGN_IDENTITY, else the one Developer ID
+# Application identity in the keychain.
 !gate-app:
     app="$$HOME/Applications/CV Gate.app"
     build=".cv/gate-app/CV Gate.app"

@@ -5,15 +5,11 @@ package cv
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,29 +62,22 @@ build:
 	}
 }
 
-// gateHarness runs builds with a gate directory of its own and an owner
-// key only the test holds.
+// gateHarness runs builds with a gate directory of its own, and serves the
+// gate endpoints as cvd does.
 type gateHarness struct {
 	*onceHarness
-	owner *ecdsa.PrivateKey
-	srv   *httptest.Server
+	srv *httptest.Server
 }
 
 func newGateHarness(t *testing.T, cvfile string) *gateHarness {
 	t.Helper()
 	t.Setenv("CV_STATE_HOME", t.TempDir())
-	owner, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := loadGateOwnerKey
-	loadGateOwnerKey = func() (*ecdsa.PublicKey, error) { return &owner.PublicKey, nil }
 	oldNotice := postGateNotice
 	postGateNotice = func(*GateRecord) error { return nil }
-	t.Cleanup(func() { loadGateOwnerKey, postGateNotice = old, oldNotice })
+	t.Cleanup(func() { postGateNotice = oldNotice })
 	srv := httptest.NewServer(NewJobPageHandler())
 	t.Cleanup(srv.Close)
-	return &gateHarness{onceHarness: newOnceHarness(t, cvfile), owner: owner, srv: srv}
+	return &gateHarness{onceHarness: newOnceHarness(t, cvfile), srv: srv}
 }
 
 // buildAsync starts a build and returns its result channel.
@@ -115,32 +104,33 @@ func (h *gateHarness) openGate() *GateRecord {
 	return nil
 }
 
-func sign(t *testing.T, key *ecdsa.PrivateKey, id, answer, prompt string) string {
-	t.Helper()
-	digest := sha256.Sum256(GateMessage(id, answer, prompt))
-	sig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return base64.StdEncoding.EncodeToString(sig)
-}
-
-// post sends an answer to cvd's endpoint and returns the status.
-func (h *gateHarness) post(id, contentType, body string) int {
+// post sends an answer to cvd's endpoint, with an Origin header when
+// origin is not empty, and returns the status and where it redirects.
+func (h *gateHarness) post(id, contentType, body, origin string) (int, string) {
 	h.t.Helper()
-	resp, err := http.Post(h.srv.URL+"/gates/"+id+"/answer", contentType, strings.NewReader(body))
+	req, _ := http.NewRequest("POST", h.srv.URL+"/gates/"+id+"/answer", strings.NewReader(body))
+	req.Header.Set("Content-Type", contentType)
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode
+	return resp.StatusCode, resp.Header.Get("Location")
 }
 
-func answerJSON(answer, sig string) string {
-	b, _ := json.Marshal(gateAnswerRequest{Answer: answer, Signature: sig})
+func answerJSON(answer, via string) string {
+	b, _ := json.Marshal(gateAnswerRequest{Answer: answer, Via: via})
 	return string(b)
 }
+
+func answerForm(answer string) string { return url.Values{"answer": {answer}}.Encode() }
+
+const formType = "application/x-www-form-urlencoded"
 
 func waitResult(t *testing.T, done chan error) error {
 	t.Helper()
@@ -153,10 +143,10 @@ func waitResult(t *testing.T, done chan error) error {
 	}
 }
 
-// Only a signature by the owner's key moves a gate. A scripted POST to the
-// loopback endpoint, with or without whatever the page carries, is refused,
-// and so is an answer written straight into the gate directory.
-func TestGateWaitsForTheOwnersSignedAnswer(t *testing.T) {
+// The user answers from the page's form or the notification's JSON. A
+// web page on another site cannot answer through the user's browser, an
+// unreadable answer is ignored, and the first answer stands.
+func TestGateWaitsForTheUsersAnswer(t *testing.T) {
 	h := newGateHarness(t, `
 version = 1.4
 !deploy [gate: "Ship build $version?"]:
@@ -168,41 +158,38 @@ version = 1.4
 		t.Fatalf("gate = %+v", g)
 	}
 
-	stranger, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	for _, c := range []struct {
-		name, contentType, body string
-		want                    int
+		name, contentType, body, origin string
+		want                            int
 	}{
-		{"no signature", "application/json", answerJSON(GateProceed, ""), http.StatusForbidden},
-		{"the page's own link as a signature", "application/json", answerJSON(GateProceed, base64.StdEncoding.EncodeToString([]byte("cvgate://answer?gate="+g.ID+"&answer=proceed"))), http.StatusForbidden},
-		{"another key", "application/json", answerJSON(GateProceed, sign(t, stranger, g.ID, GateProceed, g.Prompt)), http.StatusForbidden},
-		{"the owner's stop, sent as proceed", "application/json", answerJSON(GateProceed, sign(t, h.owner, g.ID, GateStop, g.Prompt)), http.StatusForbidden},
-		{"the owner's signature over another prompt", "application/json", answerJSON(GateProceed, sign(t, h.owner, g.ID, GateProceed, "Something harmless?")), http.StatusForbidden},
-		{"a form post", "application/x-www-form-urlencoded", "answer=proceed", http.StatusUnsupportedMediaType},
+		{"another site's form", formType, answerForm(GateProceed), "https://evil.example", http.StatusForbidden},
+		{"a null origin", formType, answerForm(GateProceed), "null", http.StatusForbidden},
+		{"a made-up answer", formType, answerForm("yes"), "", http.StatusBadRequest},
+		{"JSON from nowhere known", "application/json", answerJSON(GateProceed, "agent"), "", http.StatusBadRequest},
+		{"plain text", "text/plain", "proceed", "", http.StatusUnsupportedMediaType},
 	} {
-		if got := h.post(g.ID, c.contentType, c.body); got != c.want {
+		if got, _ := h.post(g.ID, c.contentType, c.body, c.origin); got != c.want {
 			t.Errorf("%s: HTTP %d, want %d", c.name, got, c.want)
 		}
 	}
 
-	// Straight into the directory, past cvd: the waiting cv checks too.
+	// An unreadable answer file is ignored, not taken as an answer.
 	path, _ := gatePath(g.ID)
-	forged, _ := json.Marshal(gateAnswer{Answer: GateProceed, Signature: sign(t, stranger, g.ID, GateProceed, g.Prompt), At: time.Now()})
-	if err := os.WriteFile(strings.TrimSuffix(path, ".json")+gateAnswerSuffix, forged, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	answerPath := strings.TrimSuffix(path, ".json") + gateAnswerSuffix
+	os.WriteFile(answerPath, []byte(`{"answer":"maybe"}`), 0o600)
 	select {
 	case err := <-done:
-		t.Fatalf("the build ended on a forged answer: %v", err)
+		t.Fatalf("the build ended on an unreadable answer: %v", err)
 	case <-time.After(3 * gatePollInterval):
 	}
 	if h.runs("deploy") != 0 {
-		t.Fatal("deploy ran without the owner")
+		t.Fatal("deploy ran without an answer")
 	}
-	os.Remove(strings.TrimSuffix(path, ".json") + gateAnswerSuffix)
+	os.Remove(answerPath)
 
-	if got := h.post(g.ID, "application/json", answerJSON(GateProceed, sign(t, h.owner, g.ID, GateProceed, g.Prompt))); got != http.StatusOK {
-		t.Fatalf("the owner's answer: HTTP %d", got)
+	code, back := h.post(g.ID, formType, answerForm(GateProceed), h.srv.URL)
+	if code != http.StatusSeeOther || back != "/gates#gate-"+g.ID {
+		t.Fatalf("the page's Proceed: HTTP %d to %q", code, back)
 	}
 	if err := waitResult(t, done); err != nil {
 		t.Fatal(err)
@@ -214,10 +201,10 @@ version = 1.4
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g.State != gateProceeded || g.How != "owner" || g.Resolved == nil {
+	if g.State != gateProceeded || g.How != "answered" || g.Via != GateViaPage || g.Resolved == nil {
 		t.Fatalf("resolved gate = %+v", g)
 	}
-	if got := h.post(g.ID, "application/json", answerJSON(GateStop, sign(t, h.owner, g.ID, GateStop, g.Prompt))); got != http.StatusConflict {
+	if got, _ := h.post(g.ID, "application/json", answerJSON(GateStop, GateViaNotification), ""); got != http.StatusConflict {
 		t.Fatalf("a second answer: HTTP %d, want 409", got)
 	}
 }
@@ -231,17 +218,17 @@ func TestGateStopFailsTheRuleAndItsDependents(t *testing.T) {
 `)
 	done := h.buildAsync("all")
 	g := h.openGate()
-	if got := h.post(g.ID, "application/json", answerJSON(GateStop, sign(t, h.owner, g.ID, GateStop, g.Prompt))); got != http.StatusOK {
+	if got, _ := h.post(g.ID, "application/json", answerJSON(GateStop, GateViaNotification), ""); got != http.StatusOK {
 		t.Fatalf("HTTP %d", got)
 	}
 	err := waitResult(t, done)
-	if err == nil || !strings.Contains(err.Error(), "the owner stopped") {
-		t.Fatalf("build = %v, want the owner's stop", err)
+	if err == nil || !strings.Contains(err.Error(), "the user stopped") {
+		t.Fatalf("build = %v, want the user's stop", err)
 	}
 	if h.runs("deploy")+h.runs("all") != 0 {
 		t.Fatal("a stopped gate's rule or its dependent ran")
 	}
-	if g, _ := ReadGate(g.ID); g.State != gateStopped || g.How != "owner" {
+	if g, _ := ReadGate(g.ID); g.State != gateStopped || g.How != "answered" || g.Via != GateViaNotification {
 		t.Fatalf("gate = %+v", g)
 	}
 }
@@ -316,7 +303,7 @@ func TestGateResumeAndDryRun(t *testing.T) {
 
 	done := h.buildAsync("ship")
 	g := h.openGate()
-	h.post(g.ID, "application/json", answerJSON(GateProceed, sign(t, h.owner, g.ID, GateProceed, g.Prompt)))
+	h.post(g.ID, formType, answerForm(GateProceed), "")
 	if err := waitResult(t, done); err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +344,8 @@ func TestGatePages(t *testing.T) {
 	page := string(body)
 	for _, want := range []string{
 		"Ship &lt;b&gt;1.4&lt;/b&gt;?",
-		`href="cvgate://answer?gate=` + open.ID + `&amp;answer=proceed"`,
+		`action="/gates/` + open.ID + `/answer"`,
+		"Only the user may answer this gate",
 		`id="gate-deploy"`,
 		"Abandoned",
 	} {
@@ -387,20 +375,6 @@ func TestGatePages(t *testing.T) {
 	}
 	if !strings.HasPrefix(filepath.Base(path), gone.ID) {
 		t.Fatal(path)
-	}
-}
-
-// The pinned key must be root's: a key file this user could write is no pin.
-func TestGateOwnerKeyMustBeRootOwned(t *testing.T) {
-	f := filepath.Join(t.TempDir(), "k.pem")
-	os.WriteFile(f, nil, 0o644)
-	if os.Getuid() != 0 {
-		if err := checkRootOwned(f); err == nil {
-			t.Fatal("a file this user owns passed as root-owned")
-		}
-	}
-	if err := checkRootOwned("/"); err != nil {
-		t.Fatalf("/: %v", err)
 	}
 }
 

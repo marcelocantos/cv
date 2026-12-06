@@ -901,7 +901,7 @@ pool slot or capacity. The gate resolves one of three ways:
   the work was done and the gate passes with no answer. Prefer this
   whenever completion is observable: a file appears, a port listens, a
   process proceeds, a permission is granted.
-- **Answered.** The owner answers proceed or stop. Approving something
+- **Answered.** The user answers proceed or stop. Approving something
   and reporting "I've done it" are the same answer, proceed.
 - **Timed out**, after `[gate-timeout: <duration>]` (default 24h). A
   timeout counts as stop.
@@ -914,43 +914,34 @@ is up to date does not gate: a `[once]` checkpoint passed for the same
 inputs, or a file rule already built, is not asked again, which is also
 how a resumed job skips gates it already passed.
 
-**Only the owner answers.** Every process on the machine can reach cvd's
-loopback port and read its pages, so neither is proof of the owner, and
-an agent with the keyboard could type a password. An answer is a
-signature over `cv-gate-v1`, the gate's id, the answer and the prompt, by
-a P-256 key in the Secure Enclave whose access control requires Touch ID
-(`biometryCurrentSet`, no password fallback). Its public key is pinned
-in `/Library/Application Support/cv/gate-owner.pem` (`/etc/cv` off
-macOS), which cv refuses unless root owns it and its directory and no
-one else can write either, so a process of this user can neither sign an
-answer nor swap the key. `cv -gate-enroll` makes the key and pins it; it
-needs an administrator once.
+**Only the user answers.** That is a rule, not a lock. Agents on this
+machine are trusted, if sometimes over-eager to finish, so the rule is
+stated where they meet it: on every gate's buttons ("Only the user may
+answer this gate. Agents must not press it, call it, or write its
+answer."), in the job log, and in `cv -help-agent`. Every answer records
+where it came from (`page` or `notification`) in the gate's record and
+the job's log, so an answer an agent gave would show. The answer
+endpoint, `POST /gates/<id>/answer`, takes the page's form and the
+helper's JSON, and refuses a request a browser sent for a page on
+another site (its `Origin` or `Sec-Fetch-Site`), so no website can
+answer through the user's browser.
 
-The helper app `CV Gate.app` (`gate/macos`, built and installed by
-`cv gate-app`) holds the key. When a gate opens, cv asks it, by the URL
-`cvgate://notify?gate=<id>`, to post a notification under its own signed
-identity. Its Proceed and Stop buttons ask for Touch ID and send the
-signed answer to `POST /gates/<id>/answer`; clicking the notification
-opens `/jobs/<id>#gate-<rule>`, which scrolls to the gate and highlights
-it. The page's own buttons are `cvgate://answer` links to the same app.
-cvd checks the signature before it records an answer, and the cv waiting
-at the gate checks it again against the prompt it holds in memory,
-because the gate directory (`~/.local/state/cv/gates`) is writable by
-every process of this user. A gate whose cv has stopped renewing its
-record (every 5 seconds) shows as abandoned.
+When a gate opens, cv asks the helper app `CV Gate.app` (`gate/macos`,
+built and installed by `cv gate-app`), by the URL
+`cvgate://notify?gate=<id>`, to post a notification under its own
+signed identity: a command-line program cannot post one with buttons or
+a click action. The notification's Proceed and Stop answer the gate;
+clicking it opens `/jobs/<id>#gate-<rule>`, which scrolls to the gate
+and highlights it. A gate is a record in `~/.local/state/cv/gates`; one
+whose cv has stopped renewing it (every 5 seconds) shows as abandoned.
 
 Pages: a job page shows the job's gates, a banner on every page counts
 the gates waiting, and `/gates` lists them all. A job lists its gated
 rules as pending steps from the start, from the rule graph.
 
 Ad-hoc `-- cmd` jobs have no plan, so no gates; a job that needs one
-uses a cvfile. Off macOS there is no Touch ID key, so a gate passes only
-by its check.
-
-Limits: the guarantee holds against processes that use cv as built. A
-process of this user that rebuilds or replaces the cv binary itself can
-skip any check cv makes; the pinned key keeps the answer out of reach of
-everything short of that.
+uses a cvfile. Off macOS there are no notifications; a gate is answered
+on its page.
 
 ---
 

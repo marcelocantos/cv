@@ -10,34 +10,31 @@ import (
 	"html/template"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 )
 
 // The gate pages: /gates lists every gate, and each job page shows its
-// own. Answering is not done here. A page can only link to the helper
-// app (cvgate://answer?…), which asks for Touch ID and signs the answer;
-// POST /gates/{id}/answer accepts nothing but such a signature.
+// own, with Proceed and Stop buttons for the user. POST /gates/{id}/answer
+// takes the page's form and the notification helper's JSON. It refuses a
+// request that a web page on another site made the browser send.
 
 const maxGateAnswerBody = 8 << 10
+
+// GateUserOnly is the rule printed beside every gate's buttons.
+const GateUserOnly = "Only the user may answer this gate. Agents must not press it, call it, or write its answer."
 
 // gateView is a gate as a page shows it.
 type gateView struct {
 	*GateRecord
-	Anchor  string
-	Proceed template.URL
-	Stop    template.URL
+	Anchor string
 }
 
 func viewGate(g *GateRecord) gateView {
-	q := "cvgate://answer?gate=" + url.QueryEscape(g.ID) + "&answer="
-	return gateView{
-		GateRecord: g,
-		Anchor:     gateAnchor(g.Rule),
-		Proceed:    template.URL(q + GateProceed),
-		Stop:       template.URL(q + GateStop),
-	}
+	return gateView{GateRecord: g, Anchor: gateAnchor(g.Rule)}
 }
 
 // openGateCount is how many gates are waiting, for the banner.
@@ -96,8 +93,7 @@ func (p *jobPages) gates(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(buf.Bytes())
 }
 
-// gateStatus is what the helper app reads before it asks for Touch ID:
-// the prompt it shows, and the text it signs.
+// gateStatus is what the helper app reads to post a gate's notification.
 func (p *jobPages) gateStatus(w http.ResponseWriter, r *http.Request) {
 	g, err := ReadGate(r.PathValue("id"))
 	if err != nil {
@@ -113,36 +109,79 @@ func (p *jobPages) gateStatus(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(g)
 }
 
-// gateAnswerRequest is the body of POST /gates/{id}/answer.
+// gateAnswerRequest is the JSON body of POST /gates/{id}/answer.
 type gateAnswerRequest struct {
-	Answer    string `json:"answer"`
-	Signature string `json:"signature"`
+	Answer string `json:"answer"`
+	Via    string `json:"via"`
+}
+
+// crossSite reports whether a browser sent r on behalf of a page on another
+// site: its Origin is not this loopback server, or Sec-Fetch-Site says so.
+func crossSite(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+	default:
+		return true
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" {
+		return true
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	return host != "localhost" && (ip == nil || !ip.IsLoopback())
 }
 
 func (p *jobPages) answerGate(w http.ResponseWriter, r *http.Request) {
-	// JSON only: a form posted by some web page cannot reach this.
-	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
-		http.Error(w, "the answer must be JSON", http.StatusUnsupportedMediaType)
+	if crossSite(r) {
+		http.Error(w, "a gate is answered from cv's own page", http.StatusForbidden)
 		return
 	}
+	id := r.PathValue("id")
 	var req gateAnswerRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxGateAnswerBody)).Decode(&req); err != nil {
-		http.Error(w, "bad answer: "+err.Error(), http.StatusBadRequest)
+	mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	form := mt == "application/x-www-form-urlencoded"
+	switch {
+	case form:
+		r.Body = http.MaxBytesReader(w, r.Body, maxGateAnswerBody)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad answer: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req = gateAnswerRequest{Answer: r.PostForm.Get("answer"), Via: GateViaPage}
+	case mt == "application/json":
+		if err := json.NewDecoder(io.LimitReader(r.Body, maxGateAnswerBody)).Decode(&req); err != nil {
+			http.Error(w, "bad answer: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	default:
+		http.Error(w, "the answer must be a form or JSON", http.StatusUnsupportedMediaType)
 		return
 	}
-	err := AnswerGate(r.PathValue("id"), req.Answer, req.Signature)
+	err := AnswerGate(id, req.Answer, req.Via)
 	switch {
+	case err == nil && form:
+		// Back to where the user answered, which now shows the outcome.
+		back := "/gates#gate-" + id
+		if g, err := ReadGate(id); err == nil && g.JobID != "" {
+			back = "/jobs/" + g.JobID + "#" + gateAnchor(g.Rule)
+		}
+		http.Redirect(w, r, back, http.StatusSeeOther)
 	case err == nil:
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"accepted":true}` + "\n"))
-	case errors.Is(err, ErrNotOwner):
-		http.Error(w, err.Error(), http.StatusForbidden)
+	case errors.Is(err, ErrBadAnswer):
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, ErrGateClosed):
 		http.Error(w, err.Error(), http.StatusConflict)
-	case os.IsNotExist(err):
+	case os.IsNotExist(err) || strings.Contains(err.Error(), "invalid gate id"):
 		http.Error(w, "no such gate", http.StatusNotFound)
 	default:
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
 
@@ -150,9 +189,10 @@ func (p *jobPages) answerGate(w http.ResponseWriter, r *http.Request) {
 const gateCards = `{{define "gatecards"}}{{range .}}<section class="gate {{.State}}" id="{{if .JobID}}{{.Anchor}}{{else}}gate-{{.ID}}{{end}}">
 <div class="gtitle">{{if eq .State "open"}}Waiting for you{{else if eq .State "proceeded"}}Proceeded{{else if eq .State "stopped"}}Stopped{{else}}Abandoned{{end}} · <code>{{.Rule}}</code>{{with .JobID}} · <a href="/jobs/{{.}}">job {{.}}</a>{{end}}</div>
 <p class="prompt">{{.Prompt}}</p>
-{{if eq .State "open"}}<p><a class="btn go" href="{{.Proceed}}">Proceed</a> <a class="btn no" href="{{.Stop}}">Stop</a></p>
-<p class="muted">Answering asks for your Touch ID. {{with .Until}}It also passes by itself once <code>{{.}}</code> succeeds. {{end}}It stops by itself at {{when .Deadline}}.</p>
-{{else}}<p class="muted">Opened {{when .Opened}}{{with .Resolved}}, resolved {{when .}}{{end}}{{if eq .How "detected"}}: its check succeeded{{else if eq .How "owner"}}: answered by the owner (Touch ID){{else if eq .How "timeout"}}: nobody answered in time{{else if eq .State "abandoned"}}: the cv waiting at it has gone{{end}}.</p>{{end}}
+{{if eq .State "open"}}<form method="post" action="/gates/{{.ID}}/answer"><button class="btn go" name="answer" value="proceed">Proceed</button> <button class="btn no" name="answer" value="stop">Stop</button></form>
+<p class="rule">` + GateUserOnly + `</p>
+<p class="muted">{{with .Until}}It also passes by itself once <code>{{.}}</code> succeeds. {{end}}It stops by itself at {{when .Deadline}}.</p>
+{{else}}<p class="muted">Opened {{when .Opened}}{{with .Resolved}}, resolved {{when .}}{{end}}{{if eq .How "detected"}}: its check succeeded{{else if eq .How "answered"}}: the user answered from the {{.Via}}{{else if eq .How "timeout"}}: nobody answered in time{{else if eq .State "abandoned"}}: the cv waiting at it has gone{{end}}.</p>{{end}}
 </section>
 {{end}}{{end}}`
 
@@ -163,7 +203,8 @@ const gateStyle = `<style>
 .gate:target{outline:3px solid var(--cur);outline-offset:2px;animation:flash 1.2s ease-out 2}
 @keyframes flash{from{background:color-mix(in srgb,var(--cur) 25%,transparent)}to{background:transparent}}
 .gtitle{font-weight:600}.prompt{font-size:17px;margin:6px 0}
-.btn{display:inline-block;padding:6px 16px;border-radius:6px;text-decoration:none;font-weight:600;color:#fff;margin-right:8px}
+.btn{display:inline-block;padding:6px 16px;border:0;border-radius:6px;font:inherit;font-weight:600;color:#fff;margin-right:8px;cursor:pointer}
+.rule{font-weight:600;margin:8px 0 4px}
 .btn.go{background:var(--ok)}.btn.no{background:var(--bad)}
 </style>`
 
