@@ -67,6 +67,11 @@ const holdUntilGo = `
 func (m *machine) queueBehindAHolder() *exec.Cmd {
 	m.t.Helper()
 	holder := m.cv(m.project(holdUntilGo), "hold")
+	// Stop the holder in a process group of its own. Stopped in the test's
+	// group, it shares that group with whatever ran the tests, and on a
+	// macOS CI runner that wedged the runner itself: the job never ended,
+	// not even at its step timeout.
+	holder.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := holder.Start(); err != nil {
 		m.t.Fatal(err)
 	}

@@ -41,8 +41,10 @@ jobs:
 
       - name: Build binary
         run: |
-          version="${GITHUB_REF#refs/tags/v}"
-          flags="-s -w -X main.version=${GITHUB_REF#refs/tags/}"
+          # A dry run on a branch has no tag; name it for the branch.
+          tag="${GITHUB_REF_NAME//\//-}"
+          version="${tag#v}"
+          flags="-s -w -X main.version=${tag}"
           tags=""
           if [ "${{ matrix.os }}" = linux ]; then
             # A static binary, so it does not depend on the C library of
