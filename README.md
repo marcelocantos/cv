@@ -185,6 +185,7 @@ for the rationale and prior art.
 | `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Read logs, wait for completion, or stop a detached job |
 | `--resume [ID...]` | Restart interrupted jobs; finished rules are skipped |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
+| `-mcp ADDR` | Serve the read-only MCP interface (`cv_jobs`, `cv_job`) at `http://ADDR/mcp` on loopback; with `--daemon`, alongside it |
 
 ## License
 

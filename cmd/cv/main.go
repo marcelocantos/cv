@@ -65,6 +65,7 @@ func realMain() int {
 		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
 		daemon        = flag.Bool("daemon", false, "run the thin cv daemon on cvd.sock (restart-safe over ledger.db)")
 		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")
+		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
 
@@ -97,7 +98,23 @@ func realMain() int {
 		if err := cv.RunDaemon(ctx, &cv.DaemonOptions{
 			Version:       version,
 			ResumeOnStart: *resumeOnStart,
+			MCPAddr:       *mcpAddr,
 		}); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if *mcpAddr != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		ln, err := cv.ListenMCP(*mcpAddr)
+		if err == nil {
+			fmt.Fprintf(os.Stderr, "cv: serving MCP at http://%s/mcp\n", ln.Addr())
+			err = cv.ServeMCP(ctx, ln, &cv.MCPArgs{Version: version})
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}

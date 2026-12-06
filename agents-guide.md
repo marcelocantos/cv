@@ -447,6 +447,8 @@ cv --cancel $id                  # stop the job and its recipes
 cv --resume [$id...]             # restart interrupted jobs (or given ids)
 cv --clean-jobs                  # delete records of jobs that are not running
 cv --daemon                      # optional thin restart-safe daemon on cvd.sock
+cv --daemon -mcp 127.0.0.1:18748 # ...also serving the read-only MCP interface
+cv -mcp 127.0.0.1:18748          # the MCP interface alone
 ```
 
 | State | Meaning |
@@ -471,6 +473,24 @@ skipped by the build database, so mark side-effecting steps `[once]` or
 they run again. Use `-j 1` if you want `--follow` to show a recipe's
 output while it runs; with parallel jobs, output appears when each
 recipe ends.
+
+### MCP interface
+
+`-mcp ADDR` serves a read-only MCP interface over Streamable HTTP at
+`http://ADDR/mcp`, for an agent coordinating jobs across projects. ADDR
+must be on the loopback interface. Two tools:
+
+| Tool | Answers |
+|---|---|
+| `cv_jobs` | Which jobs need attention? Jobs newest first, filtered by `attention`, `states`, `label`, `pool`, `dir`, `t3_thread`, `limit` |
+| `cv_job` | What happened to this job? State, exit status, every launch (`running`, `exited`, `interrupted`, `cancelled`), recovery links, owning T3 thread, and the last `log_lines` of its log |
+
+A job `needs_attention` when it failed or was interrupted and no later job
+ran the same command in the same directory to success; that later job is
+its `recovered_by`. A response carries only listed fields: never the
+saved environment, process tokens, notice targets, or flags other than
+`-pool` and `-needs`. The interface starts, notifies and sweeps nothing;
+use the cv command to act on jobs.
 
 Records live in `~/.local/state/cv/jobs/<id>/` (`$CV_STATE_HOME` or
 `$XDG_STATE_HOME` relocate it).

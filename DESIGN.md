@@ -941,6 +941,7 @@ process, started in its own session, and one directory per job under
 | `--clean-jobs` | Delete the records of jobs that are not running |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
 | `--resume-on-start` | With `--daemon`, automatically resume interrupted jobs on startup (default true) |
+| `-mcp ADDR` | Serve the read-only MCP interface at `http://ADDR/mcp` (loopback only); with `--daemon`, alongside it |
 
 **Ad-hoc commands (`-- <cmd>`).** Passing `--` followed by a command runs
 that command directly without requiring a `cvfile`. Combine with `--pool`,
@@ -962,6 +963,19 @@ mid-wait. Workers spawned during the daemon's lifetime are reaped via
 `waitpid` for zero zombies and instant crash/OOM webhook delivery. When no
 daemon is running (CI, containers, tests), `cv -d` falls back directly to
 local detached execution.
+
+**Read-only MCP interface (`-mcp ADDR`).** For an agent that coordinates
+jobs across projects, cv serves two MCP tools over Streamable HTTP at
+`http://ADDR/mcp`: `cv_jobs` (which jobs need attention, filtered) and
+`cv_job` (one job's state, exit status, launches from the ledger, recovery
+links, owning T3 thread and log tail). It reads job directories and the
+ledger and writes neither: it starts nothing, sends no notice and does not
+sweep lapsed leases, so execution and notification keep their own paths.
+Responses are built from an allowlist of fields; a job's saved
+environment, tokens, notice target and other flags never appear. ADDR must
+be loopback, and the SDK refuses non-localhost `Host` headers and
+cross-origin browser requests. The daemon serves it when given `-mcp`; if
+the address is taken it logs that and runs jobs without it.
 
 **Liveness is a lease in the ledger, not a flock or pid.** Each detached
 job holds an exclusive 30-second lease in `~/.local/state/cv/ledger.db`

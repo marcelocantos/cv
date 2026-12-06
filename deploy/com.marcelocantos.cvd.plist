@@ -6,6 +6,8 @@
   /Users/YOU and /path/to/cv as needed, then load with:
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marcelocantos.cvd.plist
 
+  -mcp also serves the read-only MCP interface at http://127.0.0.1:18748/mcp.
+
   AbandonProcessGroup=true ensures restarting or upgrading cv -daemon kills
   only the daemon process and leaves every running detached cv worker alive.
 -->
@@ -28,6 +30,8 @@
 	<array>
 		<string>/opt/homebrew/bin/cv</string>
 		<string>-daemon</string>
+		<string>-mcp</string>
+		<string>127.0.0.1:18748</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

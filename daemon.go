@@ -80,6 +80,11 @@ type DaemonOptions struct {
 	ResumeOnStart bool          // resume interrupted jobs on startup
 	SweepInterval time.Duration // periodic sweep of lapsed notices; default 2s
 
+	// MCPAddr, when set, is a loopback address on which the daemon also
+	// serves the read-only MCP interface (NewMCPHandler). If it cannot
+	// listen there it says so and runs jobs without it.
+	MCPAddr string
+
 	// startHook, when set, runs in each start request before the job is
 	// created. Tests use it to hold a request in flight.
 	startHook func()
@@ -259,6 +264,22 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 		}
 	}()
 	defer close(sweepStop)
+
+	if opts.MCPAddr != "" {
+		if mcpLn, err := ListenMCP(opts.MCPAddr); err != nil {
+			fmt.Fprintf(os.Stderr, "cv daemon: not serving MCP: %v\n", err)
+		} else {
+			mcpCtx, stopMCP := context.WithCancel(context.Background())
+			mcpDone := make(chan struct{})
+			go func() {
+				defer close(mcpDone)
+				if err := ServeMCP(mcpCtx, mcpLn, &MCPArgs{Version: opts.Version}); err != nil {
+					fmt.Fprintf(os.Stderr, "cv daemon: MCP server stopped: %v\n", err)
+				}
+			}()
+			defer func() { stopMCP(); <-mcpDone }()
+		}
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

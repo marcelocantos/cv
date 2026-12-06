@@ -578,6 +578,33 @@ func (l *Ledger) Launches(pool string) (int, error) {
 	return n, nil
 }
 
+// JobLaunch is one launch of a detached job: a lease in the job's pool.
+type JobLaunch struct {
+	LeaseID   int64
+	QueuedAt  string // RFC 3339, UTC
+	EndedAt   string // "" while the lease is open
+	EndReason string // "" while open; released, revoked or lapsed
+}
+
+// JobLaunches returns every launch of the job, first to last.
+func (l *Ledger) JobLaunches(jobID string) ([]JobLaunch, error) {
+	rows, err := l.db.Query(`SELECT id, queued_at, COALESCE(ended_at, ''), COALESCE(end_reason, '')
+		FROM lease WHERE pool = ? ORDER BY id`, jobPool(jobID))
+	if err != nil {
+		return nil, fmt.Errorf("ledger: launches of job %s: %w", jobID, err)
+	}
+	defer rows.Close()
+	var out []JobLaunch
+	for rows.Next() {
+		var r JobLaunch
+		if err := rows.Scan(&r.LeaseID, &r.QueuedAt, &r.EndedAt, &r.EndReason); err != nil {
+			return nil, fmt.Errorf("ledger: launches of job %s: %w", jobID, err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // SetProcess records the live process id, process group id, and identity
 // token on an open lease row. It is a no-op if the lease has already ended.
 func (l *Ledger) SetProcess(id int64, pid, pgid int, token string) error {

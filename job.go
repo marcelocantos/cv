@@ -496,7 +496,12 @@ func EnterJob() (finish func(exitCode int)) {
 }
 
 // JobStatusOf returns the job with the given id and its current state.
-func JobStatusOf(id string) (*JobStatus, error) {
+// It first sends the notices of jobs whose leases have lapsed.
+func JobStatusOf(id string) (*JobStatus, error) { return jobStatusOf(id, true) }
+
+// jobStatusOf is JobStatusOf. A reader that must not act, such as the MCP
+// interface, passes sweep false and leaves notices to their own paths.
+func jobStatusOf(id string, sweep bool) (*JobStatus, error) {
 	dir, err := jobDir(id)
 	if err != nil {
 		return nil, err
@@ -506,7 +511,9 @@ func JobStatusOf(id string) (*JobStatus, error) {
 		return nil, err
 	}
 	defer ledger.Close()
-	ledger.SweepJobNotices()
+	if sweep {
+		ledger.SweepJobNotices()
+	}
 	return readJobStatusWithLedger(ledger, dir)
 }
 
@@ -557,8 +564,12 @@ func jobIsRunningWithLedger(ledger *Ledger, id string) (bool, error) {
 	return len(holders) > 0, nil
 }
 
-// ListJobs returns every registered job, oldest first.
-func ListJobs() ([]*JobStatus, error) {
+// ListJobs returns every registered job, oldest first. It first sends the
+// notices of jobs whose leases have lapsed.
+func ListJobs() ([]*JobStatus, error) { return listJobs(true) }
+
+// listJobs is ListJobs, with the sweep optional as in jobStatusOf.
+func listJobs(sweep bool) ([]*JobStatus, error) {
 	home, err := JobsHome()
 	if err != nil {
 		return nil, err
@@ -586,7 +597,9 @@ func ListJobs() ([]*JobStatus, error) {
 		return nil, err
 	}
 	defer ledger.Close()
-	ledger.SweepJobNotices()
+	if sweep {
+		ledger.SweepJobNotices()
+	}
 	leasesByJob, _ := ledger.JobLeases()
 
 	var jobs []*JobStatus

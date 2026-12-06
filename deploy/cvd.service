@@ -3,6 +3,8 @@
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now cvd.service
 #
+# -mcp also serves the read-only MCP interface at http://127.0.0.1:18748/mcp.
+#
 # KillMode=process ensures restarting or upgrading cv -daemon kills only
 # the daemon process and leaves every running detached cv worker alive.
 
@@ -12,7 +14,7 @@ After=default.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/cv -daemon
+ExecStart=%h/.local/bin/cv -daemon -mcp 127.0.0.1:18748
 Restart=on-failure
 RestartSec=2
 KillMode=process
