@@ -837,7 +837,7 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 		field("pools", pools)
 	}
 	if o := j.Origin; o != nil {
-		field("t3 thread", o.T3Thread)
+		field("t3", o.T3Thread)
 		field("claude", o.ClaudeSession)
 		field("codex", o.CodexThread)
 		field("parent", o.ParentJob)
