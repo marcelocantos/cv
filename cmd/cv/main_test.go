@@ -32,6 +32,11 @@ var outsideWorld = []string{
 	"CV_WEBHOOK_URL",
 	"CV_WEBHOOK_TOKEN",
 	"CV_DAEMON_SOCKET",
+	// Recorded as a job's origin. A test that wants one sets it, so the
+	// session or cv job running the suite does not show up in its jobs.
+	"CLAUDE_CODE_SESSION_ID",
+	"CODEX_THREAD_ID",
+	"CV_JOB_ID",
 }
 
 func TestMain(m *testing.M) {

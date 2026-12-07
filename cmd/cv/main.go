@@ -9,10 +9,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -57,6 +60,7 @@ func realMain() int {
 		webhookToken  = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
 		noNotify      = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
 		label         = flag.String("label", "", "with -d, name the job `NAME` in -status")
+		about         = flag.String("about", "", "with -d, say what the job is for and why, in `TEXT` that other agents and tools read (cv -status ID, MCP cv_job, the job page)")
 		openPage      = flag.Bool("open", false, "open a detached job's live page in the browser: with -d, the new job's; otherwise the job id given as an argument")
 		status        = flag.Bool("status", false, "list detached jobs")
 		pools         = flag.Bool("pools", false, "show machine-wide pools, live holders, and queued waiters")
@@ -77,6 +81,8 @@ func realMain() int {
 		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
+	var meta cv.JobMeta
+	flag.Var(&meta, "meta", "with -d, attach `KEY=VALUE` metadata to the job (repeatable; e.g. target=T12, pr=123); with -status, list only jobs that carry it")
 
 	flagPart, cmdArgv, hasCmd := splitDashDash(os.Args[1:])
 	if err := flag.CommandLine.Parse(flagPart); err != nil {
@@ -163,7 +169,11 @@ func realMain() int {
 
 	// Job and pool management act on the machine ledger, not on a cvfile.
 	if *status || *pools || *logID != "" || *followID != "" || *waitID != "" || *cancelID != "" || *resume || *cleanJobs {
-		code, err := manageJobs(*status, *pools, *jsonOut, *logID, *followID, *waitID, *cancelID, *resume, *cleanJobs, args)
+		if len(meta) > 0 && !*status {
+			fmt.Fprintln(os.Stderr, "cv: -meta applies to detached jobs (-d) or filters -status")
+			return 1
+		}
+		code, err := manageJobs(*status, *pools, *jsonOut, *logID, *followID, *waitID, *cancelID, *resume, *cleanJobs, meta, args)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
@@ -173,6 +183,14 @@ func realMain() int {
 
 	if *label != "" && !*detach {
 		fmt.Fprintln(os.Stderr, "cv: -label applies only to detached jobs (-d)")
+		return 1
+	}
+	if (*about != "" || len(meta) > 0) && !*detach {
+		fmt.Fprintln(os.Stderr, "cv: -about and -meta apply only to detached jobs (-d)")
+		return 1
+	}
+	if err := cv.ValidateJobAbout(*about); err != nil {
+		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 		return 1
 	}
 	if *poolFlag != "" && !hasCmd {
@@ -242,6 +260,8 @@ func realMain() int {
 			Env:    withoutNotifySecrets(os.Environ()),
 			Notify: notify,
 			Label:  *label,
+			About:  *about,
+			Meta:   meta,
 			// A request the daemon received but did not answer is retried
 			// locally below; the key makes the two one job.
 			Submission: cv.NewSubmissionKey(),
@@ -253,6 +273,10 @@ func realMain() int {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
+		}
+		if viaDaemon && (job.About != *about || len(job.Meta) != len(meta)) {
+			// A cvd older than this cv drops fields it does not know.
+			fmt.Fprintf(os.Stderr, "cv: cvd did not keep job %s's -about/-meta; it is older than this cv (svc restart cvd)\n", job.ID)
 		}
 		// The id alone on stdout, so id=$(cv -d target) works.
 		fmt.Println(job.ID)
@@ -375,7 +399,7 @@ func withoutDetach(args []string) []string {
 		if name == "d" || name == "detach" || name == "no-notify" || name == "open" {
 			continue
 		}
-		if name == "webhook" || name == "webhook-token" || name == "label" {
+		if name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta" {
 			if !hasValue && i+1 < len(args) {
 				i++
 			}
@@ -416,7 +440,7 @@ func openJobPage(id string) bool {
 }
 
 // manageJobs carries out the job- and pool-registry flags and returns cv's exit code.
-func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID string, resume, cleanJobs bool, args []string) (int, error) {
+func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID string, resume, cleanJobs bool, meta cv.JobMeta, args []string) (int, error) {
 	if cancelID != "" {
 		if err := cv.CancelJob(cancelID); err != nil {
 			return 1, err
@@ -492,9 +516,22 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 	}
 
 	if status {
-		jobs, err := cv.ListJobs()
-		if err != nil {
+		var jobs []*cv.JobStatus
+		var err error
+		if len(args) > 0 && !resume {
+			// cv -status ID...: those jobs, in full.
+			for _, id := range args {
+				st, err := cv.JobStatusOf(id)
+				if err != nil {
+					return 1, err
+				}
+				jobs = append(jobs, st)
+			}
+		} else if jobs, err = cv.ListJobs(); err != nil {
 			return 1, err
+		}
+		if len(meta) > 0 {
+			jobs = slices.DeleteFunc(jobs, func(j *cv.JobStatus) bool { return !j.MatchesMeta(meta) })
 		}
 		if jsonOut {
 			if jobs == nil {
@@ -504,6 +541,13 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 			enc.SetIndent("", "  ")
 			if err := enc.Encode(jobs); err != nil {
 				return 1, err
+			}
+		} else if len(args) > 0 && !resume {
+			for i, j := range jobs {
+				if i > 0 {
+					fmt.Println()
+				}
+				printJobDetail(os.Stdout, j)
 			}
 		} else {
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -766,4 +810,48 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		return err
 	}
 	return buildErr
+}
+
+// printJobDetail prints one job in full for cv -status ID: what it is,
+// who started it and its metadata, as well as its state.
+func printJobDetail(w io.Writer, j *cv.JobStatus) {
+	state := string(j.State)
+	if j.State == cv.JobDone || j.State == cv.JobFailed {
+		state += fmt.Sprintf(" (exit %d)", j.ExitCode)
+	}
+	fmt.Fprintf(w, "job %s: %s\n", j.ID, state)
+	field := func(name, value string) {
+		if value != "" {
+			fmt.Fprintf(w, "  %-9s %s\n", name+":", strings.ReplaceAll(value, "\n", "\n            "))
+		}
+	}
+	field("label", j.Label)
+	field("about", j.About)
+	field("started", j.Created.Local().Format("2006-01-02 15:04:05"))
+	if !j.Finished.IsZero() {
+		field("ended", j.Finished.Local().Format("2006-01-02 15:04:05"))
+	}
+	field("dir", j.Dir)
+	field("args", strings.Join(j.Args, " "))
+	if pools := formatJobPools(j.Leases); pools != "-" {
+		field("pools", pools)
+	}
+	if o := j.Origin; o != nil {
+		field("t3 thread", o.T3Thread)
+		field("claude", o.ClaudeSession)
+		field("codex", o.CodexThread)
+		field("parent", o.ParentJob)
+	}
+	keys := make([]string, 0, len(j.Meta))
+	for k := range j.Meta {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for i, k := range keys {
+		name := ""
+		if i == 0 {
+			name = "meta:"
+		}
+		fmt.Fprintf(w, "  %-9s %s=%s\n", name, k, j.Meta[k])
+	}
 }

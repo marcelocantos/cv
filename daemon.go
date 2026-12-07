@@ -91,11 +91,13 @@ type DaemonOptions struct {
 }
 
 type daemonStartReq struct {
-	Dir    string      `json:"dir"`
-	Args   []string    `json:"args"`
-	Env    []string    `json:"env"`
-	Notify *NotifySpec `json:"notify,omitempty"`
-	Label  string      `json:"label,omitempty"`
+	Dir    string            `json:"dir"`
+	Args   []string          `json:"args"`
+	Env    []string          `json:"env"`
+	Notify *NotifySpec       `json:"notify,omitempty"`
+	Label  string            `json:"label,omitempty"`
+	About  string            `json:"about,omitempty"`
+	Meta   map[string]string `json:"meta,omitempty"`
 	// Submission makes the start idempotent (StartJobArgs.Submission).
 	Submission string `json:"submission,omitempty"`
 }
@@ -333,6 +335,14 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
 		return
 	}
+	if err := ValidateJobAbout(req.About); err != nil {
+		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
+		return
+	}
+	if err := ValidateJobMeta(req.Meta); err != nil {
+		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
+		return
+	}
 	if d.startHook != nil {
 		d.startHook()
 	}
@@ -343,6 +353,8 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 		Env:    req.Env,
 		Notify: req.Notify,
 		Label:  req.Label,
+		About:  req.About,
+		Meta:   req.Meta,
 
 		Submission: req.Submission,
 	})
@@ -497,6 +509,8 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 		Env:    args.Env,
 		Notify: args.Notify,
 		Label:  args.Label,
+		About:  args.About,
+		Meta:   args.Meta,
 
 		Submission: args.Submission,
 	})

@@ -54,6 +54,14 @@ type Job struct {
 	Submission string `json:"submission,omitempty"`
 	// Label is a free-form name for people reading the job list.
 	Label string `json:"label,omitempty"`
+	// About says what the job is for, in the submitter's words (-about).
+	About string `json:"about,omitempty"`
+	// Meta is the submitter's key/value metadata (-meta KEY=VALUE).
+	Meta map[string]string `json:"meta,omitempty"`
+	// Origin is who submitted the job, read from the environment it was
+	// submitted from. A job recorded before cv kept it gets it from Env
+	// when read.
+	Origin *JobOrigin `json:"origin,omitempty"`
 }
 
 // errJobNotClaimed marks a job directory whose submission key the ledger
@@ -95,7 +103,10 @@ type jobResult struct {
 }
 
 const (
-	jobDirEnv         = "CV_JOB_DIR"      // set for the job's own process, naming its directory
+	jobDirEnv = "CV_JOB_DIR" // set for the job's own process, naming its directory
+	// JobIDEnv names the job a process runs in. A job's process sets it
+	// for its recipes; it does not mark the job supervisor itself.
+	JobIDEnv          = "CV_JOB_ID"
 	jobLeaseEnv       = "CV_JOB_LEASE"    // ledger lease id held by the job's process
 	jobTokenEnv       = "CV_JOB_TOKEN"    // UUID identifying the job's process group
 	jobTokenArgPrefix = "--cv-job-token=" // internal first arg keeping the UUID in the kernel cmdline
@@ -159,6 +170,8 @@ type StartJobArgs struct {
 	Env    []string    // environment for the run
 	Notify *NotifySpec // optional end-of-job webhook or T3 notice
 	Label  string      // optional name shown by -status
+	About  string      // optional description of what the job is for
+	Meta   map[string]string
 	// Submission, when set, makes the start idempotent: of all starts
 	// carrying the same key, one launches a job and the rest return it.
 	// cv -d sets it, because a request the daemon received but did not
@@ -231,6 +244,9 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 
 		Submission: args.Submission,
 		Label:      args.Label,
+		About:      args.About,
+		Meta:       args.Meta,
+		Origin:     jobOriginFromEnv(args.Env),
 	}
 	// The record and its notice are written before the key is claimed, so
 	// a job that owns its key always has them, and whoever finishes a
@@ -434,6 +450,9 @@ func EnterJob() (finish func(exitCode int)) {
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID
+	// Recipes see which job they run in, and a job one of them submits
+	// records it as its parent (JobOrigin.ParentJob).
+	os.Setenv(JobIDEnv, jobID)
 	var ledger *Ledger
 	var lease *Lease
 	if leaseID, err := strconv.ParseInt(leaseStr, 10, 64); err == nil && leaseID > 0 {
@@ -521,6 +540,9 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 	st := &JobStatus{}
 	if err := readJSONFile(filepath.Join(dir, "job.json"), &st.Job); err != nil {
 		return nil, err
+	}
+	if st.Origin == nil {
+		st.Origin = jobOriginFromEnv(st.Env)
 	}
 	if st.Submission != "" {
 		owner, err := ledger.SubmissionOwner(st.Submission)

@@ -425,3 +425,146 @@ func TestOpenWithoutCvdPrintsTheJobPageAddress(t *testing.T) {
 		t.Errorf("cv -open stderr = %q, want %s", stderr.String(), url)
 	}
 }
+
+// A job says what it is for and who started it (🎯T19): -about and -meta
+// are stored on it, its origin is read from the submitting environment,
+// and a job a recipe submits names the job it came from. Readers find all
+// of it in -status, and -status -meta filters on it.
+func TestAJobSaysWhatItIsForAndWhoStartedIt(t *testing.T) {
+	dir := project(t, "")
+	cmd := runCV(dir, "-d", "-about", "Nightly build.\nIt checks the release.", "-meta", "target=T19", "-meta", "pr=7",
+		"--", "sh", "-c", `"$CVBIN" -d -label child -meta kind=child -- true`)
+	cmd.Env = append(cmd.Env, "CVBIN="+cvBin, "CLAUDE_CODE_SESSION_ID=session-1", "CODEX_THREAD_ID=codex-1")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("cv -d: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+	t.Cleanup(func() { runCV(dir, "-cancel", id).Run() })
+	if code := waitJob(t, dir, id); code != 0 {
+		t.Fatalf("cv -wait exited %d, want 0\n%s", code, jobLog(t, dir, id))
+	}
+
+	type origin struct {
+		ClaudeSession string `json:"claude_session"`
+		CodexThread   string `json:"codex_thread"`
+		ParentJob     string `json:"parent_job"`
+	}
+	type job struct {
+		ID     string            `json:"id"`
+		Label  string            `json:"label"`
+		About  string            `json:"about"`
+		Meta   map[string]string `json:"meta"`
+		Origin *origin           `json:"origin"`
+		Args   []string          `json:"args"`
+	}
+	status := func(args ...string) []job {
+		t.Helper()
+		out, err := runCV(dir, append([]string{"-status", "-json"}, args...)...).Output()
+		if err != nil {
+			t.Fatalf("cv -status -json %v: %v", args, err)
+		}
+		var jobs []job
+		if err := json.Unmarshal(out, &jobs); err != nil {
+			t.Fatalf("cv -status -json: %v\n%s", err, out)
+		}
+		return jobs
+	}
+
+	jobs := status()
+	if len(jobs) != 2 {
+		t.Fatalf("cv -status -json lists %d jobs, want the job and the one its recipe started: %+v", len(jobs), jobs)
+	}
+	parent, child := jobs[0], jobs[1]
+	if parent.ID != id || parent.About != "Nightly build.\nIt checks the release." ||
+		parent.Meta["target"] != "T19" || parent.Meta["pr"] != "7" || len(parent.Meta) != 2 {
+		t.Errorf("job %s = %+v, want its -about and -meta", id, parent)
+	}
+	if parent.Origin == nil || parent.Origin.ClaudeSession != "session-1" || parent.Origin.CodexThread != "codex-1" || parent.Origin.ParentJob != "" {
+		t.Errorf("job %s origin = %+v, want the Claude session and Codex thread it was submitted from", id, parent.Origin)
+	}
+	if strings.Join(parent.Args, " ") != `-- sh -c "$CVBIN" -d -label child -meta kind=child -- true` {
+		t.Errorf("job args = %q, want -about and -meta left out of them", parent.Args)
+	}
+	if child.Label != "child" || child.Meta["kind"] != "child" || child.Origin == nil || child.Origin.ParentJob != id ||
+		child.Origin.ClaudeSession != "session-1" {
+		t.Errorf("child job = %+v (origin %+v), want it to name job %s as its parent", child, child.Origin, id)
+	}
+
+	if got := status("-meta", "target=T19"); len(got) != 1 || got[0].ID != id {
+		t.Errorf("cv -status -meta target=T19 = %+v, want only job %s", got, id)
+	}
+	if got := status("-meta", "target=T19", "-meta", "pr=8"); len(got) != 0 {
+		t.Errorf("cv -status -meta target=T19 -meta pr=8 = %+v, want none", got)
+	}
+	if got := status(id); len(got) != 1 || got[0].ID != id {
+		t.Errorf("cv -status -json %s = %+v, want that job alone", id, got)
+	}
+	detail, err := runCV(dir, "-status", id).Output()
+	if err != nil {
+		t.Fatalf("cv -status %s: %v", id, err)
+	}
+	for _, want := range []string{"job " + id + ": done (exit 0)", "about:    Nightly build.\n            It checks the release.",
+		"claude:   session-1", "codex:    codex-1", "meta:     pr=7\n            target=T19"} {
+		if !strings.Contains(string(detail), want) {
+			t.Errorf("cv -status %s lacks %q:\n%s", id, want, detail)
+		}
+	}
+
+	for _, bad := range [][]string{
+		{"-d", "-meta", "novalue", "--", "true"},
+		{"-d", "-meta", "Upper=x", "--", "true"},
+		{"-d", "-meta", "a=1", "-meta", "a=2", "--", "true"},
+		{"-d", "-meta", "a=line\nbreak", "--", "true"},
+		{"-d", "-about", strings.Repeat("x", 4097), "--", "true"},
+		{"-about", "no -d", "--", "true"},
+		{"-meta", "a=1", "--", "true"},
+		{"-meta", "a=1", "-wait", id},
+	} {
+		if err := runCV(dir, bad...).Run(); err == nil {
+			t.Errorf("cv %q succeeded; want it refused", bad)
+		}
+	}
+	if n := len(status()); n != 2 {
+		t.Errorf("a refused submission started a job: %d jobs, want 2", n)
+	}
+}
+
+// Through cvd, a job keeps the same metadata as one cv starts itself.
+func TestDaemonKeepsAJobsMetadata(t *testing.T) {
+	m := newMachine(t)
+	_, sock := m.startDaemon()
+	work := filepath.Join(m.root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := m.cvWithSock(work, sock, "-d", "-about", "via cvd", "-meta", "target=T19", "--", "true")
+	cmd.Env = append(cmd.Env, "CODEX_THREAD_ID=codex-2")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("cv -d via cvd: %v\n%s", err, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "did not keep") {
+		t.Errorf("cv warned that cvd dropped the metadata:\n%s", stderr.String())
+	}
+	id := strings.TrimSpace(string(out))
+	out, err = m.cvWithSock(work, sock, "-status", "-json", id).Output()
+	if err != nil {
+		t.Fatalf("cv -status -json %s: %v", id, err)
+	}
+	var jobs []struct {
+		About  string            `json:"about"`
+		Meta   map[string]string `json:"meta"`
+		Origin struct {
+			CodexThread string `json:"codex_thread"`
+		} `json:"origin"`
+	}
+	if err := json.Unmarshal(out, &jobs); err != nil || len(jobs) != 1 {
+		t.Fatalf("cv -status -json %s: %v\n%s", id, err, out)
+	}
+	if j := jobs[0]; j.About != "via cvd" || j.Meta["target"] != "T19" || j.Origin.CodexThread != "codex-2" {
+		t.Errorf("job %s via cvd = %+v, want its -about, -meta and origin", id, j)
+	}
+}

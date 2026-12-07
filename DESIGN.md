@@ -1036,7 +1036,12 @@ local detached execution.
 jobs across projects, cv serves two MCP tools over Streamable HTTP at
 `http://ADDR/mcp`: `cv_jobs` (which jobs need attention, filtered) and
 `cv_job` (one job's state, exit status, launches from the ledger, recovery
-links, owning T3 thread and log tail). It reads job directories and the
+links, owning T3 thread and log tail). Both carry what the job says about
+itself: its submitter's `-about` text and `-meta` pairs, and the `origin`
+cv recorded from the submitting environment (T3 thread, Claude Code
+session, Codex thread, or the cv job a recipe submitted it from, which
+recipes see as `CV_JOB_ID`). These are the submitter's words, shown as
+data. It reads job directories and the
 ledger and writes neither: it starts nothing, sends no notice and does not
 sweep lapsed leases, so execution and notification keep their own paths.
 Responses are built from an allowlist of fields; a job's saved

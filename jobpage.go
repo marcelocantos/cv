@@ -96,22 +96,33 @@ type jobStep struct {
 
 // jobPageData is everything a job page shows. Every field is allowlisted.
 type jobPageData struct {
-	ID       string     `json:"id"`
-	Label    string     `json:"label,omitempty"`
-	State    string     `json:"state"`
-	ExitCode *int       `json:"exit_code,omitempty"`
-	Command  []string   `json:"command"`
-	Dir      string     `json:"dir"`
-	Started  time.Time  `json:"started"`
-	Finished *time.Time `json:"finished,omitempty"`
-	Attempts int        `json:"attempts"`
-	Steps    []jobStep  `json:"steps"`
-	Log      []string   `json:"log"`
+	ID    string     `json:"id"`
+	Label string     `json:"label,omitempty"`
+	About string     `json:"about,omitempty"`
+	Meta  []metaPair `json:"meta,omitempty"`
+	// The cv job it was started from. The agent session that started it
+	// is left to the MCP interface, with the rest of its notice target.
+	ParentJob string     `json:"parent_job,omitempty"`
+	State     string     `json:"state"`
+	ExitCode  *int       `json:"exit_code,omitempty"`
+	Command   []string   `json:"command"`
+	Dir       string     `json:"dir"`
+	Started   time.Time  `json:"started"`
+	Finished  *time.Time `json:"finished,omitempty"`
+	Attempts  int        `json:"attempts"`
+	Steps     []jobStep  `json:"steps"`
+	Log       []string   `json:"log"`
 	// True while the job runs: the page reloads itself.
 	Live bool `json:"live"`
 	// The job's human gates, and how many gates wait on any job.
 	Gates     []gateView `json:"gates,omitempty"`
 	OpenGates int        `json:"open_gates"`
+}
+
+// metaPair is one -meta pair, in key order on the page.
+type metaPair struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 // parseSteps reads the step lines of a job's log. A resumed job runs its
@@ -278,6 +289,7 @@ func (p *jobPages) data(id string) (*jobPageData, int, error) {
 	d := &jobPageData{
 		ID:       st.ID,
 		Label:    st.Label,
+		About:    st.About,
 		State:    string(st.State),
 		Dir:      st.Dir,
 		Started:  st.Created,
@@ -285,6 +297,13 @@ func (p *jobPages) data(id string) (*jobPageData, int, error) {
 		Live:     st.State == JobRunning,
 	}
 	_, _, d.Command = describeArgs(st.Args)
+	if st.Origin != nil {
+		d.ParentJob = st.Origin.ParentJob
+	}
+	for k, v := range st.Meta {
+		d.Meta = append(d.Meta, metaPair{Key: k, Value: v})
+	}
+	slices.SortFunc(d.Meta, func(a, b metaPair) int { return strings.Compare(a.Key, b.Key) })
 	if st.State == JobDone || st.State == JobFailed {
 		code := st.ExitCode
 		d.ExitCode = &code
@@ -415,6 +434,7 @@ pre{background:var(--code);padding:12px;border-radius:6px;overflow-x:auto;white-
 table{border-collapse:collapse;width:100%}td code{overflow-wrap:anywhere}td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
 a{color:var(--cur)}
 .muted{color:var(--muted)}
+.about{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 16px}
 </style>`
 
 var jobPageTemplate = template.Must(template.Must(template.New("job").Funcs(pageFuncs).Parse(gateCards)).Parse(`<!doctype html>
@@ -427,12 +447,15 @@ var jobPageTemplate = template.Must(template.Must(template.New("job").Funcs(page
 {{if .OpenGates}}<a class="banner" href="/gates">{{.OpenGates}} gate{{if gt .OpenGates 1}}s{{end}} waiting for you</a>{{end}}
 <h1>Job {{.ID}}{{with .Label}}: {{.}}{{end}}</h1>
 <div class="state {{.State}}">{{.State}}{{with .ExitCode}}, exit status {{.}}{{end}}{{if .Live}} <span class="muted">· updates every ` + fmt.Sprint(jobPageRefreshSeconds) + ` s</span>{{end}}</div>
+{{with .About}}<p class="about">{{.}}</p>{{end}}
 <dl>
 <dt>Command</dt><dd><code>{{join .Command}}</code></dd>
 <dt>Directory</dt><dd><code>{{.Dir}}</code></dd>
 <dt>Started</dt><dd>{{when .Started}}</dd>
 {{with .Finished}}<dt>Ended</dt><dd>{{when .}}</dd>{{end}}
 {{if gt .Attempts 1}}<dt>Attempts</dt><dd>{{.Attempts}}</dd>{{end}}
+{{with .ParentJob}}<dt>Started from</dt><dd><a href="/jobs/{{.}}">job {{.}}</a></dd>{{end}}
+{{range .Meta}}<dt>{{.Key}}</dt><dd>{{.Value}}</dd>{{end}}
 </dl>
 {{if .Gates}}<h2>Gates</h2>
 {{template "gatecards" .Gates}}{{end}}
