@@ -124,6 +124,7 @@ func (l *Ledger) RegisterJobNotice(jobID string, leaseID int64, spec *NotifySpec
 				cli_path = excluded.cli_path,
 				sent_at = NULL,
 				sent_state = NULL,
+				collected_by = NULL,
 				last_error = '',
 				attempts = 0,
 				claim_up_ms = 0,
@@ -146,7 +147,9 @@ func (l *Ledger) UpdateJobNoticeLease(jobID string, leaseID int64) error {
 }
 
 // claimNotice atomically claims one unsent notification whose job lease is
-// no longer live. If jobID is non-empty, only that job is considered.
+// no longer live. A T3 notice is held back while a cv -wait from its own
+// thread is attending the job (🎯T20). If jobID is non-empty, only that
+// job is considered.
 // Jobs in skip are ignored during this sweep.
 func (l *Ledger) claimNotice(jobID string, skip map[string]bool) (*pendingNotice, error) {
 	var claimed *pendingNotice
@@ -163,8 +166,12 @@ func (l *Ledger) claimNotice(jobID string, skip map[string]bool) (*pendingNotice
 			  AND NOT EXISTS (
 			      SELECT 1 FROM lease l
 			      WHERE l.id = n.lease_id AND ` + leaseCounts + `
-			  )`
-		args := []any{boot, now, boot, now}
+			  )
+			  AND NOT (n.kind = '` + NotifyT3 + `' AND EXISTS (
+			      SELECT 1 FROM job_waiter w
+			      WHERE w.job_id = n.job_id AND w.thread = n.target AND ` + waiterCounts + `
+			  ))`
+		args := []any{boot, now, boot, now, boot, now}
 		if jobID != "" {
 			query += ` AND n.job_id = ?`
 			args = append(args, jobID)

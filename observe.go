@@ -160,11 +160,14 @@ type noticeRecord struct {
 	SentAt    string
 	SentState string
 	LastError string
+	// Collected is set when a cv -wait from the thread reported the
+	// job's end there, so no notice was sent (🎯T20).
+	Collected bool
 }
 
 // t3Notices returns cv's record of every T3 notice, by job.
 func (l *Ledger) t3Notices() (map[string]noticeRecord, error) {
-	rows, err := l.db.Query(`SELECT job_id, target, COALESCE(sent_at, ''), COALESCE(sent_state, ''), last_error
+	rows, err := l.db.Query(`SELECT job_id, target, COALESCE(sent_at, ''), COALESCE(sent_state, ''), last_error, collected_by IS NOT NULL
 		FROM job_notify WHERE kind = ?`, NotifyT3)
 	if err != nil {
 		return nil, fmt.Errorf("ledger: reading notices: %w", err)
@@ -174,7 +177,7 @@ func (l *Ledger) t3Notices() (map[string]noticeRecord, error) {
 	for rows.Next() {
 		var id string
 		var r noticeRecord
-		if err := rows.Scan(&id, &r.Thread, &r.SentAt, &r.SentState, &r.LastError); err != nil {
+		if err := rows.Scan(&id, &r.Thread, &r.SentAt, &r.SentState, &r.LastError, &r.Collected); err != nil {
 			return nil, err
 		}
 		out[id] = r
@@ -386,6 +389,9 @@ func noticeText(id string) *regexp.Regexp {
 func judgeJob(st *JobStatus, n noticeRecord, th *threadView, thErr error, recoveredBy string, since, follow time.Duration) *jobVerdict {
 	missed := func(reason string) *jobVerdict {
 		return &jobVerdict{Verdict: verdictFinding, Kind: findingMissedDelivery, Reason: reason}
+	}
+	if n.Collected {
+		return &jobVerdict{Verdict: verdictHealthy, Reason: fmt.Sprintf("%s; a cv -wait in thread %s reported its end there, so no notice was needed", st.State, n.Thread)}
 	}
 	if n.SentAt == "" {
 		return missed(fmt.Sprintf("cv has not sent its notice to thread %s %s after the job ended (last error: %q)", n.Thread, since.Round(time.Second), n.LastError))

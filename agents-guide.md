@@ -505,6 +505,15 @@ delivery). Inside a T3 Code thread (`T3CODE_THREAD_ID` and
 `T3CODE_CLI_PATH`), cv notifies the thread automatically unless
 `--webhook` or `--no-notify` is set.
 
+A thread that waits for its own job gets no notice. While a `cv -wait`
+started from the thread the job will notify is running, cv holds that
+thread's notice back; once the wait has reported the job's end, the
+notice is recorded as collected and never sent. If the wait stops first
+(`timeout` ends it, or it is killed), the notice goes out as usual,
+within 30 s at most for a wait killed outright. A wait from any other
+thread, or outside T3, does not affect the notice, and webhooks are
+always sent.
+
 ### Say what a job is for
 
 Other agents and tools ask cv what is going on, so describe every job you
@@ -634,7 +643,7 @@ thread itself, not in cv's own record, and for that thread's answer:
 
 | Verdict | When |
 |---|---|
-| healthy | the notice arrived, and the job succeeded, was cancelled, was recovered by a later run of the same command, or the thread answered it |
+| healthy | a `cv -wait` from the thread collected the notice; or the notice arrived, and the job succeeded, was cancelled, was recovered by a later run of the same command, or the thread answered it |
 | missed delivery | cv recorded the notice as unsent or failed, or as sent though the thread has no such message |
 | stranded | a failure or interruption that nothing recovered, whose thread never answered within `-observe-follow` (1h) |
 

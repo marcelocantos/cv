@@ -368,3 +368,135 @@ func TestInvalidWebhookURLIsRejectedBeforeDetach(t *testing.T) {
 		t.Fatalf("a job was registered although the webhook URL was invalid")
 	}
 }
+
+// fakeT3Logger writes a t3 client that appends its arguments to a log.
+func fakeT3Logger(t *testing.T) (path, log string) {
+	t.Helper()
+	binDir := t.TempDir()
+	path, log = filepath.Join(binDir, "t3"), filepath.Join(binDir, "t3.calls")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho \"$@\" >> "+log+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path, log
+}
+
+// collectedBy reads who collected job id's notice from the ledger.
+func collectedBy(t *testing.T, dir, id string) sql.NullInt64 {
+	t.Helper()
+	db, err := sql.Open("sqlite3", filepath.Join(dir, ".registry", "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var by sql.NullInt64
+	if err := db.QueryRow(`SELECT collected_by FROM job_notify WHERE job_id = ?`, id).Scan(&by); err != nil {
+		t.Fatal(err)
+	}
+	return by
+}
+
+// 🎯T20: a thread that waits for its own job with cv -wait gets the result
+// from the wait, and no notice.
+func TestAWaitFromTheJobsThreadGetsNoNotice(t *testing.T) {
+	fakeT3, calls := fakeT3Logger(t)
+	dir := project(t, "!slow:\n    sleep 2\n")
+	thread := []string{"T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH=" + fakeT3}
+
+	start := runCV(dir, "-d", "slow")
+	start.Env = append(start.Env, thread...)
+	out, err := start.Output()
+	if err != nil {
+		t.Fatalf("cv -d: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+
+	wait := runCV(dir, "-wait", id)
+	wait.Env = append(wait.Env, thread...)
+	if err := wait.Run(); err != nil {
+		t.Fatalf("cv -wait: %v", err)
+	}
+	if by := collectedBy(t, dir, id); !by.Valid {
+		t.Fatal("the notice was not recorded as collected by the wait")
+	}
+	// Another visitor to the ledger finds nothing left to send.
+	if code := waitJob(t, dir, id); code != 0 {
+		t.Fatalf("second cv -wait exited %d", code)
+	}
+	if data, err := os.ReadFile(calls); err == nil {
+		t.Fatalf("t3 was sent a notice the waiting thread had already collected: %q", data)
+	}
+}
+
+// A wait that `timeout` stops before the job ends gives the notice back.
+func TestASignalledWaitGivesTheNoticeBack(t *testing.T) {
+	fakeT3, calls := fakeT3Logger(t)
+	dir := project(t, "!slow:\n    sleep 3\n")
+	thread := []string{"T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH=" + fakeT3}
+
+	start := runCV(dir, "-d", "slow")
+	start.Env = append(start.Env, thread...)
+	out, err := start.Output()
+	if err != nil {
+		t.Fatalf("cv -d: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+
+	wait := runCV(dir, "-wait", id)
+	wait.Env = append(wait.Env, thread...)
+	if err := wait.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the wait to register", func() bool {
+		db, err := sql.Open("sqlite3", filepath.Join(dir, ".registry", "ledger.db"))
+		if err != nil {
+			return false
+		}
+		defer db.Close()
+		var n int
+		return db.QueryRow(`SELECT COUNT(*) FROM job_waiter WHERE job_id = ? AND ended_at IS NULL`, id).Scan(&n) == nil && n == 1
+	})
+	if err := wait.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	_ = wait.Wait()
+	if code := wait.ProcessState.ExitCode(); code != 128+int(syscall.SIGTERM) {
+		t.Fatalf("signalled cv -wait exited %d, want %d", code, 128+int(syscall.SIGTERM))
+	}
+
+	// The job ends with nobody waiting: its notice goes out.
+	if code := waitJob(t, dir, id); code != 0 {
+		t.Fatalf("cv -wait exited %d", code)
+	}
+	waitFor(t, "the notice", func() bool {
+		data, err := os.ReadFile(calls)
+		return err == nil && strings.Contains(string(data), "cv job "+id+" done")
+	})
+	if by := collectedBy(t, dir, id); by.Valid {
+		t.Fatalf("a sent notice is recorded as collected by %d", by.Int64)
+	}
+}
+
+// A wait from a different thread does not stop the job's own thread from
+// being told.
+func TestAWaitFromAnotherThreadStillNotifiesTheJobsThread(t *testing.T) {
+	fakeT3, calls := fakeT3Logger(t)
+	dir := project(t, "!slow:\n    sleep 1\n")
+
+	start := runCV(dir, "-d", "slow")
+	start.Env = append(start.Env, "T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH="+fakeT3)
+	out, err := start.Output()
+	if err != nil {
+		t.Fatalf("cv -d: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+
+	wait := runCV(dir, "-wait", id)
+	wait.Env = append(wait.Env, "T3CODE_THREAD_ID=thread-B", "T3CODE_CLI_PATH="+fakeT3)
+	if err := wait.Run(); err != nil {
+		t.Fatalf("cv -wait: %v", err)
+	}
+	waitFor(t, "the notice to thread-A", func() bool {
+		data, err := os.ReadFile(calls)
+		return err == nil && strings.Contains(string(data), "thread send thread-A") && strings.Contains(string(data), "cv job "+id+" done")
+	})
+}

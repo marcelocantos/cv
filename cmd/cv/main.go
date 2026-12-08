@@ -626,11 +626,35 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 		if err != nil {
 			return 1, err
 		}
+		// A wait from the T3 thread the job will notify reports the end to
+		// that thread itself, so the thread's notice is held back while
+		// it waits and collected once it has reported (🎯T20). If the
+		// registration fails, the notice is sent as usual.
+		waiter, err := cv.AttendJob(waitID, os.Getenv("T3CODE_THREAD_ID"))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s; job %s's notice will be sent as usual\n", err, waitID)
+		}
+		if waiter != nil {
+			// `timeout` ends a wait with SIGTERM. A waiter that stops
+			// before reporting gives the notice back.
+			sigs := make(chan os.Signal, 1)
+			signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			defer signal.Stop(sigs)
+			go func() {
+				sig := <-sigs
+				waiter.Leave()
+				os.Exit(128 + int(sig.(syscall.Signal)))
+			}()
+		}
 		st, err := cv.WaitJob(exe, waitID)
 		if err != nil {
+			waiter.Leave()
 			return 1, err
 		}
 		fmt.Fprintf(os.Stderr, "cv: job %s %s\n", st.ID, st.State)
+		if err := waiter.Collect(st.State); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+		}
 		switch st.State {
 		case cv.JobDone:
 			return 0, nil

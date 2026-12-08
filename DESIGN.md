@@ -1083,7 +1083,13 @@ path are scrubbed from the ledger after delivery. Inside a T3 Code thread
 notifies the thread automatically via `t3 thread send`. Transient errors
 retry with jittered backoff and never block or fail the job; if the
 supervisor died abruptly, the next cv process to visit the ledger sends
-the notice once.
+the notice once. A `cv -wait` from the notice's own thread registers in
+the ledger's `job_waiter` table, renewed like a lease; while that
+registration is live the thread's notice is held back, and once the wait
+has reported the job's end it marks the notice collected
+(`job_notify.collected_by`) instead of sending it. A wait that stops
+early ends its registration and delivers the notice; one killed outright
+lapses, and the next sweep sends it.
 
 **Resuming is re-running.** `--resume` starts the stored command again in
 the stored directory and environment. This is correct because of the

@@ -71,7 +71,7 @@ const (
 
 	ledgerFileName       = "ledger.db"
 	ledgerDriver         = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion  = 6
+	ledgerSchemaVersion  = 7
 	preemptCheckInterval = 500 * time.Millisecond
 )
 
@@ -164,8 +164,25 @@ CREATE TABLE job_notify (
     last_error    TEXT    NOT NULL DEFAULT '',
     attempts      INTEGER NOT NULL DEFAULT 0,
     claim_up_ms   INTEGER NOT NULL DEFAULT 0,
-    claim_boot_id TEXT    NOT NULL DEFAULT ''
+    claim_boot_id TEXT    NOT NULL DEFAULT '',
+    collected_by  INTEGER
 ) STRICT;
+
+-- A cv -wait attending a job from a T3 thread (🎯T20). While one is live,
+-- that thread's notice for the job is held back; the waiter marks it
+-- collected once it has reported the job's end.
+CREATE TABLE job_waiter (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id        TEXT    NOT NULL CHECK (job_id <> ''),
+    thread        TEXT    NOT NULL CHECK (thread <> ''),
+    pid           INTEGER NOT NULL,
+    boot_id       TEXT    NOT NULL CHECK (boot_id <> ''),
+    expires_up_ms INTEGER NOT NULL,
+    started_at    TEXT    NOT NULL,
+    ended_at      TEXT
+) STRICT;
+
+CREATE INDEX job_waiter_open ON job_waiter (job_id) WHERE ended_at IS NULL;
 
 CREATE TABLE job_submission (
     submission   TEXT PRIMARY KEY CHECK (submission <> ''),
@@ -217,6 +234,28 @@ ALTER TABLE lease ADD COLUMN preempt_action TEXT NOT NULL DEFAULT '' CHECK (pree
 // earlier launches without scanning the whole history.
 const ledgerMigrateV5ToV6 = `
 CREATE INDEX lease_pool ON lease (pool);
+`
+
+// Version 7 lets a cv -wait from a job's own T3 thread collect that
+// thread's notice instead of having it sent (🎯T20).
+const ledgerMigrateV6ToV7 = `
+ALTER TABLE job_notify ADD COLUMN collected_by INTEGER;
+
+-- A cv -wait attending a job from a T3 thread (🎯T20). While one is live,
+-- that thread's notice for the job is held back; the waiter marks it
+-- collected once it has reported the job's end.
+CREATE TABLE job_waiter (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id        TEXT    NOT NULL CHECK (job_id <> ''),
+    thread        TEXT    NOT NULL CHECK (thread <> ''),
+    pid           INTEGER NOT NULL,
+    boot_id       TEXT    NOT NULL CHECK (boot_id <> ''),
+    expires_up_ms INTEGER NOT NULL,
+    started_at    TEXT    NOT NULL,
+    ended_at      TEXT
+) STRICT;
+
+CREATE INDEX job_waiter_open ON job_waiter (job_id) WHERE ended_at IS NULL;
 `
 
 // A detached job's submission key (job.go) is claimed here exactly once,
@@ -359,6 +398,11 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 			}
 			if version < 6 {
 				if _, err := tx.Exec(ledgerMigrateV5ToV6); err != nil {
+					return err
+				}
+			}
+			if version < 7 {
+				if _, err := tx.Exec(ledgerMigrateV6ToV7); err != nil {
 					return err
 				}
 			}
