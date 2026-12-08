@@ -1003,6 +1003,7 @@ process, started in its own session, and one directory per job under
 | `--log ID` | Print the job's output so far |
 | `--follow ID` | Print the job's output until the job ends |
 | `--wait ID` | Block until the job ends; exit with its status |
+| `-d -wait` | Start the job, print its id, and block until it ends; no T3 notice unless this cv stops waiting first |
 | `--cancel ID` | Stop the job and its recipes |
 | `--resume [ID...]` | Restart the given jobs, or every interrupted job |
 | `--clean-jobs` | Delete the records of jobs that are not running |
@@ -1083,13 +1084,14 @@ path are scrubbed from the ledger after delivery. Inside a T3 Code thread
 notifies the thread automatically via `t3 thread send`. Transient errors
 retry with jittered backoff and never block or fail the job; if the
 supervisor died abruptly, the next cv process to visit the ledger sends
-the notice once. A `cv -wait` from the notice's own thread registers in
-the ledger's `job_waiter` table, renewed like a lease; while that
-registration is live the thread's notice is held back, and once the wait
-has reported the job's end it marks the notice collected
-(`job_notify.collected_by`) instead of sending it. A wait that stops
-early ends its registration and delivers the notice; one killed outright
-lapses, and the next sweep sends it.
+the notice once. A job started with `cv -d -wait` registers its T3 notice
+held (`job_notify.held_up_ms`, `held_boot_id`), so not even a job that
+ends at once is notified while the cv that started it waits. That cv
+renews the hold like a lease, and once it has reported the job's end it
+marks the notice collected (`job_notify.collected_by`, its pid) instead
+of sending it. A cv stopped by a signal releases the hold and delivers
+the notice; one killed outright stops renewing, the hold lapses, and the
+next sweep sends it. A later `cv -wait ID` never touches the hold.
 
 **Resuming is re-running.** `--resume` starts the stored command again in
 the stored directory and environment. This is correct because of the

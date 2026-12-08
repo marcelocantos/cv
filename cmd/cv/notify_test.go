@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -395,108 +396,154 @@ func collectedBy(t *testing.T, dir, id string) sql.NullInt64 {
 	return by
 }
 
-// 🎯T20: a thread that waits for its own job with cv -wait gets the result
-// from the wait, and no notice.
-func TestAWaitFromTheJobsThreadGetsNoNotice(t *testing.T) {
-	fakeT3, calls := fakeT3Logger(t)
-	dir := project(t, "!slow:\n    sleep 2\n")
-	thread := []string{"T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH=" + fakeT3}
-
-	start := runCV(dir, "-d", "slow")
-	start.Env = append(start.Env, thread...)
-	out, err := start.Output()
+// jobArgs reads the arguments job id runs, from cv -status -json.
+func jobArgs(t *testing.T, dir, id string) []string {
+	t.Helper()
+	out, err := runCV(dir, "-status", "-json", id).Output()
 	if err != nil {
-		t.Fatalf("cv -d: %v", err)
+		t.Fatalf("cv -status -json %s: %v", id, err)
 	}
-	id := strings.TrimSpace(string(out))
-
-	wait := runCV(dir, "-wait", id)
-	wait.Env = append(wait.Env, thread...)
-	if err := wait.Run(); err != nil {
-		t.Fatalf("cv -wait: %v", err)
+	var jobs []struct {
+		ID   string   `json:"id"`
+		Args []string `json:"args"`
 	}
-	if by := collectedBy(t, dir, id); !by.Valid {
-		t.Fatal("the notice was not recorded as collected by the wait")
+	if err := json.Unmarshal(out, &jobs); err != nil {
+		t.Fatalf("cv -status -json: %v\n%s", err, out)
 	}
-	// Another visitor to the ledger finds nothing left to send.
-	if code := waitJob(t, dir, id); code != 0 {
-		t.Fatalf("second cv -wait exited %d", code)
+	for _, j := range jobs {
+		if j.ID == id {
+			return j.Args
+		}
 	}
-	if data, err := os.ReadFile(calls); err == nil {
-		t.Fatalf("t3 was sent a notice the waiting thread had already collected: %q", data)
-	}
+	t.Fatalf("job %s not in cv -status -json", id)
+	return nil
 }
 
-// A wait that `timeout` stops before the job ends gives the notice back.
-func TestASignalledWaitGivesTheNoticeBack(t *testing.T) {
+// 🎯T21: cv -d -wait starts a detached job, waits for it, and exits with
+// its status. The cv that waited reported the end, so no notice is sent.
+func TestADetachedJobStartedWithWaitIsNotNotified(t *testing.T) {
 	fakeT3, calls := fakeT3Logger(t)
-	dir := project(t, "!slow:\n    sleep 3\n")
+	dir := project(t, "!slow:\n    sleep 1\n")
 	thread := []string{"T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH=" + fakeT3}
 
-	start := runCV(dir, "-d", "slow")
+	start := runCV(dir, "-d", "-wait", "-label", "slow job", "slow")
 	start.Env = append(start.Env, thread...)
 	out, err := start.Output()
 	if err != nil {
-		t.Fatalf("cv -d: %v", err)
+		t.Fatalf("cv -d -wait slow: %v", err)
 	}
 	id := strings.TrimSpace(string(out))
-
-	wait := runCV(dir, "-wait", id)
-	wait.Env = append(wait.Env, thread...)
-	if err := wait.Start(); err != nil {
-		t.Fatal(err)
+	if by := collectedBy(t, dir, id); !by.Valid {
+		t.Fatal("the notice was not recorded as collected by the cv that waited")
 	}
-	waitFor(t, "the wait to register", func() bool {
-		db, err := sql.Open("sqlite3", filepath.Join(dir, ".registry", "ledger.db"))
-		if err != nil {
-			return false
+	for _, a := range jobArgs(t, dir, id) {
+		if strings.Contains(a, "wait") || a == "-d" {
+			t.Fatalf("job %s runs %q, which carries the start-only flag %q", id, jobArgs(t, dir, id), a)
 		}
-		defer db.Close()
-		var n int
-		return db.QueryRow(`SELECT COUNT(*) FROM job_waiter WHERE job_id = ? AND ended_at IS NULL`, id).Scan(&n) == nil && n == 1
-	})
-	if err := wait.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
 	}
-	_ = wait.Wait()
-	if code := wait.ProcessState.ExitCode(); code != 128+int(syscall.SIGTERM) {
-		t.Fatalf("signalled cv -wait exited %d, want %d", code, 128+int(syscall.SIGTERM))
-	}
-
-	// The job ends with nobody waiting: its notice goes out.
+	// A later wait finds nothing left to send.
 	if code := waitJob(t, dir, id); code != 0 {
 		t.Fatalf("cv -wait exited %d", code)
 	}
+
+	// A failing job: the exit status is the job's own.
+	broken := runCV(dir, "-d", "-wait", "--", "sh", "-c", "exit 3")
+	broken.Env = append(broken.Env, thread...)
+	_ = broken.Run()
+	if code := broken.ProcessState.ExitCode(); code != 3 {
+		t.Fatalf("cv -d -wait -- sh -c 'exit 3' exited %d, want the job's 3", code)
+	}
+
+	// An ad-hoc command after --.
+	adhoc := runCV(dir, "-d", "-wait", "--", "true")
+	adhoc.Env = append(adhoc.Env, thread...)
+	if err := adhoc.Run(); err != nil {
+		t.Fatalf("cv -d -wait -- true: %v", err)
+	}
+
+	if data, err := os.ReadFile(calls); err == nil {
+		t.Fatalf("t3 was sent a notice for a job its starter waited for: %q", data)
+	}
+}
+
+// If the cv waiting in cv -d -wait is stopped (by `timeout`, say), the job
+// carries on and notifies when it ends.
+func TestADetachedWaitThatIsStoppedFallsBackToANotice(t *testing.T) {
+	fakeT3, calls := fakeT3Logger(t)
+	dir := project(t, "!slow:\n    sleep 3\n")
+
+	start := runCV(dir, "-d", "-wait", "slow")
+	start.Env = append(start.Env, "T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH="+fakeT3)
+	stdout, err := start.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := start.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading the job id: %v", err)
+	}
+	id := strings.TrimSpace(line)
+	if err := start.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	_ = start.Wait()
+	if code := start.ProcessState.ExitCode(); code != 128+int(syscall.SIGTERM) {
+		t.Fatalf("signalled cv -d -wait exited %d, want %d", code, 128+int(syscall.SIGTERM))
+	}
+
+	// The job was detached: it ends on its own, and notifies.
+	if code := waitJob(t, dir, id); code != 0 {
+		t.Fatalf("job %s: cv -wait exited %d", id, code)
+	}
 	waitFor(t, "the notice", func() bool {
 		data, err := os.ReadFile(calls)
-		return err == nil && strings.Contains(string(data), "cv job "+id+" done")
+		return err == nil && strings.Contains(string(data), "thread send thread-A") && strings.Contains(string(data), "cv job "+id+" done")
 	})
 	if by := collectedBy(t, dir, id); by.Valid {
 		t.Fatalf("a sent notice is recorded as collected by %d", by.Int64)
 	}
 }
 
-// A wait from a different thread does not stop the job's own thread from
-// being told.
-func TestAWaitFromAnotherThreadStillNotifiesTheJobsThread(t *testing.T) {
+// A cv -wait on a job that is already running never affects its notice,
+// even from the thread the notice goes to.
+func TestAWaitOnARunningJobLeavesItsNoticeAlone(t *testing.T) {
 	fakeT3, calls := fakeT3Logger(t)
 	dir := project(t, "!slow:\n    sleep 1\n")
+	thread := []string{"T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH=" + fakeT3}
 
 	start := runCV(dir, "-d", "slow")
-	start.Env = append(start.Env, "T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH="+fakeT3)
+	start.Env = append(start.Env, thread...)
 	out, err := start.Output()
 	if err != nil {
 		t.Fatalf("cv -d: %v", err)
 	}
 	id := strings.TrimSpace(string(out))
 
-	wait := runCV(dir, "-wait", id)
-	wait.Env = append(wait.Env, "T3CODE_THREAD_ID=thread-B", "T3CODE_CLI_PATH="+fakeT3)
+	wait := runCV(dir, "-wait="+id)
+	wait.Env = append(wait.Env, thread...)
 	if err := wait.Run(); err != nil {
-		t.Fatalf("cv -wait: %v", err)
+		t.Fatalf("cv -wait=%s: %v", id, err)
 	}
 	waitFor(t, "the notice to thread-A", func() bool {
 		data, err := os.ReadFile(calls)
 		return err == nil && strings.Contains(string(data), "thread send thread-A") && strings.Contains(string(data), "cv job "+id+" done")
 	})
+	if by := collectedBy(t, dir, id); by.Valid {
+		t.Fatalf("cv -wait collected the notice (%d)", by.Int64)
+	}
+}
+
+// -wait takes exactly one id when it stands alone, and none with -d.
+func TestWaitFlagForms(t *testing.T) {
+	dir := project(t, "!ok:\n    true\n")
+	for _, args := range [][]string{{"-wait"}, {"-wait", "1", "2"}, {"-d", "-wait=7", "ok"}} {
+		cmd := runCV(dir, args...)
+		_ = cmd.Run()
+		if code := cmd.ProcessState.ExitCode(); code != 2 {
+			t.Errorf("cv %q exited %d, want 2", args, code)
+		}
+	}
 }

@@ -70,6 +70,11 @@ type NotifySpec struct {
 	Target  string // webhook URL or T3 thread id
 	Token   string // optional bearer token (scrubbed after delivery)
 	CLIPath string // path to t3 binary (for NotifyT3)
+	// Held is set when the submitter waits for the job itself
+	// (cv -d -wait). The notice is then held from the moment it is
+	// registered, for as long as the submitter renews the hold
+	// (NoticeHold), and sent only if the submitter stops waiting first.
+	Held bool
 }
 
 // ValidateWebhookURL checks that raw is a well-formed http or https URL.
@@ -113,15 +118,22 @@ func (l *Ledger) RegisterJobNotice(jobID string, leaseID int64, spec *NotifySpec
 		return nil
 	}
 	return l.write(l.patience(), func(tx *sql.Tx) error {
+		var heldUntil int64
+		var heldBoot string
+		if spec.Held {
+			heldUntil, heldBoot = l.uptimeMS()+leaseTTL.Milliseconds(), l.clock.BootID()
+		}
 		_, err := tx.Exec(`
-			INSERT INTO job_notify (job_id, lease_id, kind, target, token, cli_path)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO job_notify (job_id, lease_id, kind, target, token, cli_path, held_up_ms, held_boot_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(job_id) DO UPDATE SET
 				lease_id = excluded.lease_id,
 				kind = excluded.kind,
 				target = excluded.target,
 				token = excluded.token,
 				cli_path = excluded.cli_path,
+				held_up_ms = excluded.held_up_ms,
+				held_boot_id = excluded.held_boot_id,
 				sent_at = NULL,
 				sent_state = NULL,
 				collected_by = NULL,
@@ -129,7 +141,7 @@ func (l *Ledger) RegisterJobNotice(jobID string, leaseID int64, spec *NotifySpec
 				attempts = 0,
 				claim_up_ms = 0,
 				claim_boot_id = ''`,
-			jobID, leaseID, spec.Kind, spec.Target, spec.Token, spec.CLIPath)
+			jobID, leaseID, spec.Kind, spec.Target, spec.Token, spec.CLIPath, heldUntil, heldBoot)
 		return err
 	})
 }
@@ -147,9 +159,9 @@ func (l *Ledger) UpdateJobNoticeLease(jobID string, leaseID int64) error {
 }
 
 // claimNotice atomically claims one unsent notification whose job lease is
-// no longer live. A T3 notice is held back while a cv -wait from its own
-// thread is attending the job (🎯T20). If jobID is non-empty, only that
-// job is considered.
+// no longer live and that no live hold keeps back (a cv -d -wait still
+// waiting for its job, 🎯T21). If jobID is non-empty, only that job is
+// considered.
 // Jobs in skip are ignored during this sweep.
 func (l *Ledger) claimNotice(jobID string, skip map[string]bool) (*pendingNotice, error) {
 	var claimed *pendingNotice
@@ -167,10 +179,7 @@ func (l *Ledger) claimNotice(jobID string, skip map[string]bool) (*pendingNotice
 			      SELECT 1 FROM lease l
 			      WHERE l.id = n.lease_id AND ` + leaseCounts + `
 			  )
-			  AND NOT (n.kind = '` + NotifyT3 + `' AND EXISTS (
-			      SELECT 1 FROM job_waiter w
-			      WHERE w.job_id = n.job_id AND w.thread = n.target AND ` + waiterCounts + `
-			  ))`
+			  AND NOT (n.held_boot_id = ? AND n.held_up_ms > ?)`
 		args := []any{boot, now, boot, now, boot, now}
 		if jobID != "" {
 			query += ` AND n.job_id = ?`

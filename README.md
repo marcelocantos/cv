@@ -201,6 +201,7 @@ for the rationale and prior art.
 | `--webhook URL`, `--webhook-token TOK` | POST JSON completion notice when a detached job ends (or `CV_WEBHOOK_URL`/`CV_WEBHOOK_TOKEN`) |
 | `--status`, `--pools`, `--json` | Inspect detached jobs, machine-wide pools, and queued waiters |
 | `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Read logs, wait for completion, or stop a detached job |
+| `-d -wait` | Start a detached job, print its id, and wait for it; it sends no T3 notice unless this cv stops waiting first |
 | `--resume [ID...]` | Restart interrupted jobs; finished rules are skipped |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
 | `-observe` | One pass of the notice observer: are ended jobs' T3 notices in their threads, and answered? Files actionable findings in cv's ledger |

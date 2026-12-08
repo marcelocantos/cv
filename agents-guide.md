@@ -472,7 +472,8 @@ There is no daemon: the job is a cv process in its own session.
 ```
 id=$(cv -d test)                 # start; prints the job id and returns
 id=$(cv -d -pool lab -- cmd ...) # ad-hoc command without a cvfile
-cv --wait $id                    # block until it ends; exit status is the job's
+cv -d -wait test                 # start, print the id, and wait; exit status is the job's
+cv --wait $id                    # block until a job ends; exit status is the job's
 cv --log $id                     # output so far      (--follow $id: until it ends)
 cv --status [--json]             # every job, its state, and active pool leases
 cv --status [--json] $id         # one job in full: what it is for, who started it, its metadata
@@ -505,14 +506,28 @@ delivery). Inside a T3 Code thread (`T3CODE_THREAD_ID` and
 `T3CODE_CLI_PATH`), cv notifies the thread automatically unless
 `--webhook` or `--no-notify` is set.
 
-A thread that waits for its own job gets no notice. While a `cv -wait`
-started from the thread the job will notify is running, cv holds that
-thread's notice back; once the wait has reported the job's end, the
-notice is recorded as collected and never sent. If the wait stops first
-(`timeout` ends it, or it is killed), the notice goes out as usual,
-within 30 s at most for a wait killed outright. A wait from any other
-thread, or outside T3, does not affect the notice, and webhooks are
-always sent.
+### Start and wait: `cv -d -wait`
+
+`cv -d -wait target` starts the job detached, prints its id, waits for
+it, and exits with its status, as `cv -wait` does. You are waiting for
+it, so the job sends no T3 notice while this cv waits; once it has
+reported the end, the notice is recorded as collected and never sent.
+The job is still detached: if this cv is stopped (`timeout` ends it,
+Ctrl-C, or it is killed), the job carries on and its thread is notified
+when it ends, within 30 s at most for a cv killed outright. So the
+notice arrives only when nobody was waiting.
+
+```
+id=$(timeout 590 cv -d -wait -label gate gate); rc=$?
+while [ $rc -eq 124 ]; do timeout 590 cv -wait "$id"; rc=$?; done
+```
+
+`timeout` may cut a wait short, so a long job can need the loop. The id
+is printed first, so `$id` is set even when the first wait is cut short.
+From then on the job notifies when it ends, as a plain `cv -d` job does.
+
+A `cv -wait ID` on a job that is already running never affects its
+notice. Webhooks are always sent.
 
 ### Say what a job is for
 
@@ -643,7 +658,7 @@ thread itself, not in cv's own record, and for that thread's answer:
 
 | Verdict | When |
 |---|---|
-| healthy | a `cv -wait` from the thread collected the notice; or the notice arrived, and the job succeeded, was cancelled, was recovered by a later run of the same command, or the thread answered it |
+| healthy | the `cv -d -wait` that started the job collected the notice; or the notice arrived, and the job succeeded, was cancelled, was recovered by a later run of the same command, or the thread answered it |
 | missed delivery | cv recorded the notice as unsent or failed, or as sent though the thread has no such message |
 | stranded | a failure or interruption that nothing recovered, whose thread never answered within `-observe-follow` (1h) |
 

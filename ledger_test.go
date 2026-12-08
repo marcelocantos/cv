@@ -910,12 +910,15 @@ VALUES ('lab', 0, 'holding', 'old', 100, 'boot-0', 1000, 31000, '2026-11-30T00:0
 	if owner, err := l.ClaimSubmission("key-mig", "1"); err != nil || owner != "1" {
 		t.Fatalf("ClaimSubmission after migration: owner %q, err %v", owner, err)
 	}
-	w, err := l.attendJob("1", "thread-1")
-	if err != nil {
-		t.Fatalf("attendJob after migration: %v", err)
+	if err := l.RegisterJobNotice("2", id, &NotifySpec{Kind: NotifyT3, Target: "thread-1", Held: true}); err != nil {
+		t.Fatalf("RegisterJobNotice held, after migration: %v", err)
 	}
-	if err := l.collectNotice(w.id, "1", "thread-1", JobDone); err != nil {
+	if err := l.collectNotice("2", JobDone, 1); err != nil {
 		t.Fatalf("collectNotice after migration: %v", err)
+	}
+	var tables int
+	if err := l.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'job_waiter'`).Scan(&tables); err != nil || tables != 0 {
+		t.Fatalf("job_waiter survived the migration: %d, %v", tables, err)
 	}
 }
 

@@ -67,7 +67,6 @@ func realMain() int {
 		jsonOut       = flag.Bool("json", false, "format -status or -pools output as JSON")
 		logID         = flag.String("log", "", "print the log of detached job `ID`")
 		followID      = flag.String("follow", "", "print the log of detached job `ID` until the job ends")
-		waitID        = flag.String("wait", "", "wait for detached job `ID`; exit with its exit status")
 		cancelID      = flag.String("cancel", "", "stop detached job `ID` and its recipes")
 		resume        = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
 		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
@@ -81,6 +80,10 @@ func realMain() int {
 		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
+	var wait waitFlag
+	flag.Var(&wait, "wait", "cv -wait ID waits for detached job ID and exits with its exit status. "+
+		"With -d, start the job, print its id, wait for it, and exit with its status; "+
+		"the job notifies only if this cv stops waiting before it ends")
 	var meta cv.JobMeta
 	flag.Var(&meta, "meta", "with -d, attach `KEY=VALUE` metadata to the job (repeatable; e.g. target=T12, pr=123); with -status, list only jobs that carry it")
 
@@ -90,6 +93,24 @@ func realMain() int {
 	}
 
 	args := flag.Args()
+
+	// -wait alone names a job: cv -wait ID, or cv -wait=ID. With -d it
+	// takes no id: cv -d -wait target.
+	var waitID string
+	if wait.set && !*detach {
+		waitID = wait.id
+		if waitID == "" {
+			if len(args) != 1 {
+				fmt.Fprintln(os.Stderr, "cv: -wait takes one job id (cv -wait ID), or goes with -d (cv -d -wait target)")
+				return 2
+			}
+			waitID, args = args[0], nil
+		}
+	}
+	if wait.set && *detach && wait.id != "" {
+		fmt.Fprintln(os.Stderr, "cv: with -d, -wait takes no job id: cv -d -wait target")
+		return 2
+	}
 
 	if *showVersion {
 		fmt.Println("cv", version)
@@ -168,12 +189,12 @@ func realMain() int {
 	}
 
 	// Job and pool management act on the machine ledger, not on a cvfile.
-	if *status || *pools || *logID != "" || *followID != "" || *waitID != "" || *cancelID != "" || *resume || *cleanJobs {
+	if *status || *pools || *logID != "" || *followID != "" || waitID != "" || *cancelID != "" || *resume || *cleanJobs {
 		if len(meta) > 0 && !*status {
 			fmt.Fprintln(os.Stderr, "cv: -meta applies to detached jobs (-d) or filters -status")
 			return 1
 		}
-		code, err := manageJobs(*status, *pools, *jsonOut, *logID, *followID, *waitID, *cancelID, *resume, *cleanJobs, meta, args)
+		code, err := manageJobs(*status, *pools, *jsonOut, *logID, *followID, waitID, *cancelID, *resume, *cleanJobs, meta, args)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
@@ -248,10 +269,24 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}
+		// The caller of cv -d -wait hears the end from this cv, so the
+		// job's T3 notice is held while it waits (🎯T21). A webhook is
+		// an explicit request and is always sent.
+		if wait.set && notify != nil && notify.Kind == cv.NotifyT3 {
+			notify.Held = true
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
+		}
+		// A signal that arrives while the job is being started is kept
+		// for the wait below, which then gives the notice back.
+		var sigs chan os.Signal
+		if wait.set {
+			sigs = make(chan os.Signal, 1)
+			signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			defer signal.Stop(sigs)
 		}
 		startArgs := &cv.StartJobArgs{
 			Exe:    exe,
@@ -278,13 +313,27 @@ func realMain() int {
 			// A cvd older than this cv drops fields it does not know.
 			fmt.Fprintf(os.Stderr, "cv: cvd did not keep job %s's -about/-meta; it is older than this cv (svc restart cvd)\n", job.ID)
 		}
-		// The id alone on stdout, so id=$(cv -d target) works.
+		// The id alone on stdout, so id=$(cv -d target) works, and a
+		// caller whose cv -d -wait is cut short still has it.
 		fmt.Println(job.ID)
 		fmt.Fprintf(os.Stderr, "cv: job %s started; cv -wait %s, cv -log %s, cv -status\n", job.ID, job.ID, job.ID)
 		if *openPage {
 			openJobPage(job.ID) // the job runs whether or not its page opens
 		}
-		return 0
+		if !wait.set {
+			return 0
+		}
+		var hold *cv.NoticeHold
+		if notify != nil && notify.Held {
+			if hold, err = cv.HoldNotice(job.ID); err != nil {
+				fmt.Fprintf(os.Stderr, "cv: %s; job %s will notify when it ends\n", err, job.ID)
+			}
+		}
+		code, err := waitForJob(exe, job.ID, hold, sigs)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+		}
+		return code
 	}
 
 	if hasCmd {
@@ -396,7 +445,7 @@ func withoutDetach(args []string) []string {
 				isBool = true
 			}
 		}
-		if name == "d" || name == "detach" || name == "no-notify" || name == "open" {
+		if name == "d" || name == "detach" || name == "no-notify" || name == "open" || name == "wait" {
 			continue
 		}
 		if name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta" {
@@ -626,46 +675,69 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 		if err != nil {
 			return 1, err
 		}
-		// A wait from the T3 thread the job will notify reports the end to
-		// that thread itself, so the thread's notice is held back while
-		// it waits and collected once it has reported (🎯T20). If the
-		// registration fails, the notice is sent as usual.
-		waiter, err := cv.AttendJob(waitID, os.Getenv("T3CODE_THREAD_ID"))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "cv: %s; job %s's notice will be sent as usual\n", err, waitID)
-		}
-		if waiter != nil {
-			// `timeout` ends a wait with SIGTERM. A waiter that stops
-			// before reporting gives the notice back.
-			sigs := make(chan os.Signal, 1)
-			signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-			defer signal.Stop(sigs)
-			go func() {
-				sig := <-sigs
-				waiter.Leave()
-				os.Exit(128 + int(sig.(syscall.Signal)))
-			}()
-		}
-		st, err := cv.WaitJob(exe, waitID)
-		if err != nil {
-			waiter.Leave()
-			return 1, err
-		}
-		fmt.Fprintf(os.Stderr, "cv: job %s %s\n", st.ID, st.State)
-		if err := waiter.Collect(st.State); err != nil {
-			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
-		}
-		switch st.State {
-		case cv.JobDone:
-			return 0, nil
-		case cv.JobFailed:
-			return st.ExitCode, nil
-		default:
-			return 1, nil
-		}
+		// A wait on a job that is already running never touches its
+		// notice (🎯T21).
+		return waitForJob(exe, waitID, nil, nil)
 	}
 	return 0, nil
 }
+
+// waitForJob waits for job id to end, reports its state on stderr, and
+// returns the exit status cv -wait gives it: 0 when done, the job's own
+// status when it failed, 1 otherwise. With a hold, the job's notice stays
+// held while this cv waits and is collected once the end is reported. A
+// signal on sigs before that releases the hold, so the job notifies when
+// it ends, and exits.
+func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, error) {
+	if sigs != nil {
+		go func() {
+			sig := <-sigs
+			hold.Release()
+			os.Exit(128 + int(sig.(syscall.Signal)))
+		}()
+	}
+	st, err := cv.WaitJob(exe, id)
+	if err != nil {
+		hold.Release()
+		return 1, err
+	}
+	fmt.Fprintf(os.Stderr, "cv: job %s %s\n", st.ID, st.State)
+	if err := hold.Collect(st.State); err != nil {
+		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+	}
+	switch st.State {
+	case cv.JobDone:
+		return 0, nil
+	case cv.JobFailed:
+		return st.ExitCode, nil
+	default:
+		return 1, nil
+	}
+}
+
+// waitFlag is -wait. It parses as a boolean, so it can stand alone after
+// -d, and it still takes an id: cv -wait ID leaves the id as the one
+// argument, and cv -wait=ID sets it.
+type waitFlag struct {
+	set bool
+	id  string
+}
+
+func (w *waitFlag) String() string { return w.id }
+
+func (w *waitFlag) Set(s string) error {
+	switch s {
+	case "true":
+		w.set = true
+	case "false", "":
+		w.set, w.id = false, ""
+	default:
+		w.set, w.id = true, s
+	}
+	return nil
+}
+
+func (w *waitFlag) IsBoolFlag() bool { return true }
 
 func formatJobPools(leases []cv.LeaseSnapshot) string {
 	if len(leases) == 0 {
