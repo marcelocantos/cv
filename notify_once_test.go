@@ -73,8 +73,11 @@ func sends(t *testing.T, record string) int {
 
 func TestASlowT3SendIsNotSentAgain(t *testing.T) {
 	t.Cleanup(func() { notifyT3Timeout = notifyT3TimeoutDefault })
-	notifyT3Timeout = time.Second
-	path, record := fakeT3(t, 4*time.Second, 0)
+	// The fake t3 must start and record the send before the timeout cuts
+	// it off; on a heavily loaded machine starting a shell can take over a
+	// second.
+	notifyT3Timeout = 3 * time.Second
+	path, record := fakeT3(t, 8*time.Second, 0)
 	l := endedJobWithT3Notice(t, path)
 
 	l.DeliverJobNotice("1")
