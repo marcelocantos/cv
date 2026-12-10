@@ -11,12 +11,15 @@ import (
 	"strings"
 )
 
+// throttleWarning starts the line a throttled job's log begins with.
+const throttleWarning = "cv: warning: this job runs at "
+
 // throttleNote describes pri if it is below a foreground run's, or "".
 func throttleNote(pri int) string {
 	if foregroundPriority == 0 || pri >= foregroundPriority {
 		return ""
 	}
-	return fmt.Sprintf("CPU priority %d, below a foreground run's %d: the cvd that started it is throttled by launchd; give its LaunchAgent ProcessType Interactive (cv --help-agent)", pri, foregroundPriority)
+	return fmt.Sprintf("CPU priority %d, below a foreground run's %d: the process that started it is throttled (for cvd, give its LaunchAgent ProcessType Interactive; see cv --help-agent)", pri, foregroundPriority)
 }
 
 // warnIfThrottled tells the job's log, at its start, that its processes
@@ -24,7 +27,7 @@ func throttleNote(pri int) string {
 func warnIfThrottled() {
 	if pri, ok := processPriority(os.Getpid()); ok {
 		if note := throttleNote(pri); note != "" {
-			fmt.Fprintf(os.Stderr, "cv: warning: this job runs at %s\n", note)
+			fmt.Fprintf(os.Stderr, "%s%s\n", throttleWarning, note)
 		}
 	}
 }

@@ -412,7 +412,7 @@ func TestOpenWithoutCvdPrintsTheJobPageAddress(t *testing.T) {
 	if code := waitJob(t, dir, id); code != 0 {
 		t.Fatalf("the job exited %d, want 0; log:\n%s", code, jobLog(t, dir, id))
 	}
-	if log := jobLog(t, dir, id); log != "::step only\n" {
+	if log := withoutPriorityWarning(jobLog(t, dir, id)); log != "::step only\n" {
 		t.Errorf("job log = %q; want only the job's own output", log)
 	}
 
@@ -618,4 +618,14 @@ func TestARunningNodesOutputIsInTheLogUnderParallelExecution(t *testing.T) {
 			t.Errorf("log lacks %q:\n%s", want, final)
 		}
 	}
+}
+
+// withoutPriorityWarning drops the line a job's log starts with when the
+// process that started it runs throttled, as a CI runner may (🎯T31).
+func withoutPriorityWarning(log string) string {
+	first, rest, ok := strings.Cut(log, "\n")
+	if ok && strings.HasPrefix(first, "cv: warning: this job runs at ") {
+		return rest
+	}
+	return log
 }

@@ -153,7 +153,10 @@ func TestMCPAnswersWhichJobsNeedAttentionAndWhatHappened(t *testing.T) {
 	if what.Job.State != "failed" || len(what.History) != 1 || what.History[0].Outcome != "exited" {
 		t.Fatalf("cv_job %s = %+v, want failed after one launch that exited", failed.ID, what)
 	}
-	if !slices.Equal(what.Log.Lines, []string{"missing ok"}) || what.Log.Truncated {
+	// A CI runner may itself run throttled, and then the job's log starts
+	// with cv's priority warning (🎯T31); this test is about the rest.
+	lines := slices.DeleteFunc(slices.Clone(what.Log.Lines), func(l string) bool { return strings.HasPrefix(l, throttleWarning) })
+	if !slices.Equal(lines, []string{"missing ok"}) || what.Log.Truncated {
 		t.Fatalf("log = %+v, want the one line the job wrote", what.Log)
 	}
 	// Ids are numbers, and a client may send one as a number.
