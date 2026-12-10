@@ -83,3 +83,38 @@ func TestScanSkippedWhenUpToDate(t *testing.T) {
 		t.Fatalf("out = %q, want the regenerated gen.h in it", got)
 	}
 }
+
+// 🎯T1.4: a stale rule whose scan inputs are unchanged reuses its recorded
+// scan; a change to something the scan read scans again.
+func TestAStaleRuleWithUnchangedScanInputsReusesItsScan(t *testing.T) {
+	scanProject(t)
+	mustBuild(t, "out")
+	if n := scans(t); n != 1 {
+		t.Fatalf("first build scanned %d times, want 1", n)
+	}
+
+	// A new recipe makes out stale, but nothing the scan read changed.
+	cvfile, err := os.ReadFile("cvfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("cvfile", append(cvfile, []byte("    echo rebuilt >> runs\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustBuild(t, "out")
+	if runs, _ := os.ReadFile("runs"); string(runs) != "rebuilt\n" {
+		t.Fatalf("out was not rebuilt after its recipe changed (runs = %q)", runs)
+	}
+	if n := scans(t); n != 1 {
+		t.Fatalf("a stale rule with unchanged scan inputs scanned again (%d scans)", n)
+	}
+
+	// The scan reads in.txt: changing it scans again.
+	if err := os.WriteFile("in.txt", []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustBuild(t, "out")
+	if n := scans(t); n != 2 {
+		t.Fatalf("after a scan input changed: %d scans, want 2", n)
+	}
+}

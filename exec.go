@@ -225,12 +225,20 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 	// paths it discovers before the heavy recipe. Discovered paths are
 	// folded into the soft-edge set so they also invalidate on the next
 	// run. A dry run prints the recipe without scanning.
+	// The last scan is reused when its command and everything it read
+	// are unchanged (🎯T1.4).
 	var scanDiscovered []string
+	var scan *scanRecord
 	if !rule.isTask && rule.scan != "" && !e.dryRun {
-		var serr error
-		scanDiscovered, serr = e.runScan(rule)
-		if serr != nil {
-			return fmt.Errorf("scan for %q: %w", rule.target, serr)
+		cmdText, hash := e.scanCommand(rule)
+		if result, ok := e.recordedScan(rule, hash); ok {
+			scanDiscovered = result
+		} else {
+			var serr error
+			scanDiscovered, serr = e.runScan(rule, cmdText)
+			if serr != nil {
+				return fmt.Errorf("scan for %q: %w", rule.target, serr)
+			}
 		}
 		// Build any in-graph paths the scan discovered, before the heavy
 		// recipe runs. Leaf paths need no build.
@@ -239,6 +247,12 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 				if berr := e.build(p, path); berr != nil {
 					return fmt.Errorf("scan-discovered %q for %q: %w", p, rule.target, berr)
 				}
+			}
+		}
+		scan = &scanRecord{hash: hash, inputs: map[string]string{}, result: scanDiscovered}
+		for _, p := range append(slices.Clone(rule.prereqs), scanDiscovered...) {
+			if h, err := e.cache.Hash(p); err == nil {
+				scan.inputs[p] = h
 			}
 		}
 	}
@@ -298,7 +312,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		if e.sem != nil {
 			e.sem <- struct{}{}
 		}
-		err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, lease, capLease, leaseToken)
+		err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, scan, lease, capLease, leaseToken)
 		if e.sem != nil {
 			<-e.sem
 		}
@@ -508,7 +522,17 @@ func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, 
 // the configured format. The output is the cheap pre-pass equivalent of
 // what the heavy recipe will discover; it is used to schedule in-graph
 // reads before the heavy work runs.
-func (e *Executor) runScan(rule *resolvedRule) ([]string, error) {
+// A scanRecord is a scan's result and what it was computed from, kept in
+// the build database so an unchanged scan is not run again (🎯T1.4).
+type scanRecord struct {
+	hash   string            // the scan command and format
+	inputs map[string]string // content hash of each path the scan read
+	result []string          // the paths it found
+}
+
+// scanCommand returns rule's expanded scan command, and a hash of it and
+// its output format.
+func (e *Executor) scanCommand(rule *resolvedRule) (cmdText, hash string) {
 	vars := e.vars.Clone()
 	vars.Set("target", rule.target)
 	if len(rule.prereqs) > 0 {
@@ -518,8 +542,31 @@ func (e *Executor) runScan(rule *resolvedRule) ([]string, error) {
 	if rule.stem != "" {
 		vars.Set("stem", rule.stem)
 	}
-	cmdText := vars.Expand(rule.scan)
+	cmdText = vars.Expand(rule.scan)
+	return cmdText, hashString(cmdText + "\x00" + rule.scanFormat)
+}
 
+// recordedScan returns the rule's last scan result if its command is the
+// same and nothing it read has changed.
+func (e *Executor) recordedScan(rule *resolvedRule, hash string) ([]string, bool) {
+	ts := e.state.GetTarget(rule.target)
+	if ts == nil || ts.ScanHash == "" || ts.ScanHash != hash {
+		return nil, false
+	}
+	for _, p := range rule.prereqs {
+		if _, ok := ts.ScanInputHashes[p]; !ok {
+			return nil, false // a prerequisite the last scan did not read
+		}
+	}
+	for p, recorded := range ts.ScanInputHashes {
+		if h, err := e.cache.Hash(p); err != nil || h != recorded {
+			return nil, false
+		}
+	}
+	return slices.Clone(ts.ScanResult), true
+}
+
+func (e *Executor) runScan(rule *resolvedRule, cmdText string) ([]string, error) {
 	cmd := exec.Command("sh", "-c", cmdText)
 	cmd.Env = e.vars.Environ()
 	var stdout, stderr bytes.Buffer
@@ -536,7 +583,7 @@ func (e *Executor) runScan(rule *resolvedRule) ([]string, error) {
 	return parseDepfileBytes(stdout.Bytes(), format)
 }
 
-func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint string, scanDiscovered []string, lease, capLease *Lease, leaseToken string) error {
+func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint string, scanDiscovered []string, scan *scanRecord, lease, capLease *Lease, leaseToken string) error {
 	// Auto-create parent directories for all targets
 	if !rule.isTask {
 		for _, t := range rule.targets {
@@ -723,6 +770,7 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 	// Record successful build for all outputs
 	if rule.tracksState() {
 		e.state.Record(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, discovered, discoveredOutputs, e.cache)
+		e.state.RecordScan(rule.targets, scan)
 		e.checkpoint(rule.once)
 	}
 

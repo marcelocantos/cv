@@ -64,6 +64,14 @@ type TargetState struct {
 	// has a [writes: …] annotation.
 	DiscoveredOutputs      []string          `json:"discovered_outputs,omitempty"`
 	DiscoveredOutputHashes map[string]string `json:"discovered_output_hashes,omitempty"`
+
+	// A [scan: …] rule's last scan (🎯T1.4): a hash of its command and
+	// format, the content of what it read (the rule's prerequisites and
+	// the paths it found), and what it found. A stale rule whose scan
+	// inputs are unchanged reuses ScanResult instead of scanning again.
+	ScanHash        string            `json:"scan_hash,omitempty"`
+	ScanInputHashes map[string]string `json:"scan_input_hashes,omitempty"`
+	ScanResult      []string          `json:"scan_result,omitempty"`
 }
 
 func LoadState(configSuffix string) *BuildState {
@@ -346,6 +354,21 @@ func (s *BuildState) inputHash(p string, cache *HashCache) (string, error) {
 		return "run:" + ts.RunStamp, nil
 	}
 	return "", err
+}
+
+// RecordScan stores a scan's record on targets, after Record has written
+// their build.
+func (s *BuildState) RecordScan(targets []string, scan *scanRecord) {
+	if scan == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range targets {
+		if ts := s.Targets[t]; ts != nil {
+			ts.ScanHash, ts.ScanInputHashes, ts.ScanResult = scan.hash, scan.inputs, scan.result
+		}
+	}
 }
 
 // newRunStamp returns a value unique to one run of a [once] task.

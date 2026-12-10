@@ -666,8 +666,10 @@ are built before that check, so a changed generator still reaches the
 rule. When the rule is stale, the scan runs and any in-graph paths it
 finds are built before the heavy recipe, which forces the correct
 interleaving. "Two-phase" *emerges* wherever a scan exists rather than
-being a second execution mode. (The scan is not yet a graph node of its
-own with a recorded result; a stale rule rescans.)
+being a second execution mode. The scan's result is recorded with what it
+read (the rule's prerequisites and the paths it found): a rule that is
+stale for another reason, a changed recipe say, reuses it while its
+command and those inputs are unchanged.
 
 ### Record-and-reuse is the spine
 

@@ -113,7 +113,7 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
 | `[keep]` annotation | `target [keep]: ...` | **Stable** |
 | `[fingerprint: cmd]` annotation | `target [fingerprint: cmd]: ...` | **Stable** |
 | `[deps: <format>]` annotation | `target [deps: gcc\|makefile\|msvc\|json\|lines\|trace]: ...` (DESIGN.md §11) | **Needs review** — new in v0.9.0. `trace` is Linux-only (strace); macOS returns a clear "not yet implemented" error. |
-| `[scan: <cmd>]` annotation | `target [scan: cc -M -MG $input]: ...` (DESIGN.md §11) | **Needs review** — new in v0.9.0. Cheap pre-pass that produces schedulable soft edges before the heavy recipe. Runs as part of its rule, only when the rule is stale, and never under `-n`. |
+| `[scan: <cmd>]` annotation | `target [scan: cc -M -MG $input]: ...` (DESIGN.md §11) | **Needs review** — new in v0.9.0. Cheap pre-pass that produces schedulable soft edges before the heavy recipe. Runs as part of its rule, only when the rule is stale, and never under `-n`; its result is recorded and reused while its command and inputs are unchanged. |
 | `[scan-format: <format>]` annotation | defaults to `gcc`. Same formats as `[deps: …]`. | **Needs review** — new in v0.9.0 |
 | `[writes: <spec>]` annotation | `target [writes: manifest path/to/manifest]: ...` or `[writes: trace]` (Linux only, strace). DESIGN.md §11. | **Needs review** — new in v0.9.0 |
 | `[reads: <glob>…]` annotation | declared read envelope; cv warns (or errors under `--verify`) when discovered reads fall outside the globs. | **Needs review** — new in v0.9.0; supports simple `*` and `**` globs. |
@@ -224,7 +224,10 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
       "discovered_input_hashes": {"<discovered-path>": "<sha256-hex>"},
       "run_stamp": "<stamp>",
       "discovered_outputs": ["<written-path>"],
-      "discovered_output_hashes": {"<written-path>": "<sha256-hex>"}
+      "discovered_output_hashes": {"<written-path>": "<sha256-hex>"},
+      "scan_hash": "<sha256-hex>",
+      "scan_input_hashes": {"<path-the-scan-read>": "<sha256-hex>"},
+      "scan_result": ["<path-the-scan-found>"]
     }
   }
 }
@@ -232,7 +235,7 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
 
 `output_hash` is checked: a target edited outside the build is rebuilt.
 `run_stamp` identifies a run of a `[once]` task; `discovered_outputs*` are set
-only for rules with `[writes: …]`. The last four fields are omitted when empty.
+only for rules with `[writes: …]`; `scan_*` only for rules with `[scan: …]`. These seven fields are omitted when empty.
 
 Config-specific state: `.cv/state-<config1>-<config2>.json`.
 Per-target depfiles emitted by `[deps: …]` rules: `.cv/deps/[<config>/]<target>.d`
