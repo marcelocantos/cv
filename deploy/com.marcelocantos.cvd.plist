@@ -1,16 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!--
-  cv daemon LaunchAgent template (macOS).
-  Install to ~/Library/LaunchAgents/com.marcelocantos.cvd.plist, replace
-  /Users/YOU and /path/to/cv as needed, then load with:
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marcelocantos.cvd.plist
-
-  -mcp also serves the read-only MCP interface at http://127.0.0.1:18748/mcp.
-
-  AbandonProcessGroup=true ensures restarting or upgrading cv -daemon kills
-  only the daemon process and leaves every running detached cv worker alive.
--->
 <plist version="1.0">
 <dict>
 	<key>AbandonProcessGroup</key>
@@ -26,6 +15,8 @@
 	<true/>
 	<key>Label</key>
 	<string>com.marcelocantos.cvd</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/opt/homebrew/bin/cv</string>

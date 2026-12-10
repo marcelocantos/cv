@@ -611,7 +611,12 @@ succeed:
 1. Install cv (`brew install marcelocantos/tap/cv`).
 2. Run the daemon with `-mcp`: install `deploy/com.marcelocantos.cvd.plist`
    (macOS LaunchAgent) or `deploy/cvd.service` (systemd user unit), both
-   of which pass `-daemon -mcp 127.0.0.1:18748`, and load it.
+   of which pass `-daemon -mcp 127.0.0.1:18748`, and load it. On macOS
+   the plist sets `ProcessType` to `Interactive`. Without it, launchd
+   throttles cvd and every job it starts (priority 20 instead of 31), and
+   under load a CPU-bound job runs many times slower than in the
+   foreground. A job's processes run at the priority cvd has; check with
+   `ps -o pri -p <pid>`.
 3. Check it listens: `lsof -iTCP:18748 -sTCP:LISTEN`. Do not probe it with
    a plain `curl`: an MCP endpoint answers only a JSON-RPC POST, so a GET
    says nothing about whether it works.

@@ -10,13 +10,15 @@ include std/go.cv
 # harness) with the race detector. On success it attests the committed tree
 # it measured in .git/gate-attestation, which scripts/hooks/pre-push checks
 # (🎯T2.4): the hook does not rerun the suite. Uncommitted changes are
-# counted, and the hook refuses an attestation made with any.
+# counted, and the hook refuses an attestation made with any. The intent
+# ledger (bullseye.yaml) is left out: other agents file reports into it at
+# any time, and no test reads it.
 !gate:
     tree=$$(git rev-parse 'HEAD^{tree}')
-    dirty=$$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')
+    dirty=$$(git status --porcelain --untracked-files=no -- . ':!bullseye.yaml' | wc -l | tr -d ' ')
     $go vet ./...
     $go test ./... -race -count=1 -timeout 3h
-    now=$$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')
+    now=$$(git status --porcelain --untracked-files=no -- . ':!bullseye.yaml' | wc -l | tr -d ' ')
     if [ "$$now" -gt "$$dirty" ]; then dirty=$$now; fi
     if [ "$$(git rev-parse 'HEAD^{tree}')" != "$$tree" ]; then echo "cv gate: HEAD moved while the gate ran; not attesting" >&2; exit 1; fi
     printf 'tree=%s\ndirty=%s\nat=%s\n' "$$tree" "$$dirty" "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$$(git rev-parse --git-dir)/gate-attestation"
