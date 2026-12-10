@@ -1116,8 +1116,11 @@ saves the database as rules complete, not only at the end). Steps with
 side effects and no output file must be `[once]` tasks (§3) to get the
 same treatment; a plain task runs again.
 
-Nothing watches for interrupted jobs. Run `cv --resume` by hand, or from
-a login item, after a crash or reboot.
+cvd resumes interrupted jobs when it starts (`-resume-on-start`, on by
+default). Its LaunchAgent (`deploy/com.marcelocantos.cvd.plist`, with
+`RunAtLoad`) and systemd user unit (`deploy/cvd.service`) start it at
+login, so a job interrupted by a crash or reboot finishes without anyone
+running `cv --resume`. Without cvd, run `cv --resume` by hand.
 
 ---
 

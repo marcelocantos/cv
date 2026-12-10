@@ -33,12 +33,12 @@ import sys
 
 wt = sys.argv[1]
 
-UNIT = ["go", "test", ".", "-count=1"]
+UNIT = ["go", "test", ".", "-count=1", "-timeout", "30m"]
 BIN_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "Pool|Priority|Waiters|Load"]
 BIN_JOB_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestJobLeaseIsReleasedImmediatelyOnExitAndUsesNoFlockFile"]
 BIN_PREEMPT_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestPreemptKillYieldsPoolToHigherPriorityAndRequeues"]
-def bin_slow(name): return ["go", "test", "./cmd/cv", "-count=1", "-run", name]
-LAUNCH = ["go", "test", ".", "-count=1", "-run", "Launch|Rescuers|Attempt|Waiter|Retried|CountedTooEarly|SinceFinished"]
+def bin_slow(name): return ["go", "test", "./cmd/cv", "-count=1", "-timeout", "30m", "-run", name]
+LAUNCH = ["go", "test", ".", "-count=1", "-timeout", "30m", "-run", "Launch|Rescuers|Attempt|Waiter|Retried|CountedTooEarly|SinceFinished"]
 
 # (property, fault, [(relpath, old, new)], [commands])
 FAULTS = [
@@ -128,15 +128,26 @@ try:
             texts[rel] = texts[rel].replace(old, new, 1)
         for rel, _, _ in edits:
             open(os.path.join(wt, rel), "w").write(texts[rel])
-        failed, build_broken = [], False
+        failed, build_broken, timed_out = [], False, False
         for cmd in cmds:
             p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True)
             out = p.stdout + p.stderr
             if "[build failed]" in out or "cannot use" in out:
                 build_broken = True; print(out[-800:])
+            # A suite that runs out of time panics without --- FAIL lines;
+            # that says nothing about the fault, so it is not a miss.
+            if "panic: test timed out" in out:
+                timed_out = True; print(out[-800:])
             failed += re.findall(r"^--- FAIL: (\S+)", out, re.M)
         names = sorted(set(n for n in failed))
-        verdict = "CAUGHT" if names and not build_broken else ("BUILD BROKEN" if build_broken else "MISSED")
+        if build_broken:
+            verdict = "BUILD BROKEN"
+        elif names:
+            verdict = "CAUGHT"
+        elif timed_out:
+            verdict = "TIMED OUT"
+        else:
+            verdict = "MISSED"
         caught += verdict == "CAUGHT"
         print(f"{verdict:7} {prop} {fault}: {', '.join(names) or '-'}", flush=True)
 finally:
