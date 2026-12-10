@@ -293,7 +293,9 @@ lab, licence seat, database, port):
 Sizes come from `~/.config/cv/pools.yaml` (`lab: 1`, one per line); an
 unlisted pool has size 1. The limit holds across separate cv runs and
 detached jobs. A slot is a 30-second lease that cv renews while the recipe
-runs, so the slot of a cv process that dies is free within 30 seconds.
+runs, so the slot of a cv process that dies is free within 30 seconds. A
+cv process stalled past its lease (a heavily loaded machine) keeps its slot
+if nobody else took it meanwhile; if someone did, its recipe is stopped.
 Waiting recipes are admitted highest `-priority N` first (default 0), then
 in order of arrival; waiting a minute is worth one level of priority.
 
