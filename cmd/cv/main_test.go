@@ -217,3 +217,17 @@ func TestStateFileIsNeverLeftPartial(t *testing.T) {
 		}
 	}
 }
+
+// 🎯T2.11: a `go install …@vX.Y.Z` build reports the module version.
+func TestModuleVersionIsReported(t *testing.T) {
+	for in, want := range map[string]string{
+		"v0.20.0":                               "v0.20.0",
+		"v0.20.1-0.20261210040916-fcf3ba4a1b2c": "v0.20.1-0.20261210040916-fcf3ba4a1b2c",
+		"(devel)":                               "dev",
+		"":                                      "dev",
+	} {
+		if got := moduleVersion(in); got != want {
+			t.Errorf("moduleVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -24,8 +24,6 @@ import (
 	"github.com/marcelocantos/cv"
 )
 
-var version = "dev"
-
 func main() {
 	// A detached job records its own exit code on the way out.
 	finish := cv.EnterJob()
@@ -113,7 +111,7 @@ func realMain() int {
 	}
 
 	if *showVersion {
-		fmt.Println("cv", version)
+		fmt.Println("cv", buildVersion())
 		return 0
 	}
 
@@ -132,7 +130,7 @@ func realMain() int {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 		defer stop()
 		if err := cv.RunDaemon(ctx, &cv.DaemonOptions{
-			Version:       version,
+			Version:       buildVersion(),
 			ResumeOnStart: *resumeOnStart,
 			MCPAddr:       *mcpAddr,
 		}); err != nil {
@@ -168,7 +166,7 @@ func realMain() int {
 		ln, err := cv.ListenMCP(*mcpAddr)
 		if err == nil {
 			fmt.Fprintf(os.Stderr, "cv: serving MCP at http://%s/mcp\n", ln.Addr())
-			err = cv.ServeMCP(ctx, ln, &cv.MCPArgs{Version: version})
+			err = cv.ServeMCP(ctx, ln, &cv.MCPArgs{Version: buildVersion()})
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)

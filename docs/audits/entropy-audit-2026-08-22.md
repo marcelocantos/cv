@@ -310,6 +310,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Build / release / operations
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.11):** without `-X main.version`, cv reports the module version Go records in its build info (`debug.ReadBuildInfo`), so `go install …/cmd/cv@vX.Y.Z` prints that tag; a checkout build prints Go's VCS pseudo-version. `TestModuleVersionIsReported` covers the mapping.
 - **Evidence:** `cmd/cv/main.go:17` `var version = "dev"`. README.md:29 documents `go install github.com/marcelocantos/cv/cmd/cv@latest` as the install path. Version is injected only in `release.yml:30` via `-X main.version=…` for tarball builds. `debug.ReadBuildInfo` is unused.
 - **Mechanism:** The documented install path cannot answer `--version` with the module version. Homebrew/release tarballs can.
 - **Blast radius:** anyone following README.
