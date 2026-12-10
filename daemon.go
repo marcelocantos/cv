@@ -423,7 +423,6 @@ func (d *daemonState) handleWait(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !running {
-			d.ledger.DeliverJobNotice(id)
 			st, err := readJobStatusWithLedger(d.ledger, dir)
 			switch {
 			case isBusy(err):
@@ -431,7 +430,8 @@ func (d *daemonState) handleWait(w http.ResponseWriter, r *http.Request) {
 			case err != nil:
 				writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 				return
-			default:
+			case waitIsOver(d.ledger, id, st):
+				d.ledger.DeliverJobNotice(id)
 				writeDaemonJSON(w, http.StatusOK, st)
 				return
 			}
@@ -496,6 +496,9 @@ func isDaemonUnavailable(err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+// daemonStartTimeout bounds how long cv waits for cvd to answer a start.
+var daemonStartTimeout = 15 * time.Second
+
 // TryDaemonStartJob submits a detached job to cv -daemon if one is running.
 // ok is false when no daemon is reachable so the caller can fall back to
 // local StartJob.
@@ -521,10 +524,13 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	client := daemonHTTPClient(sockPath, 15*time.Second)
+	client := daemonHTTPClient(sockPath, daemonStartTimeout)
 	resp, err := client.Post("http://cvd/jobs/start", "application/json", bytes.NewReader(body))
 	if err != nil {
-		if isDaemonUnavailable(err) {
+		// A request cvd may have received but did not answer in time (a
+		// heavily loaded machine) is started locally under the same
+		// submission key, which makes the two one job (🎯T26).
+		if isDaemonUnavailable(err) || args.Submission != "" {
 			return nil, false, nil
 		}
 		return nil, true, err

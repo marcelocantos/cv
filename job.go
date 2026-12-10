@@ -589,6 +589,30 @@ func jobStillRunning(ledger *Ledger, id string) (bool, error) {
 	return running, err
 }
 
+// jobWorkerAlive reports whether the process of the job's latest launch
+// is still alive, verified by its token so a reused pid never counts. A
+// worker stalled past its lease (a heavily loaded machine) shows as
+// interrupted until it reclaims the lease (🎯T22); a wait must not end
+// on that.
+func jobWorkerAlive(ledger *Ledger, id string) bool {
+	var pid int
+	var token string
+	err := ledger.db.QueryRow(`SELECT pid, token FROM lease WHERE pool = ? ORDER BY id DESC LIMIT 1`, jobPool(id)).Scan(&pid, &token)
+	return err == nil && pid > 0 && token != "" && processHasToken(pid, token)
+}
+
+// waitIsOver reports whether a wait can end with st: the job has ended
+// and its worker is gone.
+func waitIsOver(ledger *Ledger, id string, st *JobStatus) bool {
+	switch st.State {
+	case JobRunning:
+		return false
+	case JobInterrupted:
+		return !jobWorkerAlive(ledger, id)
+	}
+	return true
+}
+
 func jobIsRunningWithLedger(ledger *Ledger, id string) (bool, error) {
 	holders, err := ledger.Holders(jobPool(id))
 	if err != nil {
@@ -690,10 +714,13 @@ func waitJobLedger(id string) (*JobStatus, error) {
 			return nil, err
 		}
 		if !running {
-			ledger.DeliverJobNotice(id)
 			st, err := readJobStatusWithLedger(ledger, dir)
-			if !isBusy(err) {
-				return st, err
+			if err != nil && !isBusy(err) {
+				return nil, err
+			}
+			if err == nil && waitIsOver(ledger, id, st) {
+				ledger.DeliverJobNotice(id)
+				return st, nil
 			}
 		}
 		time.Sleep(jobPollInterval)

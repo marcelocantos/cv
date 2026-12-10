@@ -1121,6 +1121,19 @@ func (l *Ledger) Adopt(id int64) (*Lease, error) {
 	return lease, nil
 }
 
+// enqueuePatiently is Enqueue for a waiter: a ledger that stays busy past
+// its patience is tried again, not reported, because the caller is about
+// to wait anyway (🎯T25).
+func (l *Ledger) enqueuePatiently(req *LeaseRequest) (int64, error) {
+	for {
+		id, err := l.Enqueue(req)
+		if !isBusy(err) {
+			return id, err
+		}
+		l.sleep(l.jittered(poolPollInterval))
+	}
+}
+
 // AcquireArgs describes a slot to wait for.
 type AcquireArgs struct {
 	LeaseRequest
@@ -1131,12 +1144,18 @@ type AcquireArgs struct {
 // Acquire waits for a slot in a pool and returns it held. It polls: the
 // database has no way to wake a waiter in another process.
 func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
-	id, err := l.Enqueue(&args.LeaseRequest)
+	id, err := l.enqueuePatiently(&args.LeaseRequest)
 	if err != nil {
 		return nil, err
 	}
 	for announced := false; ; {
 		standing, lapsed, err := l.tryAdmit(id, args.Size)
+		if isBusy(err) {
+			// The ledger stayed busy past its patience (a heavily
+			// loaded machine): a waiter keeps waiting (🎯T25).
+			l.sleep(l.jittered(poolPollInterval))
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1168,10 +1187,10 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 		case StandingLapsed:
 			// This process went too long without visiting. Its old
 			// place is gone; it joins the back of the queue.
-			if err := l.End(id); err != nil {
+			if err := l.End(id); err != nil && !isBusy(err) {
 				return nil, err
 			}
-			if id, err = l.Enqueue(&args.LeaseRequest); err != nil {
+			if id, err = l.enqueuePatiently(&args.LeaseRequest); err != nil {
 				return nil, err
 			}
 			continue
@@ -1464,7 +1483,7 @@ type AcquireCapacityArgs struct {
 func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 	req := args.LeaseRequest
 	req.Pool = capacityPoolName
-	id, err := l.Enqueue(&req)
+	id, err := l.enqueuePatiently(&req)
 	if err != nil {
 		return nil, err
 	}
@@ -1478,6 +1497,10 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 		}
 
 		standing, reason, err := l.tryAdmitCapacity(id, reading, args.Needs)
+		if isBusy(err) {
+			l.sleep(l.jittered(poolPollInterval))
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1494,10 +1517,10 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 			go lease.keep(l.clock.Uptime() + leaseTTL)
 			return lease, nil
 		case StandingLapsed:
-			if err := l.End(id); err != nil {
+			if err := l.End(id); err != nil && !isBusy(err) {
 				return nil, err
 			}
-			if id, err = l.Enqueue(&req); err != nil {
+			if id, err = l.enqueuePatiently(&req); err != nil {
 				return nil, err
 			}
 			continue
