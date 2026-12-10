@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // These tests run the built binary as separate processes sharing one
@@ -210,6 +211,50 @@ func TestALongRecipeKeepsItsSlotPastOneLeaseTerm(t *testing.T) {
 	}
 	if m.exists("overlap") {
 		t.Fatalf("a waiter was let into the pool while a recipe of %v still held it", held)
+	}
+}
+
+// 🎯T22: a holder stalled past its expiry (a heavily loaded machine)
+// keeps its slot when nobody took it meanwhile, and its recipe runs on.
+func TestAStalledHolderWhoseSlotIsUntakenCarriesOn(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for a lease to run out")
+	}
+	t.Parallel()
+	m := newMachine(t)
+	holder := m.cv(m.project(`
+!hold [pool: lab]:
+    touch SHARED/holding
+    while [ ! -e SHARED/go ]; do sleep 0.2; done
+    touch SHARED/finished
+`), "hold")
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(holder.Process.Pid, syscall.SIGCONT)
+		_ = holder.Process.Kill()
+	})
+	waitFor(t, "the holder to take the pool", func() bool { return m.exists("holding") })
+
+	// Stall the cv process (not its recipe) past its lease's expiry.
+	if err := syscall.Kill(holder.Process.Pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(leaseTerm + leaseTermSlack)
+	if err := syscall.Kill(holder.Process.Pid, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	// Its overdue renewal runs at once; give it time to find the lapse.
+	time.Sleep(leaseTermSlack)
+	if err := os.WriteFile(m.shared("go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.Wait(); err != nil {
+		t.Fatalf("a holder whose slot nobody took failed after a stall: %v", err)
+	}
+	if !m.exists("finished") {
+		t.Fatal("the stalled holder's recipe did not finish")
 	}
 }
 

@@ -800,10 +800,17 @@ A slot is a lease: a row in the machine's ledger, a SQLite database at
 process that holds one renews it while its recipe runs: it starts trying
 10 seconds after each renewal, and retries a busy database with random
 pauses under a doubling ceiling, never past the expiry. A lease whose
-expiry has passed has lapsed for good. It cannot be renewed, because
-another process may already have counted its slot as free. So there is
-still no daemon and nothing to clean up: a cv process that dies stops
-renewing, and its slot is free within 30 seconds.
+expiry has passed has lapsed, and other processes count its slot as
+free. So there is still no daemon and nothing to clean up: a cv process
+that dies stops renewing, and its slot is free within 30 seconds.
+
+A holder that comes back after its expiry (a heavily loaded machine can
+stall a live process for that long) reclaims its slot if nobody has used
+the gap: its row has not been ended and the pool, counted without it,
+still has room. The check and the renewal are one write transaction, so
+a reclaim never takes a slot that someone else holds. Once another
+process has acted on the lapse (a new holder on an exclusive pool ended
+the row, or the pool filled up), the lapse is final.
 
 Taking a slot is one write transaction, and SQLite runs those one at a
 time, so two processes cannot both take the last slot. Expiry is measured
@@ -822,8 +829,8 @@ Rows are never deleted. A lease that ends is marked `released` or
 The schema itself refuses a delete, and any change to an ended lease.
 
 A cv process that loses a lease it holds, because it was stopped for
-longer than a lease lasts, stops its recipe's process group at once and
-fails the rule. Each pool recipe runs in its own process group with a
+longer than a lease lasts and could not reclaim it, stops its recipe's
+process group at once and fails the rule. Each pool recipe runs in its own process group with a
 random UUID embedded in its shell command line and environment. When a
 new holder takes over a lapsed lease on an exclusive pool (size 1), it
 first terminates the stalled predecessor's process group only after

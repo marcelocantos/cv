@@ -129,6 +129,72 @@ func TestALapsedLeaseIsNeverRenewed(t *testing.T) {
 	}
 }
 
+// 🎯T22: a holder that comes back late gets its slot back while nobody
+// has taken it, and not once someone has.
+func TestALateHolderReclaimsAnUntakenSlot(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	first := hold(t, l, "lab")
+
+	clock.up += leaseTTL + time.Minute
+	if renew(t, l, clock, first) {
+		t.Fatal("a lease was renewed after its expiry")
+	}
+	held, expires, err := l.Reclaim(first, 1)
+	if err != nil || !held {
+		t.Fatalf("Reclaim of an untaken slot: held=%v err=%v, want held", held, err)
+	}
+	if want := clock.up + leaseTTL; expires != want {
+		t.Fatalf("reclaimed expiry = %v, want a full term (%v)", expires, want)
+	}
+	if got := holders(t, l, "lab"); !slices.Equal(got, []int64{first}) {
+		t.Fatalf("holders = %v, want [%d]", got, first)
+	}
+	if !renew(t, l, clock, first) {
+		t.Fatal("a reclaimed lease could not be renewed")
+	}
+
+	// Lapse again, and this time a waiter takes the slot first.
+	clock.up += leaseTTL
+	second := hold(t, l, "lab")
+	if held, _, err := l.Reclaim(first, 1); err != nil || held {
+		t.Fatalf("Reclaim of a taken slot: held=%v err=%v, want not held", held, err)
+	}
+	if got := holders(t, l, "lab"); !slices.Equal(got, []int64{second}) {
+		t.Fatalf("holders = %v, want [%d]", got, second)
+	}
+}
+
+// A reclaim never takes a pool past its size: in a shared pool it fails
+// while the other holders fill it, even though its own row was not ended.
+func TestAReclaimRespectsThePoolSize(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	admit := func() int64 {
+		t.Helper()
+		id := enqueue(t, l, "shared", 0)
+		if got := visit(t, l, id, 2); got != StandingHolding {
+			t.Fatalf("lease %d: standing %d, want holding", id, got)
+		}
+		return id
+	}
+	late := admit()
+	clock.up += leaseTTL
+	a, b := admit(), admit()
+	if held, _, err := l.Reclaim(late, 2); err != nil || held {
+		t.Fatalf("Reclaim into a full pool: held=%v err=%v, want not held", held, err)
+	}
+	if err := l.End(a); err != nil {
+		t.Fatal(err)
+	}
+	if held, _, err := l.Reclaim(late, 2); err != nil || !held {
+		t.Fatalf("Reclaim once a slot was free: held=%v err=%v, want held", held, err)
+	}
+	if got := holders(t, l, "shared"); !slices.Equal(got, []int64{late, b}) {
+		t.Fatalf("holders = %v, want [%d %d]", got, late, b)
+	}
+}
+
 func TestSleepLapsesNothing(t *testing.T) {
 	clock := newFakeClock()
 	l := testLedger(t, clock)

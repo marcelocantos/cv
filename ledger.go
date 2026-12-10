@@ -889,6 +889,50 @@ func (l *Ledger) Renew(id int64, deadline time.Duration) (held bool, expires tim
 	return held, expires, nil
 }
 
+// Reclaim gives a holder whose lease lapsed its slot back, if nobody has
+// used the gap (🎯T22). A loaded machine can stall a live holder past its
+// expiry; ending its recipe for that would cost hours of work while
+// protecting no one. The lapse is final once something has acted on it:
+// another process ended the row (a waiter on an exclusive pool, a job
+// relaunch) or the pool filled up while the lease did not count. Neither
+// can happen in this transaction, so a reclaimed lease never takes a slot
+// that someone else holds. size is the pool's capacity.
+func (l *Ledger) Reclaim(id int64, size int) (held bool, expires time.Duration, err error) {
+	err = l.write(l.patience(), func(tx *sql.Tx) error {
+		now := l.uptimeMS()
+		boot := l.clock.BootID()
+		var pool string
+		err := tx.QueryRow(`SELECT pool FROM lease WHERE id = ? AND state = ? AND ended_at IS NULL AND boot_id = ?`,
+			id, leaseHolding, boot).Scan(&pool)
+		if errors.Is(err, sql.ErrNoRows) {
+			held = false
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var others int
+		if err := tx.QueryRow(`SELECT COUNT(id) FROM lease WHERE pool = ? AND state = ? AND id <> ? AND `+leaseCounts,
+			pool, leaseHolding, id, boot, now).Scan(&others); err != nil {
+			return err
+		}
+		if others >= size {
+			held = false
+			return nil
+		}
+		next := now + leaseTTL.Milliseconds()
+		if _, err := tx.Exec(`UPDATE lease SET expires_up_ms = ? WHERE id = ?`, next, id); err != nil {
+			return err
+		}
+		held, expires = true, time.Duration(next)*time.Millisecond
+		return nil
+	})
+	if err != nil {
+		return false, 0, fmt.Errorf("ledger: reclaiming lease %d: %w", id, err)
+	}
+	return held, expires, nil
+}
+
 // End marks a lease as given back. A lease that had already lapsed is
 // marked as lapsed instead, so the history says what happened. Ending a
 // lease twice is harmless.
@@ -998,6 +1042,7 @@ type Lease struct {
 	ledger      *Ledger
 	id          int64
 	preempt     string
+	size        int           // the pool's capacity, for Reclaim; 0 when admission was not by count
 	lost        chan struct{} // closed if the lease lapsed or was revoked while held
 	stop        chan struct{} // closed by Release
 	kept        chan struct{} // closed when the renewing goroutine has ended
@@ -1053,6 +1098,7 @@ func (l *Ledger) Adopt(id int64) (*Lease, error) {
 	lease := &Lease{
 		ledger: l,
 		id:     id,
+		size:   1, // a claimed lease holds an exclusive pool
 		lost:   make(chan struct{}),
 		stop:   make(chan struct{}),
 		kept:   make(chan struct{}),
@@ -1086,6 +1132,7 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 				ledger:  l,
 				id:      id,
 				preempt: normalizePreempt(args.Preempt),
+				size:    args.Size,
 				lost:    make(chan struct{}),
 				stop:    make(chan struct{}),
 				kept:    make(chan struct{}),
@@ -1191,6 +1238,9 @@ func (h *Lease) keep(expires time.Duration) {
 			}
 		case <-due.C:
 			held, next, err := h.ledger.Renew(h.id, expires)
+			if (err != nil || !held) && h.size > 0 {
+				held, next, err = h.ledger.Reclaim(h.id, h.size)
+			}
 			if err != nil || !held {
 				close(h.lost)
 				return
