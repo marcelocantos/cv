@@ -417,7 +417,7 @@ func (d *daemonState) handleWait(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(jobPollInterval)
 	defer ticker.Stop()
 	for {
-		running, err := jobIsRunningWithLedger(d.ledger, id)
+		running, err := jobStillRunning(d.ledger, id)
 		if err != nil {
 			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 			return
@@ -425,12 +425,16 @@ func (d *daemonState) handleWait(w http.ResponseWriter, r *http.Request) {
 		if !running {
 			d.ledger.DeliverJobNotice(id)
 			st, err := readJobStatusWithLedger(d.ledger, dir)
-			if err != nil {
+			switch {
+			case isBusy(err):
+				// Not known yet: read it again on the next tick.
+			case err != nil:
 				writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 				return
+			default:
+				writeDaemonJSON(w, http.StatusOK, st)
+				return
 			}
-			writeDaemonJSON(w, http.StatusOK, st)
-			return
 		}
 		select {
 		case <-r.Context().Done():

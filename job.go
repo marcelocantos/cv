@@ -578,6 +578,17 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 }
 
 // jobIsRunningWithLedger reports whether the job holds a live lease in the ledger.
+// jobStillRunning is jobIsRunningWithLedger for a wait: a ledger that
+// stays busy past its patience (a heavily loaded machine) means the
+// answer is not known yet, so the wait goes on instead of failing.
+func jobStillRunning(ledger *Ledger, id string) (bool, error) {
+	running, err := jobIsRunningWithLedger(ledger, id)
+	if isBusy(err) {
+		return true, nil
+	}
+	return running, err
+}
+
 func jobIsRunningWithLedger(ledger *Ledger, id string) (bool, error) {
 	holders, err := ledger.Holders(jobPool(id))
 	if err != nil {
@@ -674,13 +685,16 @@ func waitJobLedger(id string) (*JobStatus, error) {
 	defer ledger.Close()
 
 	for {
-		running, err := jobIsRunningWithLedger(ledger, id)
+		running, err := jobStillRunning(ledger, id)
 		if err != nil {
 			return nil, err
 		}
 		if !running {
 			ledger.DeliverJobNotice(id)
-			return readJobStatusWithLedger(ledger, dir)
+			st, err := readJobStatusWithLedger(ledger, dir)
+			if !isBusy(err) {
+				return st, err
+			}
 		}
 		time.Sleep(jobPollInterval)
 	}
