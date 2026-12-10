@@ -231,3 +231,31 @@ func TestModuleVersionIsReported(t *testing.T) {
 		}
 	}
 }
+
+// 🎯T2.1: `cv && echo dirty > $target && cv` rebuilds the target.
+func TestATargetEditedOutsideTheBuildIsRebuilt(t *testing.T) {
+	dir := project(t, `
+out.txt: in.txt
+    echo built >> log.txt
+    cp $input $target
+`)
+	if err := os.WriteFile(filepath.Join(dir, "in.txt"), []byte("source\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"build", "rebuild"} {
+		if out, err := runCV(dir).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", step, err, out)
+		}
+		if step == "build" {
+			if err := os.WriteFile(filepath.Join(dir, "out.txt"), []byte("dirty\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if n := logCount(t, dir, "built"); n != 2 {
+		t.Fatalf("out.txt built %d times, want 2", n)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "out.txt")); string(got) != "source\n" {
+		t.Fatalf("out.txt = %q, want it restored", got)
+	}
+}

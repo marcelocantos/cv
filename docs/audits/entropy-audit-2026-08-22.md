@@ -132,6 +132,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P1
 - **Dimensions:** Correctness / verification; Redundancy / sources of truth
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.1):** file mode compares the target's hash with its recorded `OutputHash` (a target with no recorded hash, such as a directory, is checked for existence only), and a mismatch is stale with the reason "target was changed outside the build". `TestIsStaleOutputModifiedOutsideBuild` (library) and `TestATargetEditedOutsideTheBuildIsRebuilt` (CLI: build, overwrite the target, build again) cover it; the CLI test fails on the old `state.go`.
 - **Evidence:**
   - DESIGN.md:334 promises an "Output fingerprint. Detects targets modified outside the build."
   - docs/why-cv.md:177-181: "cv also records the hash of the target itself. This detects targets modified outside the build system … and triggers a rebuild"
@@ -208,6 +209,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Change amplification; Correctness / verification
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.5):** `IsStale` and `WhyStale` are now one function, `staleness`, which stops at the first reason or collects them all. Discovered outputs and the declared output hash are reported by both. `TestEachStalenessReasonIsSeenByBothChecks` asserts every reason in both.
 - **Evidence:** `IsStale` (`state.go:96-172`) vs `WhyStale` (`state.go:207-278`). Shared: recipe hash, fingerprint, existence, prereq set, input hashes, discovered-prereq vanish/change. Divergent: `IsStale` calls `discoveredOutputsStale`; `WhyStale` does not mention discovered outputs at all. Neither consults `OutputHash` (ENT-001).
 - **Mechanism:** `--why` can say "up to date" (empty reason list from `WhyRebuild` → `WhyStale`) while `Build` rebuilds because a discovered output changed, or the reverse once output-hash is added to only one side.
 - **Blast radius:** `--why` diagnostics and any future staleness reason (ENT-001's fix is the next likely miss).

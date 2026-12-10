@@ -11,10 +11,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 )
@@ -129,120 +130,19 @@ func (s *BuildState) GetTarget(name string) *TargetState {
 // If fingerprint is non-empty, it is a shell command whose output replaces
 // the file-stat check for the target.
 func (s *BuildState) IsStale(targets []string, prereqs []string, recipeText, fingerprint string, once bool, cache *HashCache) bool {
-	// Snapshot state under read lock, then release before I/O
-	s.mu.RLock()
-	snapshots := make([]*TargetState, len(targets))
-	for i, t := range targets {
-		snapshots[i] = s.Targets[t]
-	}
-	s.mu.RUnlock()
-
-	for i, ts := range snapshots {
-		if ts == nil {
-			return true
-		}
-
-		// Check recipe changed
-		rh := hashString(recipeText)
-		if ts.RecipeHash != rh {
-			return true
-		}
-
-		if fingerprint != "" {
-			// Fingerprint mode: the fingerprint command output replaces
-			// both target-file and prerequisite-hash checks.
-			fph, err := runFingerprint(fingerprint)
-			if err != nil {
-				return true
-			}
-			if ts.FingerprintHash != fph {
-				return true
-			}
-		} else {
-			// File mode: check target exists and prereq hashes. A [once]
-			// task produces no file, so its record alone stands for it.
-			if !once {
-				if _, err := os.Stat(targets[i]); os.IsNotExist(err) {
-					return true
-				}
-			}
-
-			// Check prerequisite set changed
-			sortedPrereqs := make([]string, len(prereqs))
-			copy(sortedPrereqs, prereqs)
-			sort.Strings(sortedPrereqs)
-			sortedOld := make([]string, len(ts.Prereqs))
-			copy(sortedOld, ts.Prereqs)
-			sort.Strings(sortedOld)
-			if !stringSliceEqual(sortedPrereqs, sortedOld) {
-				return true
-			}
-
-			// Check input content hashes
-			for _, p := range prereqs {
-				h, err := s.inputHash(p, cache)
-				if err != nil {
-					return true
-				}
-				if ts.InputHashes[p] != h {
-					return true
-				}
-			}
-
-			// Check discovered prerequisites (DESIGN.md §11). A discovered
-			// path that has vanished counts as "changed" — staleness, never
-			// "missing input" — and triggers a rebuild that records a fresh
-			// set without the vanished file. Self-healing.
-			if discoveredStale(ts, cache) {
-				return true
-			}
-
-			// Check discovered outputs: if any are missing or modified
-			// outside the build, the target is stale (same contract as
-			// the declared output's OutputHash check).
-			if discoveredOutputsStale(ts, cache) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-// discoveredStale returns true if any recorded discovered prerequisite has
-// vanished or changed content. The recorded set is the floor of what the
-// recipe last actually read; we never schedule on it, only invalidate.
-func discoveredStale(ts *TargetState, cache *HashCache) bool {
-	for p, recordedHash := range ts.DiscoveredInputHashes {
-		h, err := cache.Hash(p)
-		if err != nil {
-			// Vanished or unreadable: treat as changed, not as error.
-			return true
-		}
-		if h != recordedHash {
-			return true
-		}
-	}
-	return false
-}
-
-// discoveredOutputsStale returns true if any recorded discovered output
-// is missing or has been modified outside the build.
-func discoveredOutputsStale(ts *TargetState, cache *HashCache) bool {
-	for p, recordedHash := range ts.DiscoveredOutputHashes {
-		h, err := cache.Hash(p)
-		if err != nil {
-			return true
-		}
-		if h != recordedHash {
-			return true
-		}
-	}
-	return false
+	return len(s.staleness(targets, prereqs, recipeText, fingerprint, once, cache, false)) > 0
 }
 
 // WhyStale returns human-readable reasons why any of the targets are stale.
 func (s *BuildState) WhyStale(targets []string, prereqs []string, recipeText, fingerprint string, once bool, cache *HashCache) []string {
+	return s.staleness(targets, prereqs, recipeText, fingerprint, once, cache, true)
+}
+
+// staleness is the one staleness policy behind IsStale and WhyStale
+// (🎯T2.5): it returns the reasons the targets are stale, stopping at the
+// first unless all is set.
+func (s *BuildState) staleness(targets []string, prereqs []string, recipeText, fingerprint string, once bool, cache *HashCache, all bool) []string {
+	// Snapshot state under read lock, then release before I/O.
 	s.mu.RLock()
 	snapshots := make([]*TargetState, len(targets))
 	for i, t := range targets {
@@ -251,69 +151,119 @@ func (s *BuildState) WhyStale(targets []string, prereqs []string, recipeText, fi
 	s.mu.RUnlock()
 
 	var reasons []string
+	stale := func(format string, args ...any) bool {
+		reasons = append(reasons, fmt.Sprintf(format, args...))
+		return !all
+	}
 
 	for i, ts := range snapshots {
 		target := targets[i]
 		if ts == nil {
-			reasons = append(reasons, fmt.Sprintf("%s: no previous build recorded", target))
+			if stale("%s: no previous build recorded", target) {
+				return reasons
+			}
 			continue
 		}
 
-		rh := hashString(recipeText)
-		if ts.RecipeHash != rh {
-			reasons = append(reasons, "recipe has changed")
+		if ts.RecipeHash != hashString(recipeText) {
+			if stale("recipe has changed") {
+				return reasons
+			}
 		}
 
 		if fingerprint != "" {
+			// Fingerprint mode: the fingerprint command output replaces
+			// both target-file and prerequisite-hash checks.
 			fph, err := runFingerprint(fingerprint)
 			if err != nil {
-				reasons = append(reasons, fmt.Sprintf("%s: fingerprint command failed: %v", target, err))
+				if stale("%s: fingerprint command failed: %v", target, err) {
+					return reasons
+				}
 			} else if ts.FingerprintHash != fph {
-				reasons = append(reasons, fmt.Sprintf("%s: fingerprint has changed", target))
-			}
-		} else {
-			if !once {
-				if _, err := os.Stat(target); os.IsNotExist(err) {
-					reasons = append(reasons, fmt.Sprintf("%s: target file does not exist", target))
+				if stale("%s: fingerprint has changed", target) {
+					return reasons
 				}
 			}
+			continue
+		}
 
-			sortedPrereqs := make([]string, len(prereqs))
-			copy(sortedPrereqs, prereqs)
-			sort.Strings(sortedPrereqs)
-			sortedOld := make([]string, len(ts.Prereqs))
-			copy(sortedOld, ts.Prereqs)
-			sort.Strings(sortedOld)
-			if !stringSliceEqual(sortedPrereqs, sortedOld) {
-				reasons = append(reasons, "prerequisite set has changed")
-			}
-
-			for _, p := range prereqs {
-				h, err := s.inputHash(p, cache)
-				if err != nil {
-					reasons = append(reasons, fmt.Sprintf("cannot hash prerequisite %q: %v", p, err))
-					continue
+		// File mode. A [once] task produces no file, so its record alone
+		// stands for it. A file target must exist and hold what the
+		// build wrote: one changed outside the build is rebuilt (🎯T2.1).
+		// A target with no recorded hash (a directory, or a record from
+		// before outputs were hashed) is checked for existence only.
+		if !once {
+			if _, err := os.Stat(target); os.IsNotExist(err) {
+				if stale("%s: target file does not exist", target) {
+					return reasons
 				}
-				if ts.InputHashes[p] != h {
-					reasons = append(reasons, fmt.Sprintf("prerequisite %q has changed", p))
+			} else if ts.OutputHash != "" {
+				if h, err := cache.Hash(target); err != nil || h != ts.OutputHash {
+					if stale("%s: target was changed outside the build", target) {
+						return reasons
+					}
 				}
 			}
+		}
 
-			// Discovered prerequisites — vanished and changed are both
-			// staleness triggers (DESIGN.md §11).
-			for p, recordedHash := range ts.DiscoveredInputHashes {
-				h, err := cache.Hash(p)
-				if err != nil {
-					reasons = append(reasons, fmt.Sprintf("discovered prerequisite %q is gone", p))
-					continue
+		sortedPrereqs := slices.Sorted(slices.Values(prereqs))
+		sortedOld := slices.Sorted(slices.Values(ts.Prereqs))
+		if !stringSliceEqual(sortedPrereqs, sortedOld) {
+			if stale("prerequisite set has changed") {
+				return reasons
+			}
+		}
+
+		for _, p := range prereqs {
+			h, err := s.inputHash(p, cache)
+			if err != nil {
+				if stale("cannot hash prerequisite %q: %v", p, err) {
+					return reasons
 				}
-				if h != recordedHash {
-					reasons = append(reasons, fmt.Sprintf("discovered prerequisite %q has changed", p))
+				continue
+			}
+			if ts.InputHashes[p] != h {
+				if stale("prerequisite %q has changed", p) {
+					return reasons
+				}
+			}
+		}
+
+		// Discovered prerequisites (DESIGN.md §11). A discovered path
+		// that has vanished counts as "changed", never "missing input",
+		// and triggers a rebuild that records a fresh set without it.
+		for _, p := range slices.Sorted(maps.Keys(ts.DiscoveredInputHashes)) {
+			h, err := cache.Hash(p)
+			if err != nil {
+				if stale("discovered prerequisite %q is gone", p) {
+					return reasons
+				}
+				continue
+			}
+			if h != ts.DiscoveredInputHashes[p] {
+				if stale("discovered prerequisite %q has changed", p) {
+					return reasons
+				}
+			}
+		}
+
+		// Discovered outputs: missing or modified outside the build, as
+		// for the declared target.
+		for _, p := range slices.Sorted(maps.Keys(ts.DiscoveredOutputHashes)) {
+			h, err := cache.Hash(p)
+			if err != nil {
+				if stale("discovered output %q is gone", p) {
+					return reasons
+				}
+				continue
+			}
+			if h != ts.DiscoveredOutputHashes[p] {
+				if stale("discovered output %q was changed outside the build", p) {
+					return reasons
 				}
 			}
 		}
 	}
-
 	return reasons
 }
 

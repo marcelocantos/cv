@@ -567,4 +567,9 @@ func TestDaemonKeepsAJobsMetadata(t *testing.T) {
 	if j := jobs[0]; j.About != "via cvd" || j.Meta["target"] != "T19" || j.Origin.CodexThread != "codex-2" {
 		t.Errorf("job %s via cvd = %+v, want its -about, -meta and origin", id, j)
 	}
+	// Let the job finish writing under the test's directory before the
+	// directory is removed.
+	if err := m.cvWithSock(work, sock, "-wait", id).Run(); err != nil {
+		t.Errorf("cv -wait %s: %v", id, err)
+	}
 }

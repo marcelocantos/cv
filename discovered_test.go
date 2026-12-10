@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -498,17 +499,9 @@ gen.stamp [writes: manifest gen.manifest]: schema.idl
 
 	// Deleting a discovered output should force a rebuild.
 	os.Remove("gen/b.gen")
-	cache := NewHashCache()
-	if !state.IsStale([]string{"gen.stamp"}, []string{"schema.idl"}, "", "", false, cache) {
-		// recipe text would normally be needed for the recipe-hash check;
-		// pass empty since this is a focused check on discoveredOutputsStale.
-		// Actually empty recipe text != the recorded hash, so it'd be stale
-		// for the wrong reason. Use the recorded recipe text.
-	}
-	// Use the recorded recipe hash to isolate the dynamic-output check.
-	ts2 := state.GetTarget("gen.stamp")
-	if !discoveredOutputsStale(ts2, cache) {
-		t.Error("expected discoveredOutputsStale to be true after deleting an output")
+	reasons := state.WhyStale([]string{"gen.stamp"}, []string{"schema.idl"}, "", "", false, NewHashCache())
+	if !slices.Contains(reasons, `discovered output "gen/b.gen" is gone`) {
+		t.Errorf("reasons after deleting a discovered output = %q", reasons)
 	}
 }
 

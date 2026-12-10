@@ -747,6 +747,7 @@ func TestOrderOnlyNoRebuild(t *testing.T) {
 	cvfile := `
 out.txt: src.txt | order.txt
     cat $input > $target
+    echo ran >> runs.txt
 `
 	f, err := Parse(strings.NewReader(cvfile))
 	if err != nil {
@@ -767,9 +768,6 @@ out.txt: src.txt | order.txt
 	}
 	state.Save("")
 
-	// Overwrite out.txt with a sentinel so we can detect if recipe re-runs
-	os.WriteFile(filepath.Join(dir, "out.txt"), []byte("sentinel"), 0o644)
-
 	// Modify the order-only prereq
 	os.WriteFile(filepath.Join(dir, "order.txt"), []byte("order2-changed"), 0o644)
 
@@ -785,10 +783,10 @@ out.txt: src.txt | order.txt
 		t.Fatal(err)
 	}
 
-	// Sentinel should still be there — recipe didn't re-run
-	got, _ := os.ReadFile(filepath.Join(dir, "out.txt"))
-	if string(got) != "sentinel" {
-		t.Errorf("recipe should NOT have re-run, but out.txt = %q", string(got))
+	// The recipe ran once: the order-only change did not re-run it.
+	runs, _ := os.ReadFile(filepath.Join(dir, "runs.txt"))
+	if n := strings.Count(string(runs), "ran"); n != 1 {
+		t.Errorf("recipe ran %d times, want 1: an order-only change re-ran it", n)
 	}
 }
 
