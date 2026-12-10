@@ -12,8 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 )
 
 // buildCV builds the cv command, so a job runs as it does in use: it
@@ -116,10 +118,23 @@ func TestAWaiterStartsAJobWhoseLauncherDiedAfterClaimingIt(t *testing.T) {
 	if n := launchesOf(t, job.ID); n != 1 {
 		t.Fatalf("job %s launched %d times, want 1", job.ID, n)
 	}
+	// The job's process sends its notice as it exits, which can be just
+	// after the wait has seen the job end: give it a moment.
+	var got []JobNoticePayload
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		mu.Lock()
+		got = slices.Clone(notices)
+		mu.Unlock()
+		if len(got) > 0 || time.Now().After(deadline) {
+			break
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // a second notice would be a bug: let one show
 	mu.Lock()
-	defer mu.Unlock()
-	if len(notices) != 1 || notices[0].ExitCode != 7 || notices[0].JobID != job.ID {
-		t.Fatalf("notices = %+v, want one for job %s with exit 7", notices, job.ID)
+	got = slices.Clone(notices)
+	mu.Unlock()
+	if len(got) != 1 || got[0].ExitCode != 7 || got[0].JobID != job.ID {
+		t.Fatalf("notices = %+v, want one for job %s with exit 7", got, job.ID)
 	}
 }
 
