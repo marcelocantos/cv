@@ -259,3 +259,34 @@ out.txt: in.txt
 		t.Fatalf("out.txt = %q, want it restored", got)
 	}
 }
+
+// 🎯T2.8: the shipped binary, run with -C from another directory, builds
+// in that directory and saves its state there, so the next run is a no-op.
+func TestTheCLIBuildsInDashCAndSavesItsState(t *testing.T) {
+	dir := project(t, `
+out.txt: in.txt
+    echo built >> log.txt
+    cp $input $target
+`)
+	if err := os.WriteFile(filepath.Join(dir, "in.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := t.TempDir()
+	for range 2 {
+		if out, err := runCV(elsewhere, "-C", dir, "out.txt").CombinedOutput(); err != nil {
+			t.Fatalf("cv -C %s out.txt: %v\n%s", dir, err, out)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "out.txt")); err != nil || string(got) != "hello\n" {
+		t.Fatalf("out.txt = %q, %v; want it built in the -C directory", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".cv", "state.json")); err != nil {
+		t.Fatalf("no state saved in the -C directory: %v", err)
+	}
+	if n := logCount(t, dir, "built"); n != 1 {
+		t.Fatalf("out.txt built %d times in two runs, want 1: the first run's state was not kept", n)
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) > 1 {
+		t.Errorf("cv wrote into the directory it was started from: %v", entries)
+	}
+}

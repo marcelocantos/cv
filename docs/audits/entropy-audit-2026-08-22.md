@@ -267,6 +267,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Correctness / verification
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.8):** `cmd/cv` now has tests that run the built binary. `TestTheCLIBuildsInDashCAndSavesItsState` runs `cv -C dir out.txt` twice from another directory and asserts the artefact, `.cv/state.json`, and a single recipe run. It fails if `-C` is ignored or if `BuildState.Save` writes nothing. (Skipping only the final save in `main.go` is covered by the executor's per-recipe checkpoint, so the state is still saved.)
 - **Evidence:** `GOWORK=off go test -cover ./...` → `cmd/cv coverage: 0.0% of statements`; `cmd/cv [no test files]`. Library tests call `NewExecutor` / `BuildGraph` / `Parse` directly (`mustBuild` in `discovered_test.go:814-824`). No test executes `cmd/cv/main.go` (`run` at `cmd/cv/main.go:68`).
 - **Mechanism:** Flag wiring, `-C`, `--complete` silent failure, `--state` without opening the cvfile, config-suffix state files, and `state.Save` after a successful CLI build are untested on the shipped path. journeys.md: owner-visible product paths need a thin whole-product slice; this repo has none.
 - **Blast radius:** regressions in CLI argument parsing and diagnostic short-circuits will not fail `go test ./...`.
