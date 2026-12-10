@@ -856,7 +856,7 @@ func resumeInterruptedProcesses(exe string) ([]resumedJob, error) {
 			continue
 		}
 		cmd, leaseID, err := resumeJobProcess(exe, j.ID, true)
-		if errors.Is(err, errAttemptTaken) || errors.Is(err, errJobNotInterrupted) {
+		if errors.Is(err, errAttemptTaken) || errors.Is(err, errJobNotInterrupted) || errors.Is(err, errJobRunning) {
 			continue
 		}
 		if err != nil {
@@ -866,6 +866,9 @@ func resumeInterruptedProcesses(exe string) ([]resumedJob, error) {
 	}
 	return resumed, nil
 }
+
+// errJobRunning: a resume found the job still running.
+var errJobRunning = errors.New("job is still running")
 
 // errJobNotInterrupted: a resume of interrupted jobs found this one
 // running or finished by the time it looked again.
@@ -895,6 +898,11 @@ func resumeJobProcess(exe, id string, onlyInterrupted bool) (*exec.Cmd, int64, e
 	ledger.Close()
 	if err != nil {
 		return nil, 0, err
+	}
+	if st.State == JobRunning {
+		// Its lease may have lapsed in a stall, but its runner is alive
+		// (🎯T28): a second launch would collide with it (🎯T30).
+		return nil, 0, errJobRunning
 	}
 	if onlyInterrupted && st.State != JobInterrupted {
 		return nil, 0, errJobNotInterrupted

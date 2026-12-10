@@ -5,6 +5,7 @@ package cv
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -206,5 +207,40 @@ func TestAStalledJobWithALiveWorkerIsRunning(t *testing.T) {
 	}
 	if st, err := readJobStatusWithLedger(l, dir); err != nil || st.State != JobInterrupted {
 		t.Fatalf("job whose worker is gone: state %v, %v; want interrupted", st.State, err)
+	}
+}
+
+// 🎯T30: resuming a job whose lease lapsed while its runner lives is
+// refused, rather than starting a second attempt that collides with it.
+func TestResumingAStalledJobWithALiveRunnerIsRefused(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("CV_STATE_HOME", state)
+	dir := filepath.Join(state, "jobs", "1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONFile(filepath.Join(dir, "job.json"), &Job{ID: "1", Args: []string{"build"}}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenLedger("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	lease, err := l.ClaimImmediate(&LeaseRequest{Pool: jobPool("1"), Owner: "test", JobID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetProcess(lease, os.Getpid(), os.Getpid(), filepath.Base(os.Args[0])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.db.Exec(`UPDATE lease SET expires_up_ms = 0 WHERE id = ?`, lease); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resumeJobProcess("/nonexistent/cv", "1", false); !errors.Is(err, errJobRunning) {
+		t.Fatalf("resume of a stalled job with a live runner: %v, want errJobRunning", err)
+	}
+	if n, err := l.Launches(jobPool("1")); err != nil || n != 1 {
+		t.Fatalf("launches = %d, %v; want the one original launch", n, err)
 	}
 }
