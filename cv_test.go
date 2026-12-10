@@ -968,7 +968,7 @@ func TestPatternDiscovery(t *testing.T) {
 	os.Chdir(dir)
 	defer os.Chdir(oldDir)
 
-	// Create two subdirectories with mkfiles
+	// Create two subdirectories with cvfiles
 	for _, sub := range []string{"lib", "app"} {
 		os.MkdirAll(filepath.Join(dir, sub), 0o755)
 		os.WriteFile(filepath.Join(dir, sub, "cvfile"), []byte(fmt.Sprintf(`

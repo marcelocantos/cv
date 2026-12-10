@@ -277,6 +277,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Build / release / operations
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.9):** `.mk/state.json` is no longer tracked, `.gitignore` ignores `.mk/`, the test is `TestEndToEndStdCAnnotation` and the comment says cvfiles. `git ls-files '.mk/*'` is empty.
 - **Evidence:**
   - `git ls-files` includes `.mk/state.json` (empty `{"targets": {}}` at HEAD)
   - Working tree at audit start: ` D .mk/state.json` (user-owned; not staged here)

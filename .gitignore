@@ -1,5 +1,6 @@
 /cv
 .cv/
+.mk/
 
 # IDE / editor
 .vscode/

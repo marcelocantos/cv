@@ -761,7 +761,7 @@ main.o [deps: gcc]: main.c
 	}
 }
 
-func TestEndToEndStdCMkAnnotation(t *testing.T) {
+func TestEndToEndStdCAnnotation(t *testing.T) {
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("cc not available")
 	}
