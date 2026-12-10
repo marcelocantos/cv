@@ -578,20 +578,33 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 		return nil
 	}
 
-	// Determine output mode: serial streams directly, parallel buffers
+	// Determine output mode. Serial streams directly. Parallel output in a
+	// detached job streams too, each line prefixed with its target, so
+	// cv -log and -follow show a running node's output (🎯T4.6); at a
+	// terminal, parallel output is buffered and flushed whole when the
+	// recipe ends, so recipes' lines do not interleave.
 	serial := e.sem != nil && cap(e.sem) == 1
+	live := !serial && currentJobID != ""
 	var stdout, stderr io.Writer
 	var outBuf, errBuf bytes.Buffer
+	var outLines, errLines *prefixedLines
 
-	if serial {
-		// Serial mode: stream banner and output directly
+	switch {
+	case serial:
 		e.outputMu.Lock()
 		fmt.Fprint(os.Stderr, banner.String())
 		e.outputMu.Unlock()
 		stdout = os.Stdout
 		stderr = os.Stderr
-	} else {
-		// Parallel mode: buffer output, flush atomically on completion
+	case live:
+		e.outputMu.Lock()
+		fmt.Fprint(os.Stderr, banner.String())
+		e.outputMu.Unlock()
+		prefix := "[" + rule.target + "] "
+		outLines = &prefixedLines{prefix: prefix, dst: os.Stdout, mu: &e.outputMu}
+		errLines = &prefixedLines{prefix: prefix, dst: os.Stderr, mu: &e.outputMu}
+		stdout, stderr = outLines, errLines
+	default:
 		stdout = &outBuf
 		stderr = &errBuf
 	}
@@ -617,7 +630,10 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 		err = cmd.Run()
 	}
 
-	if !serial {
+	if live {
+		outLines.Flush()
+		errLines.Flush()
+	} else if !serial {
 		// Flush buffered output atomically
 		e.outputMu.Lock()
 		fmt.Fprint(os.Stderr, banner.String())
@@ -1042,4 +1058,41 @@ func (e *Executor) recipeLines(rule *resolvedRule) []recipeLine {
 		lines = append(lines, recipeLine{text: expanded, silent: silent})
 	}
 	return lines
+}
+
+// prefixedLines writes each complete line it is given to dst at once,
+// prefixed, holding mu so lines from parallel recipes never split each
+// other. A partial line waits for its newline, or for Flush.
+type prefixedLines struct {
+	prefix string
+	dst    io.Writer
+	mu     *sync.Mutex
+	buf    []byte
+}
+
+func (w *prefixedLines) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		w.emit(w.buf[:i+1])
+		w.buf = w.buf[i+1:]
+	}
+}
+
+// Flush writes a final line that had no newline.
+func (w *prefixedLines) Flush() {
+	if len(w.buf) > 0 {
+		w.emit(append(w.buf, '\n'))
+		w.buf = nil
+	}
+}
+
+func (w *prefixedLines) emit(line []byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, _ = io.WriteString(w.dst, w.prefix)
+	_, _ = w.dst.Write(line)
 }

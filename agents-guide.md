@@ -563,9 +563,10 @@ cvd resumes interrupted jobs when it starts, so after a reboot its
 LaunchAgent (or systemd user unit) brings them back without anyone
 running `cv --resume`. A resumed job re-runs the same command. Rules that already finished are
 skipped by the build database, so mark side-effecting steps `[once]` or
-they run again. Use `-j 1` if you want `--follow` to show a recipe's
-output while it runs; with parallel jobs, output appears when each
-recipe ends.
+they run again. A job's log shows each recipe's output as it runs: with
+parallel recipes, each line is prefixed with its target (`[test] ok …`),
+so `--follow` and `--log` show a node that is still running. (At a
+terminal, parallel output is shown whole when each recipe ends.)
 
 ### Job page
 

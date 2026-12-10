@@ -573,3 +573,47 @@ func TestDaemonKeepsAJobsMetadata(t *testing.T) {
 		t.Errorf("cv -wait %s: %v", id, err)
 	}
 }
+
+// 🎯T4.6: with parallel recipes, a detached job's log shows a running
+// node's output before the node finishes, each line marked with its target.
+func TestARunningNodesOutputIsInTheLogUnderParallelExecution(t *testing.T) {
+	m := newMachine(t)
+	dir := m.project(`
+!all: slow quick
+
+!slow:
+    echo early-slow
+    while [ ! -e SHARED/go ]; do sleep 0.05; done
+    echo late-slow
+
+!quick:
+    echo quick-done
+`)
+	out, err := m.cv(dir, "-d", "-j", "2", "all").Output()
+	if err != nil {
+		t.Fatalf("cv -d -j 2 all: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+	t.Cleanup(func() { m.cv(dir, "-cancel", id).Run() })
+
+	logText := func() string {
+		out, _ := m.cv(dir, "-log", id).Output()
+		return string(out)
+	}
+	waitFor(t, "the running node's first line in the log", func() bool {
+		return strings.Contains(logText(), "[slow] early-slow\n")
+	})
+	if strings.Contains(logText(), "late-slow") {
+		t.Fatal("the slow node finished before it was told to")
+	}
+	m.touch("go")
+	if err := m.cv(dir, "-wait", id).Run(); err != nil {
+		t.Fatalf("cv -wait %s: %v\n%s", id, err, logText())
+	}
+	final := logText()
+	for _, want := range []string{"[slow] late-slow\n", "[quick] quick-done\n"} {
+		if !strings.Contains(final, want) {
+			t.Errorf("log lacks %q:\n%s", want, final)
+		}
+	}
+}
