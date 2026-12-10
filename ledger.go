@@ -1272,7 +1272,19 @@ func (h *Lease) keep(expires time.Duration) {
 		case <-due.C:
 			held, next, err := h.ledger.Renew(h.id, expires)
 			if (err != nil || !held) && h.size > 0 {
-				held, next, err = h.ledger.Reclaim(h.id, h.size)
+				// A ledger too busy to answer has not taken the slot:
+				// keep trying to reclaim it until it answers (🎯T28).
+				for {
+					held, next, err = h.ledger.Reclaim(h.id, h.size)
+					if !isBusy(err) {
+						break
+					}
+					select {
+					case <-h.stop:
+						return
+					case <-time.After(h.ledger.jittered(leaseRenewAfter)):
+					}
+				}
 			}
 			if err != nil || !held {
 				close(h.lost)

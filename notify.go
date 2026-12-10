@@ -307,8 +307,9 @@ func (l *Ledger) deliverClaimedNotice(p *pendingNotice) {
 		_ = l.releaseNoticeClaim(p.jobID, err.Error())
 		return
 	}
-	if st.State == JobRunning {
-		// Resumed between claim and read; release the claim so it waits.
+	if !waitIsOver(l, p.jobID, st) {
+		// Resumed between claim and read, or its lease lapsed in a stall
+		// while its worker lives on (🎯T28): release the claim so it waits.
 		_ = l.releaseNoticeClaim(p.jobID, "")
 		return
 	}

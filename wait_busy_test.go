@@ -124,3 +124,87 @@ func TestAWaitDoesNotEndWhileTheWorkerLives(t *testing.T) {
 		t.Fatal("a wait did not end on 'interrupted' once the worker was gone")
 	}
 }
+
+// 🎯T28: a job whose lease lapsed in a stall while its worker lives on is
+// not notified as interrupted; once the worker is gone, it is.
+func TestAStalledJobIsNotNotifiedAsInterrupted(t *testing.T) {
+	t3, record := fakeT3(t, 0, 0)
+	state := t.TempDir()
+	t.Setenv("CV_STATE_HOME", state)
+	dir := filepath.Join(state, "jobs", "1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONFile(filepath.Join(dir, "job.json"), &Job{ID: "1", Args: []string{"build"}}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenLedger("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	lease, err := l.ClaimImmediate(&LeaseRequest{Pool: jobPool("1"), Owner: "test", JobID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The worker is this test process, named by a token in its command line.
+	if err := l.SetProcess(lease, os.Getpid(), os.Getpid(), filepath.Base(os.Args[0])); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.RegisterJobNotice("1", lease, &NotifySpec{Kind: NotifyT3, Target: "thread-1", CLIPath: t3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.db.Exec(`UPDATE lease SET expires_up_ms = 0 WHERE id = ?`, lease); err != nil {
+		t.Fatal(err)
+	}
+	l.SweepJobNotices()
+	if n := sends(t, record); n != 0 {
+		t.Fatalf("a stalled job with a live worker was notified %d times", n)
+	}
+	if _, err := l.db.Exec(`UPDATE lease SET token = 'not-in-any-process' WHERE id = ?`, lease); err != nil {
+		t.Fatal(err)
+	}
+	l.SweepJobNotices()
+	if n := sends(t, record); n != 1 {
+		t.Fatalf("an interrupted job whose worker is gone was notified %d times, want 1", n)
+	}
+}
+
+// 🎯T28: the status of a job whose lease lapsed while its worker lives is
+// running, so nothing (a resume above all) treats it as interrupted.
+func TestAStalledJobWithALiveWorkerIsRunning(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("CV_STATE_HOME", state)
+	dir := filepath.Join(state, "jobs", "1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONFile(filepath.Join(dir, "job.json"), &Job{ID: "1", Args: []string{"build"}}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenLedger("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	lease, err := l.ClaimImmediate(&LeaseRequest{Pool: jobPool("1"), Owner: "test", JobID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetProcess(lease, os.Getpid(), os.Getpid(), filepath.Base(os.Args[0])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.db.Exec(`UPDATE lease SET expires_up_ms = 0 WHERE id = ?`, lease); err != nil {
+		t.Fatal(err)
+	}
+	st, err := readJobStatusWithLedger(l, dir)
+	if err != nil || st.State != JobRunning {
+		t.Fatalf("stalled job with a live worker: state %v, %v; want running", st.State, err)
+	}
+	if _, err := l.db.Exec(`UPDATE lease SET token = 'not-in-any-process' WHERE id = ?`, lease); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := readJobStatusWithLedger(l, dir); err != nil || st.State != JobInterrupted {
+		t.Fatalf("job whose worker is gone: state %v, %v; want interrupted", st.State, err)
+	}
+}

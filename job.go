@@ -571,6 +571,12 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 		} else {
 			st.State = JobFailed
 		}
+	case jobWorkerAlive(ledger, st.ID):
+		// Its lease lapsed while a loaded machine stalled it, but its
+		// worker lives on and will reclaim the lease (🎯T28). Calling it
+		// interrupted would notify too early and let a resume launch a
+		// second copy.
+		st.State = JobRunning
 	default:
 		st.State = JobInterrupted
 	}
