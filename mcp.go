@@ -144,6 +144,7 @@ type jobOutput struct {
 	Log      mcpLog       `json:"log" jsonschema:"the end of the job's log"`
 	LogPath  string       `json:"log_path"`
 	Recovers []string     `json:"recovers,omitempty" jsonschema:"earlier jobs, failed, interrupted or cancelled, that this job's success recovered"`
+	Priority string       `json:"priority,omitempty" jsonschema:"the running job's CPU priority, noting when it is below a foreground run's (a throttled cvd)"`
 }
 
 // jobRef is a job id given as a string ("47") or a number (47). Ids are
@@ -399,7 +400,7 @@ func inspectMCPJob(ctx context.Context, in *jobInput, t3 *t3Resolver) (jobOutput
 	}
 	st := all[i]
 	recoveredBy := recoveries(all)
-	out := jobOutput{Job: toMCPJob(st, recoveredBy[st.ID]), History: []mcpAttempt{}}
+	out := jobOutput{Job: toMCPJob(st, recoveredBy[st.ID]), History: []mcpAttempt{}, Priority: JobPriority(st)}
 	for _, other := range all {
 		if recoveredBy[other.ID] == st.ID {
 			out.Recovers = append(out.Recovers, other.ID)

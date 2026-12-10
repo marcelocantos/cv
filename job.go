@@ -450,6 +450,7 @@ func EnterJob() (finish func(exitCode int)) {
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID
+	warnIfThrottled()
 	// Recipes see which job they run in, and a job one of them submits
 	// records it as its parent (JobOrigin.ParentJob).
 	os.Setenv(JobIDEnv, jobID)

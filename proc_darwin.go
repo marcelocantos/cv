@@ -7,6 +7,9 @@ package cv
 
 import (
 	"bytes"
+	"os/exec"
+	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -35,4 +38,20 @@ func pgidMembers(pgid int) ([]int, error) {
 		}
 	}
 	return pids, nil
+}
+
+// foregroundPriority is the scheduling priority macOS gives a process
+// started from an interactive shell (`ps -o pri`).
+const foregroundPriority = 31
+
+// processPriority returns pid's scheduling priority as `ps -o pri` shows
+// it. A launchd agent without ProcessType Interactive, and everything it
+// starts, runs lower (🎯T31).
+func processPriority(pid int) (int, bool) {
+	out, err := exec.Command("ps", "-o", "pri=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0, false
+	}
+	pri, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	return pri, err == nil
 }

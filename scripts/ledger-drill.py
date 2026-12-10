@@ -22,7 +22,7 @@ Each fault is tagged with the property it breaks:
   P10 a higher-priority waiter preempts a [preempt: kill] holder
   P11 a submitted job is launched exactly once, even if its launcher dies
 
-Usage: ledger-drill.py <repository root>
+Usage: ledger-drill.py <repository root> [property ...]
 Exit status: 0 if every fault was caught, 1 if one was missed, 2 if a
 fault no longer applies to the source (the drill needs updating).
 """
@@ -107,6 +107,12 @@ FAULTS = [
   [("job.go", "if attempt == 1 && readJSONFile(notifyPath, &notify) == nil {", "if attempt == -1 && readJSONFile(notifyPath, &notify) == nil {")], [LAUNCH]),
 ]
 
+# Optional property names after the root (`ledger-drill.py . P6 P7`) run
+# only those properties' faults.
+only = set(sys.argv[2:])
+if only:
+    FAULTS = [f for f in FAULTS if f[0] in only]
+
 originals = {}
 for _, _, edits, _ in FAULTS:
     for rel, _, _ in edits:
@@ -132,6 +138,12 @@ try:
         for cmd in cmds:
             p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True)
             out = p.stdout + p.stderr
+            # Another process clearing the shared Go build cache mid-build
+            # breaks the build for a reason that has nothing to do with the
+            # fault: build once more.
+            if "go-build" in out and "no such file or directory" in out and "[build failed]" in out:
+                p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True)
+                out = p.stdout + p.stderr
             if "[build failed]" in out or "cannot use" in out:
                 build_broken = True; print(out[-800:])
             # A suite that runs out of time panics without --- FAIL lines;

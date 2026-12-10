@@ -927,6 +927,7 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 	}
 	field("dir", j.Dir)
 	field("args", strings.Join(j.Args, " "))
+	field("priority", cv.JobPriority(j))
 	if pools := formatJobPools(j.Leases); pools != "-" {
 		field("pools", pools)
 	}

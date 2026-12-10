@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -242,5 +243,23 @@ func TestResumingAStalledJobWithALiveRunnerIsRefused(t *testing.T) {
 	}
 	if n, err := l.Launches(jobPool("1")); err != nil || n != 1 {
 		t.Fatalf("launches = %d, %v; want the one original launch", n, err)
+	}
+}
+
+// 🎯T31: a priority below a foreground run's is called out, with what to
+// do about it; a normal one is not.
+func TestAThrottledPriorityIsNamed(t *testing.T) {
+	if foregroundPriority == 0 {
+		t.Skip("this platform does not report priority")
+	}
+	if note := throttleNote(foregroundPriority); note != "" {
+		t.Fatalf("foreground priority noted as %q", note)
+	}
+	note := throttleNote(20)
+	if !strings.Contains(note, "20") || !strings.Contains(note, "ProcessType Interactive") {
+		t.Fatalf("priority 20 noted as %q, want the priority and the fix", note)
+	}
+	if pri, ok := processPriority(os.Getpid()); !ok || pri <= 0 {
+		t.Fatalf("processPriority(self) = %d, %v", pri, ok)
 	}
 }
