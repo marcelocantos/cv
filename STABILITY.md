@@ -235,7 +235,7 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
 
 `output_hash` is checked: a target edited outside the build is rebuilt.
 `run_stamp` identifies a run of a `[once]` task; `discovered_outputs*` are set
-only for rules with `[writes: …]`; `scan_*` only for rules with `[scan: …]`. These seven fields are omitted when empty.
+only for rules with `[writes: …]`; `scan_*` only for rules with `[scan: …]`. Empty fields are omitted.
 
 Config-specific state: `.cv/state-<config1>-<config2>.json`.
 Per-target depfiles emitted by `[deps: …]` rules: `.cv/deps/[<config>/]<target>.d`
