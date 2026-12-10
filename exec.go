@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -112,6 +113,16 @@ func NewExecutor(graph *Graph, state *BuildState, vars *Vars, args *ExecutorArgs
 // Build builds the given target and all its dependencies.
 // Safe to call concurrently from multiple goroutines.
 func (e *Executor) Build(target string) error {
+	return e.build(target, nil)
+}
+
+// build builds target on behalf of the chain of rules in path, the
+// targets whose builds are waiting on this one. A target already on that
+// chain is a dependency cycle: waiting for it would wait for ever (🎯T2.3).
+func (e *Executor) build(target string, path []string) error {
+	if slices.Contains(path, target) {
+		return fmt.Errorf("dependency cycle: %s -> %s", strings.Join(path, " -> "), target)
+	}
 	e.mu.Lock()
 	if res, ok := e.building[target]; ok {
 		e.mu.Unlock()
@@ -133,13 +144,19 @@ func (e *Executor) Build(target string) error {
 	}
 	e.mu.Unlock()
 
-	err = e.doBuild(target, rule)
+	chain := append(slices.Clip(path), target)
+	for _, t := range rule.targets {
+		if t != target {
+			chain = append(chain, t)
+		}
+	}
+	err = e.doBuild(target, rule, chain)
 	res.err = err
 	close(res.done)
 	return err
 }
 
-func (e *Executor) doBuild(target string, rule *resolvedRule) error {
+func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) error {
 	// Build all prerequisites concurrently
 	allPrereqs := make([]string, 0, len(rule.prereqs)+len(rule.orderOnlyPrereqs))
 	allPrereqs = append(allPrereqs, rule.prereqs...)
@@ -151,7 +168,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		wg.Add(1)
 		go func(idx int, prereq string) {
 			defer wg.Done()
-			errs[idx] = e.Build(prereq)
+			errs[idx] = e.build(prereq, path)
 		}(i, p)
 	}
 	wg.Wait()
@@ -187,7 +204,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule) error {
 		// recipe runs. Leaf paths need no build.
 		for _, p := range scanDiscovered {
 			if e.graph != nil && e.graph.HasRuleFor(p) {
-				if berr := e.Build(p); berr != nil {
+				if berr := e.build(p, path); berr != nil {
 					return fmt.Errorf("scan-discovered %q for %q: %w", p, rule.target, berr)
 				}
 			}

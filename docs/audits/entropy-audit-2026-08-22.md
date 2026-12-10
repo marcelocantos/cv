@@ -171,6 +171,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P1
 - **Dimensions:** Correctness / verification
 - **Status:** observed fact (mechanism); hang not reproduced in this run (would not terminate)
+- **Closed (2026-12-10, 🎯T2.3):** `Executor.build` carries the chain of targets waiting on it, and a target already on that chain fails with `dependency cycle: a -> b -> a` instead of waiting. `TestADependencyCycleIsAnError` (oracle: the error string) and `TestADiamondIsNotACycle` cover it.
 - **Evidence:**
   - `Executor.Build` (`exec.go:91-97`): if `target` is already in `building`, wait on `res.done`
   - `doBuild` (`exec.go:119-134`) waits on all prereqs via recursive `Build`
