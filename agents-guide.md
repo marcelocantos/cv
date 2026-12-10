@@ -777,7 +777,7 @@ $builddir/app: $builddir/main.o $builddir/lib.o
 
 ```
 cv test:debug+asan     # compose configs
-cv bench:release -j0   # all cores
+cv bench:release -j0   # no limit on parallel recipes
 ```
 
 ## Key differences from Make

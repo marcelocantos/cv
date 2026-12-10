@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -288,5 +290,45 @@ out.txt: in.txt
 	}
 	if entries, _ := os.ReadDir(elsewhere); len(entries) > 1 {
 		t.Errorf("cv wrote into the directory it was started from: %v", entries)
+	}
+}
+
+// 🎯T2.6: the bash and zsh completions offer exactly cv's flags, apart
+// from the internal -complete.
+func TestCompletionsOfferEveryFlag(t *testing.T) {
+	help, _ := exec.Command(cvBin, "-help").CombinedOutput()
+	var flags []string
+	for _, m := range regexp.MustCompile(`(?m)^  -([A-Za-z][A-Za-z-]*)`).FindAllStringSubmatch(string(help), -1) {
+		if m[1] != "complete" {
+			flags = append(flags, m[1])
+		}
+	}
+	slices.Sort(flags)
+	if len(flags) < 20 {
+		t.Fatalf("read only %d flags from cv -help:\n%s", len(flags), help)
+	}
+	for file, pattern := range map[string]string{
+		"cv.bash": `(?:^|\s)--?([A-Za-z][A-Za-z-]*)`,
+		"cv.zsh":  `(?:'|\{|,|\*)--?([A-Za-z][A-Za-z-]*)`,
+	} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "completions", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		if file == "cv.bash" {
+			start := strings.Index(text, `compgen -W "`)
+			end := strings.Index(text[start:], `" --`)
+			text = text[start+len(`compgen -W "`) : start+end]
+		}
+		var offered []string
+		for _, m := range regexp.MustCompile(pattern).FindAllStringSubmatch(text, -1) {
+			offered = append(offered, m[1])
+		}
+		slices.Sort(offered)
+		offered = slices.Compact(offered)
+		if !slices.Equal(offered, flags) {
+			t.Errorf("%s offers %v\ncv has %v", file, offered, flags)
+		}
 	}
 }

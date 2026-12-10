@@ -223,6 +223,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Change amplification; Documentation / governance
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.6):** both completion files now offer every flag `cv -help` lists except `-complete` (they had also missed `-label`, `-about`, `-meta`, `-mcp` and the `-observe` family), and `TestCompletionsOfferEveryFlag` in `cmd/cv` asserts it against the built binary. DESIGN.md, README.md and agents-guide.md now give `-j 0` as no limit (the default `-1` is the CPU count), matching `ExecutorArgs`.
 - **Evidence:** authoritative flags are `cmd/cv/main.go:20-34`: `-C -f -v -B -n -j --why --graph --state --verify --complete --help-agent --version`.
 
   | Source | Missing vs main.go | Wrong |

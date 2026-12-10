@@ -763,7 +763,7 @@ for the full rationale, prior art, and non-goals.
 
 ```
 $ cv -j8 test
-$ cv -j0 test          # number of CPUs
+$ cv -j0 test          # no limit (the default, -j -1, is the number of CPUs)
 ```
 
 cv builds independent targets concurrently. The dependency graph
@@ -965,7 +965,7 @@ cv [flags] [target...] [var=value...]
 | Flag | Meaning |
 |------|---------|
 | `-f FILE` | Read FILE instead of `cvfile` |
-| `-j N` | Parallel jobs (0 = number of CPUs) |
+| `-j N` | Parallel jobs (-1, the default, = number of CPUs; 0 = no limit) |
 | `-v` | Verbose — print recipe commands |
 | `-n` | Dry run — print what would be built |
 | `-B` | Unconditional rebuild (ignore build database) |

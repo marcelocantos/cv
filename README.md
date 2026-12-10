@@ -152,7 +152,7 @@ $ cv test:debug+asan     # compose configs
 ### Parallel builds
 
 ```
-$ cv -j0 test            # all available cores
+$ cv -j0 test            # no limit on parallel recipes
 $ cv -j8 test            # 8 jobs
 ```
 
