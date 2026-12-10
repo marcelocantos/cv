@@ -152,6 +152,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P1
 - **Dimensions:** Correctness / verification; Architecture topology; Change amplification
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.2):** the scan now runs after the staleness check and never under `-n`. A scanned rule's recorded discovered prerequisites are built before that check, so a regenerated header still makes it stale. `TestScanSkippedOnDryRun` and `TestScanSkippedWhenUpToDate` (both fail on the old placement) cover it. DESIGN.md §11 now describes the scan as part of its rule; promoting it to its own recorded node remains the spec's follow-up.
 - **Evidence:**
   - DESIGN.md:712: "`[scan: <cmd>]` — Separate cheap node producing schedulable edges before the recipe"
   - DESIGN.md:632-635: "A scan node is a first-class graph node: it has its own deps … and is scheduled like any other target"

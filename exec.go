@@ -188,24 +188,17 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		return nil
 	}
 
-	// Scan pre-pass (DESIGN.md §11.4): if this rule declares a [scan: …]
-	// cheap analysis command, run it and build any in-graph paths it
-	// discovers before checking staleness or running the heavy recipe.
-	// Discovered paths are folded into the soft-edge set so they also
-	// invalidate on the next run.
-	var scanDiscovered []string
-	if !rule.isTask && rule.scan != "" {
-		var serr error
-		scanDiscovered, serr = e.runScan(rule)
-		if serr != nil {
-			return fmt.Errorf("scan for %q: %w", rule.target, serr)
-		}
-		// Build any in-graph paths the scan discovered, before the heavy
-		// recipe runs. Leaf paths need no build.
-		for _, p := range scanDiscovered {
-			if e.graph != nil && e.graph.HasRuleFor(p) {
-				if berr := e.build(p, path); berr != nil {
-					return fmt.Errorf("scan-discovered %q for %q: %w", p, rule.target, berr)
+	// A scanned rule's discovered prerequisites from its last run are
+	// built first, so a generated header it read is current before the
+	// staleness check hashes it. The scan itself runs only once the rule
+	// is known to be stale (🎯T2.2).
+	if !rule.isTask && rule.scan != "" && e.graph != nil {
+		if ts := e.state.GetTarget(rule.target); ts != nil {
+			for _, p := range ts.DiscoveredPrereqs {
+				if e.graph.HasRuleFor(p) {
+					if berr := e.build(p, path); berr != nil {
+						return fmt.Errorf("discovered %q for %q: %w", p, rule.target, berr)
+					}
 				}
 			}
 		}
@@ -225,6 +218,29 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 			e.logf("%s%s\n", stepPrefix, gateStepText(rule.target, e.expandRuleText(rule, rule.gate)))
 		}
 		return nil
+	}
+
+	// Scan pre-pass (DESIGN.md §11.4): a stale rule that declares a
+	// [scan: …] cheap analysis command runs it and builds any in-graph
+	// paths it discovers before the heavy recipe. Discovered paths are
+	// folded into the soft-edge set so they also invalidate on the next
+	// run. A dry run prints the recipe without scanning.
+	var scanDiscovered []string
+	if !rule.isTask && rule.scan != "" && !e.dryRun {
+		var serr error
+		scanDiscovered, serr = e.runScan(rule)
+		if serr != nil {
+			return fmt.Errorf("scan for %q: %w", rule.target, serr)
+		}
+		// Build any in-graph paths the scan discovered, before the heavy
+		// recipe runs. Leaf paths need no build.
+		for _, p := range scanDiscovered {
+			if e.graph != nil && e.graph.HasRuleFor(p) {
+				if berr := e.build(p, path); berr != nil {
+					return fmt.Errorf("scan-discovered %q for %q: %w", p, rule.target, berr)
+				}
+			}
+		}
 	}
 
 	// A gated rule waits here, before it asks for any pool or capacity,

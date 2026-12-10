@@ -658,11 +658,15 @@ build/{name}.o [scan: cc -M $cflags $input]: src/{name}.c
     $cc $cflags -c $input -o $target
 ```
 
-A scan node is a first-class graph node: it has its own deps (including
-any generated headers it scans through, which forces the correct
-interleaving for free) and is scheduled like any other target.
-"Two-phase" *emerges* wherever a scan node exists rather than being a
-second execution mode.
+The scan runs as part of its rule, after the staleness check: an
+up-to-date rule is not scanned, and `-n` never scans. The rule's
+discovered prerequisites from its last run, generated headers included,
+are built before that check, so a changed generator still reaches the
+rule. When the rule is stale, the scan runs and any in-graph paths it
+finds are built before the heavy recipe, which forces the correct
+interleaving. "Two-phase" *emerges* wherever a scan exists rather than
+being a second execution mode. (The scan is not yet a graph node of its
+own with a recorded result; a stale rule rescans.)
 
 ### Record-and-reuse is the spine
 
@@ -738,7 +742,7 @@ can pre-stage it. Optional.
 |---|---|
 | `[deps: gcc\|makefile\|msvc\|json\|lines]` | Recipe emits a depfile at `$depfile`; folded post-run |
 | `[deps: trace]` | cv observes the recipe's read-set |
-| `[scan: <cmd>]` | Separate cheap node producing schedulable edges before the recipe |
+| `[scan: <cmd>]` | Cheap pre-pass run when the rule is stale, producing schedulable edges before the recipe |
 | `[scan-format: <fmt>]` | Format of `[scan]` output (default `gcc`) |
 | `[writes: manifest <path>]` | Recipe emits a list of its outputs |
 | `[writes: trace]` | cv observes the recipe's write-set |
