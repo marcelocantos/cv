@@ -111,7 +111,7 @@ Key behaviors:
 
 | Prefix | Effect |
 |--------|--------|
-| `@` | Silent (don't echo) |
+| `@` | Silent: runs, but `-v` and `-n` do not echo it |
 | `-` | Ignore errors |
 
 ### Multi-output rules

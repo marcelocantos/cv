@@ -550,7 +550,7 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 	var banner strings.Builder
 	fmt.Fprintf(&banner, "cv: building %q\n", rule.target)
 	if e.verbose || e.dryRun {
-		for _, line := range strings.Split(recipeText, "\n") {
+		for _, line := range e.echoedRecipe(rule) {
 			fmt.Fprintf(&banner, "  %s\n", line)
 		}
 	}
@@ -944,6 +944,34 @@ func (e *Executor) expandFingerprint(rule *resolvedRule) string {
 }
 
 func (e *Executor) expandRecipe(rule *resolvedRule) string {
+	lines := e.recipeLines(rule)
+	text := make([]string, len(lines))
+	for i, l := range lines {
+		text[i] = l.text
+	}
+	return strings.Join(text, "\n")
+}
+
+// echoedRecipe is the recipe as -v and -n show it: lines prefixed @ are
+// run but not shown (🎯T2.10).
+func (e *Executor) echoedRecipe(rule *resolvedRule) []string {
+	var shown []string
+	for _, l := range e.recipeLines(rule) {
+		if !l.silent {
+			shown = append(shown, strings.Split(l.text, "\n")...)
+		}
+	}
+	return shown
+}
+
+// A recipeLine is one expanded line of a recipe, with its @ and -
+// prefixes applied: - becomes `|| true`, @ keeps it out of the echo.
+type recipeLine struct {
+	text   string
+	silent bool
+}
+
+func (e *Executor) recipeLines(rule *resolvedRule) []recipeLine {
 	vars := e.vars.Clone()
 	vars.Set("target", rule.target)
 	if len(rule.prereqs) > 0 {
@@ -978,13 +1006,15 @@ func (e *Executor) expandRecipe(rule *resolvedRule) string {
 	}
 	vars.Set("changed", strings.Join(changed, " "))
 
-	var lines []string
+	var lines []recipeLine
 	for _, line := range rule.recipe {
-		ignoreErr := false
+		ignoreErr, silent := false, false
 		l := line
 		for len(l) > 0 && (l[0] == '@' || l[0] == '-') {
 			if l[0] == '-' {
 				ignoreErr = true
+			} else {
+				silent = true
 			}
 			l = l[1:]
 		}
@@ -993,8 +1023,7 @@ func (e *Executor) expandRecipe(rule *resolvedRule) string {
 		if ignoreErr {
 			expanded += " || true"
 		}
-		lines = append(lines, expanded)
+		lines = append(lines, recipeLine{text: expanded, silent: silent})
 	}
-
-	return strings.Join(lines, "\n")
+	return lines
 }

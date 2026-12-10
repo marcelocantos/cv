@@ -297,6 +297,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Local code quality; Documentation / governance
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.10):** implemented as documented. `recipeLines` marks an `@`-prefixed line silent; `-v` and `-n` echo only the other lines, and the line still runs. `TestAnAtLineRunsButIsNotEchoed` covers it.
 - **Evidence:** DESIGN.md:103, agents-guide.md:114, STABILITY.md:83 mark `@` as **Stable** "Silent — don't echo this line". `expandRecipe` (`exec.go:649-654`) strips `@` and only acts on `-` (`|| true`). Echoing is a whole-recipe banner under `-v` / `-n` (`exec.go:250-257`), with no per-line filter.
 - **Mechanism:** Authors following Make habits or DESIGN.md will believe `@` hides a line. It never does. STABILITY calling it Stable freezes a no-op.
 - **Blast radius:** cosmetic for default (non-verbose) runs, where recipes are not echoed anyway; misleading under `-v`.
