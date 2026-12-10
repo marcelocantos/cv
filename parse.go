@@ -170,6 +170,14 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 		return nil, fmt.Errorf("line %d: %w", lineNum, err)
 	}
 	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, ok := parseRuleHeader(header); ok {
+		// Every annotation cv knows has been taken out of the targets by
+		// now; a bracket left over is one it does not, and would
+		// otherwise become a target of that name (🎯T2.7).
+		for _, t := range targets {
+			if strings.HasPrefix(t, "[") {
+				return nil, fmt.Errorf("line %d: unknown annotation %s (cv knows %s)", lineNum, t, knownAnnotations)
+			}
+		}
 		recipe := p.parseRecipe()
 		return Rule{
 			Gate:             gate.prompt,
@@ -436,6 +444,10 @@ func parseAppend(line string) (string, string, bool) {
 	}
 	return "", "", false
 }
+
+// knownAnnotations lists the rule annotations the parser accepts, for
+// the error that names one it does not.
+const knownAnnotations = "[fingerprint:], [deps:], [scan:], [scan-format:], [writes:], [reads:], [pool:], [needs:], [preempt:], [keep], [once], [gate:], [until:] and [gate-timeout:]"
 
 func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt string, targets, prereqs, orderOnlyPrereqs []string, ok bool) {
 	if strings.HasPrefix(line, "!") {

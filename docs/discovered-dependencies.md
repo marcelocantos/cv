@@ -166,6 +166,7 @@ every path opened for read. Works for any tool — protoc, sass, bundlers,
 codegen — not just compilers. This is tup/Bazel territory; it is
 platform-specific and slower than a depfile, so it is **opt-in**, not the
 default. Trace is also what powers verification (§7).
+(As shipped, trace runs on Linux only, under `strace`; DESIGN.md §11 has the current state.)
 
 ### 4.2 Scan nodes (the optional two-phase escape hatch)
 
@@ -267,7 +268,7 @@ Under trace, cv knows the *complete* read/write set, so it can assert the
 build is correctly specified — something Make cannot do at all:
 
 ```
-cv --verify        # or per-target [verify] annotation
+cv --verify        # per-target [verify] is not implemented
 ```
 
 cv flags:
@@ -296,7 +297,8 @@ build/{name}.o [reads: include/** src/**]: src/{name}.c
 ```
 
 The envelope is a static *bound* on what the recipe may read. It turns
-unbounded discovery into bounded discovery: the sandbox can enforce it,
+unbounded discovery into bounded discovery: a sandbox could enforce it
+(none does yet),
 the verifier can check against it, and a remote scheduler can pre-stage
 it. Optional; absence means "no bound asserted."
 
@@ -319,7 +321,6 @@ use multiple brackets.
 | `[writes: manifest <path>]` | Recipe emits a list of its outputs |
 | `[writes: trace]` | cv observes the recipe's write-set |
 | `[reads: <glob>…]` | Declared read envelope (a static bound) |
-| `[verify]` | Force hermetic verification for this target |
 
 New recipe variable: `$depfile` — the path cv allocates under
 `.cv/deps/` for this target's depfile, set only when the rule has a

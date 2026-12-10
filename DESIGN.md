@@ -642,11 +642,12 @@ build/{name}.o [deps: trace]: src/{name}.c
     $cc $cflags -c $input -o $target
 ```
 
-cv runs the recipe under observation (macOS: sandbox profile /
-`fs_usage`; Linux: seccomp-bpf, ptrace, or `fanotify`) and records every
-path opened for read. Works for any tool — protoc, sass, bundlers — not
-just compilers. Platform-specific and slower than a depfile, so it is
-opt-in. Trace also powers verification (below).
+cv runs the recipe under observation and records every path opened
+for read. Works for any tool — protoc, sass, bundlers — not just
+compilers. Platform-specific and slower than a depfile, so it is
+opt-in. Trace also powers verification (below). As shipped, trace runs
+on Linux only, under `strace`; macOS tracing (a sandbox profile or
+`fs_usage`) is not implemented, and `[deps: trace]` there is an error.
 
 **Scan nodes.** Soft edges cannot inform *this* build's schedule —
 except via a cheap pre-pass. A scan node is a separate lightweight
@@ -717,7 +718,7 @@ real artefacts.
 
 Under trace, cv knows the complete read/write set, so it can assert the
 build is correctly specified — something Make cannot do at all. Run
-with `--verify` (or per-target `[verify]`) and cv flags:
+with `--verify` and cv flags:
 
 - **Undeclared reads of an in-graph target** — a recipe read a path
   this build also produces but did not declare. A latent ordering race.
@@ -733,8 +734,9 @@ build/{name}.o [reads: include/** src/**]: src/{name}.c
 ```
 
 `[reads: <glob>…]` is a static bound on what the recipe may read. The
-sandbox enforces it; the verifier checks against it; a remote scheduler
-can pre-stage it. Optional.
+verifier checks the recorded reads against it after the run; a remote
+scheduler could pre-stage it. Optional. (No sandbox enforces it while
+the recipe runs.)
 
 ### Syntax summary
 
@@ -747,7 +749,10 @@ can pre-stage it. Optional.
 | `[writes: manifest <path>]` | Recipe emits a list of its outputs |
 | `[writes: trace]` | cv observes the recipe's write-set |
 | `[reads: <glob>…]` | Declared read envelope (static bound) |
-| `[verify]` | Force hermetic verification for this target |
+
+Any other bracketed annotation is a parse error, so a misspelt or
+unimplemented one never becomes a target name. Per-target `[verify]`
+is not implemented: use the `--verify` flag.
 
 New recipe variable: `$depfile` — path cv allocates under `.cv/deps/`
 for this target's depfile, set only when the rule has a `[deps: …]`

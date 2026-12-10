@@ -247,6 +247,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Documentation / governance; Redundancy / sources of truth; Architecture topology
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.7):** a bracketed annotation the parser does not know is now an error (`unknown annotation [verify] (cv knows …)`), so `foo.o [verify]: foo.c` no longer creates a target `[verify]`; `TestAnUnknownAnnotationIsAnError` covers it. DESIGN.md §11 drops per-target `[verify]`, says trace runs on Linux under `strace` only, and says `[reads]` is checked after the run, not enforced by a sandbox.
 - **Evidence:**
 
   | Spec claim | Code |
