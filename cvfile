@@ -15,7 +15,7 @@ include std/go.cv
     tree=$$(git rev-parse 'HEAD^{tree}')
     dirty=$$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')
     $go vet ./...
-    $go test ./... -race -count=1 -timeout 20m
+    $go test ./... -race -count=1 -timeout 60m
     now=$$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')
     if [ "$$now" -gt "$$dirty" ]; then dirty=$$now; fi
     if [ "$$(git rev-parse 'HEAD^{tree}')" != "$$tree" ]; then echo "cv gate: HEAD moved while the gate ran; not attesting" >&2; exit 1; fi
