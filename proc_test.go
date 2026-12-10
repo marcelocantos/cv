@@ -187,10 +187,12 @@ func TestLosingLeaseStopsRecipeImmediately(t *testing.T) {
 		if err == nil {
 			t.Fatal("recipe returned nil after its lease was lost, want error")
 		}
-		if elapsed := time.Since(lostAt); elapsed > 5*time.Second {
+		if elapsed := time.Since(lostAt); elapsed > 15*time.Second {
 			t.Fatalf("recipe took %v to stop after lease loss, want prompt termination", elapsed)
 		}
-	case <-time.After(5 * time.Second):
+	// Prompt means well inside a lease term (30 s); the slack is for a
+	// heavily loaded machine, where this has taken 6 s.
+	case <-time.After(15 * time.Second):
 		t.Fatal("recipe kept running after its lease was lost")
 	}
 }
