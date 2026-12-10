@@ -22,6 +22,7 @@ package cv
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -71,7 +72,7 @@ const (
 
 	ledgerFileName       = "ledger.db"
 	ledgerDriver         = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion  = 8
+	ledgerSchemaVersion  = 9
 	preemptCheckInterval = 500 * time.Millisecond
 )
 
@@ -119,6 +120,7 @@ CREATE TABLE lease (
     job_id         TEXT    NOT NULL DEFAULT '',
     preempt        TEXT    NOT NULL DEFAULT 'never' CHECK (preempt IN ('never', 'kill', 'pause')),
     preempt_action TEXT    NOT NULL DEFAULT '' CHECK (preempt_action IN ('', 'kill', 'pause')),
+    capacity       TEXT    NOT NULL DEFAULT '',
     boot_id        TEXT    NOT NULL CHECK (boot_id <> ''),
     queued_up_ms  INTEGER NOT NULL,
     expires_up_ms INTEGER NOT NULL,
@@ -252,6 +254,13 @@ ALTER TABLE job_notify ADD COLUMN held_up_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE job_notify ADD COLUMN held_boot_id TEXT NOT NULL DEFAULT '';
 DROP INDEX job_waiter_open;
 DROP TABLE job_waiter;
+`
+
+// Version 9 records what a [needs: …] holder was granted, so admission
+// counts capacity that is granted but not yet visible in the machine's
+// reading (🎯T6.11).
+const ledgerMigrateV8ToV9 = `
+ALTER TABLE lease ADD COLUMN capacity TEXT NOT NULL DEFAULT '';
 `
 
 // A detached job's submission key (job.go) is claimed here exactly once,
@@ -404,6 +413,11 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 			}
 			if version < 8 {
 				if _, err := tx.Exec(ledgerMigrateV7ToV8); err != nil {
+					return err
+				}
+			}
+			if version < 9 {
+				if _, err := tx.Exec(ledgerMigrateV8ToV9); err != nil {
 					return err
 				}
 			}
@@ -1458,19 +1472,12 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 	announcedUnavail := false
 	for {
 		reading, _ := args.Source.Read()
-		fits := true
-		reason := ""
-		cpuOnlyShort := false
-		if !reading.Available {
-			if !announcedUnavail && args.Unavailable != nil {
-				announcedUnavail = true
-				args.Unavailable(args.Source.Endpoint())
-			}
-		} else {
-			fits, reason, cpuOnlyShort = reading.fitsDetail(args.Needs)
+		if !reading.Available && !announcedUnavail && args.Unavailable != nil {
+			announcedUnavail = true
+			args.Unavailable(args.Source.Endpoint())
 		}
 
-		standing, err := l.tryAdmitCapacity(id, fits, cpuOnlyShort)
+		standing, reason, err := l.tryAdmitCapacity(id, reading, args.Needs)
 		if err != nil {
 			return nil, err
 		}
@@ -1506,8 +1513,50 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 	}
 }
 
-func (l *Ledger) tryAdmitCapacity(id int64, fits, cpuOnlyShort bool) (Standing, error) {
+// A capacityGrant is what a [needs: …] holder was admitted with: its
+// needs, and the machine's free capacity when it was admitted.
+type capacityGrant struct {
+	Needs CapacityNeeds   `json:"needs"`
+	Free  CapacityReading `json:"free"`
+}
+
+// unclaimed is the capacity in reading that the current holders have not
+// already been granted (🎯T6.11). A holder's load takes time to show in
+// the reading, so a burst admitted against one reading would all see the
+// same free capacity. Each holder's need counts against the reading until
+// its load appears: the drop in free capacity since the earliest holder
+// was admitted is taken as holders' load already counted, up to what
+// they were granted, so a need is never counted twice.
+func unclaimed(reading CapacityReading, grants []capacityGrant) CapacityReading {
+	if len(grants) == 0 || !reading.Available {
+		return reading
+	}
+	base := grants[0].Free
+	var claims CapacityNeeds
+	for _, g := range grants {
+		claims.MemBytes += g.Needs.MemBytes
+		claims.DiskBytes += g.Needs.DiskBytes
+		claims.CPUCores += g.Needs.CPUCores
+		claims.CPUPct += g.Needs.CPUPct
+	}
+	pending := func(claimed, baseline, now float64) float64 {
+		shown := min(max(baseline-now, 0), claimed)
+		return claimed - shown
+	}
+	out := reading
+	out.FreeMem -= int64(pending(float64(claims.MemBytes), float64(base.FreeMem), float64(reading.FreeMem)))
+	out.FreeDisk -= int64(pending(float64(claims.DiskBytes), float64(base.FreeDisk), float64(reading.FreeDisk)))
+	out.FreeCPU -= pending(claims.CPUCores, base.FreeCPU, reading.FreeCPU)
+	out.FreeCPUPct -= pending(claims.CPUPct, base.FreeCPUPct, reading.FreeCPUPct)
+	return out
+}
+
+// tryAdmitCapacity admits waiter id if it is at the head of the capacity
+// queue and needs fits what reading has left after the current holders'
+// grants. It returns, while the waiter waits, why.
+func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs CapacityNeeds) (Standing, string, error) {
 	var standing Standing
+	var reason string
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		now := l.uptimeMS()
 		boot := l.clock.BootID()
@@ -1528,14 +1577,45 @@ func (l *Ledger) tryAdmitCapacity(id int64, fits, cpuOnlyShort bool) (Standing, 
 			return nil
 		}
 
+		var grants []capacityGrant
+		rows, err := tx.Query(`SELECT capacity FROM lease WHERE pool = ? AND state = ? AND capacity <> '' AND `+leaseCounts+` ORDER BY id`,
+			capacityPoolName, leaseHolding, boot, now)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var text string
+			var g capacityGrant
+			if err := rows.Scan(&text); err != nil {
+				rows.Close()
+				return err
+			}
+			if json.Unmarshal([]byte(text), &g) == nil {
+				grants = append(grants, g)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		fits, why, cpuOnlyShort := unclaimed(reading, grants).fitsDetail(needs)
+		reason = why
+
 		queue, err := queueOrder(tx, capacityPoolName, boot, now)
 		if err != nil {
 			return err
 		}
 		atHead := len(queue) > 0 && queue[0] == id
 		if fits && atHead {
-			_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ? WHERE id = ?`,
-				leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), id)
+			grant := ""
+			if reading.Available && !needs.Empty() {
+				b, err := json.Marshal(capacityGrant{Needs: needs, Free: reading})
+				if err != nil {
+					return err
+				}
+				grant = string(b)
+			}
+			_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ?, capacity = ? WHERE id = ?`,
+				leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), grant, id)
 			standing = StandingHolding
 			return err
 		}
@@ -1581,9 +1661,9 @@ func (l *Ledger) tryAdmitCapacity(id int64, fits, cpuOnlyShort bool) (Standing, 
 		return err
 	})
 	if err != nil {
-		return 0, fmt.Errorf("ledger: capacity lease %d: %w", id, err)
+		return 0, "", fmt.Errorf("ledger: capacity lease %d: %w", id, err)
 	}
-	return standing, nil
+	return standing, reason, nil
 }
 
 // JobLeases returns active user-pool leases grouped by detached job id.

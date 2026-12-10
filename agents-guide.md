@@ -302,7 +302,9 @@ in order of arrival; waiting a minute is worth one level of priority.
 `[needs: mem=8G cpu=4 disk=10G]` holds a recipe in priority order until
 live free machine capacity (from loadmon at `127.0.0.1:18746`, or
 `$CV_LOADMON_URL`) satisfies the requirement. If loadmon is unavailable,
-cv admits the work and warns once.
+cv admits the work and warns once. What earlier holders were granted
+counts against the reading until their load shows in it, so a burst of
+`cpu=4` jobs against 8 free cores admits two, not all of them.
 
 `[preempt: kill | pause | never]` (default `never`) lets higher-priority
 work preempt a running recipe: `kill` stops and re-queues only that node

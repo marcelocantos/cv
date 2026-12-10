@@ -81,7 +81,7 @@ func TestAcquireCapacityHoldsUntilFreeAndRespectsPriority(t *testing.T) {
 	if fits {
 		t.Fatal("2G should not fit 8G")
 	}
-	if st, err := l.tryAdmitCapacity(high, fits, false); err != nil || st != StandingWaiting {
+	if st, _, err := l.tryAdmitCapacity(high, src.reading, needs); err != nil || st != StandingWaiting {
 		t.Fatalf("high standing while short = (%d, %v), want waiting", st, err)
 	}
 
@@ -91,14 +91,14 @@ func TestAcquireCapacityHoldsUntilFreeAndRespectsPriority(t *testing.T) {
 	if !fits {
 		t.Fatal("16G should fit 8G")
 	}
-	if st, err := l.tryAdmitCapacity(low, fits, false); err != nil || st != StandingWaiting {
+	if st, _, err := l.tryAdmitCapacity(low, src.reading, needs); err != nil || st != StandingWaiting {
 		t.Fatalf("low jumped ahead of high: (%d, %v)", st, err)
 	}
-	if st, err := l.tryAdmitCapacity(high, fits, false); err != nil || st != StandingHolding {
+	if st, _, err := l.tryAdmitCapacity(high, src.reading, needs); err != nil || st != StandingHolding {
 		t.Fatalf("high not admitted when capacity returned: (%d, %v)", st, err)
 	}
 	// Now low is head of queue and fits.
-	if st, err := l.tryAdmitCapacity(low, fits, false); err != nil || st != StandingHolding {
+	if st, _, err := l.tryAdmitCapacity(low, src.reading, needs); err != nil || st != StandingHolding {
 		t.Fatalf("low not admitted once head: (%d, %v)", st, err)
 	}
 }
@@ -122,5 +122,100 @@ func TestAcquireCapacityAdmitsWhenLoadmonUnavailable(t *testing.T) {
 	defer lease.Release()
 	if warned != 1 {
 		t.Fatalf("Unavailable called %d times, want 1", warned)
+	}
+}
+
+// 🎯T6.11: a burst of jobs is admitted against one reading only as far as
+// that reading goes. With 8 cores free and the load not yet risen, at most
+// two cpu=4 jobs hold at once, and the next is admitted when one ends.
+func TestABurstIsAdmittedOnlyAsFarAsTheReadingGoes(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	reading := CapacityReading{Available: true, FreeCPU: 8}
+	needs, _ := ParseCapacityNeeds("cpu=4")
+	var ids []int64
+	for range 4 {
+		id, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "burst"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	holding := func() int {
+		n := 0
+		for _, id := range ids {
+			st, _, err := l.tryAdmitCapacity(id, reading, needs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st == StandingHolding {
+				n++
+			}
+		}
+		return n
+	}
+	if n := holding(); n != 2 {
+		t.Fatalf("%d of 4 cpu=4 jobs admitted against 8 free cores, want 2", n)
+	}
+	if n := holding(); n != 2 {
+		t.Fatalf("%d holding on a second pass with the reading unchanged, want 2", n)
+	}
+	if err := l.End(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	ids = ids[1:]
+	if n := holding(); n != 2 {
+		t.Fatalf("%d holding after one ended, want 2 (one more admitted)", n)
+	}
+}
+
+// Once holders' load shows in the reading, their needs are not counted a
+// second time.
+func TestAHoldersLoadIsNotCountedTwice(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	needs, _ := ParseCapacityNeeds("cpu=4")
+	admit := func(reading CapacityReading) Standing {
+		t.Helper()
+		id, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "job"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, _, err := l.tryAdmitCapacity(id, reading, needs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	before := CapacityReading{Available: true, FreeCPU: 12}
+	if admit(before) != StandingHolding || admit(before) != StandingHolding {
+		t.Fatal("two cpu=4 jobs against 12 free cores were not both admitted")
+	}
+	// The two holders now use their 8 cores: 4 are free, and 4 is what a
+	// third needs.
+	if st := admit(CapacityReading{Available: true, FreeCPU: 4}); st != StandingHolding {
+		t.Fatalf("third job against 4 free cores with the holders' load shown: standing %d, want holding", st)
+	}
+}
+
+func TestUnclaimedCapacity(t *testing.T) {
+	g := func(cpu, free float64) capacityGrant {
+		return capacityGrant{Needs: CapacityNeeds{CPUCores: cpu}, Free: CapacityReading{Available: true, FreeCPU: free}}
+	}
+	for _, tc := range []struct {
+		name   string
+		now    float64
+		grants []capacityGrant
+		want   float64
+	}{
+		{"no holders", 8, nil, 8},
+		{"load not yet shown", 8, []capacityGrant{g(4, 8), g(4, 8)}, 0},
+		{"load half shown", 6, []capacityGrant{g(4, 8)}, 4},
+		{"load fully shown", 4, []capacityGrant{g(4, 8)}, 4},
+		{"more load than granted", 2, []capacityGrant{g(4, 8)}, 2},
+		{"load went away", 10, []capacityGrant{g(4, 8)}, 6},
+	} {
+		got := unclaimed(CapacityReading{Available: true, FreeCPU: tc.now}, tc.grants).FreeCPU
+		if got != tc.want {
+			t.Errorf("%s: unclaimed = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
