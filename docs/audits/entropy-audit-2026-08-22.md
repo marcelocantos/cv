@@ -331,6 +331,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P2
 - **Dimensions:** Documentation / governance; Redundancy / sources of truth
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.12):** T1.1, T1.2, T1.3 and T1.5 are achieved, with their tests cited. T1.4 and T1.6 are narrowed to what is left (scan as its own recorded node; macOS trace and a `[reads]` sandbox), and T1's depends_on lists its children. STABILITY.md's catalogue is refreshed and its header says v0.20.0, matching `git describe` (v0.20.0-N); it now includes the job, pool, daemon and observer flags, the pool/needs/preempt/once/gate annotations, the ledger, notices and the MCP server.
 - **Evidence:** `bullseye.yaml` T1 and T1.1–T1.6 are all `status: converging`. `docs/audit-log.md:11-13` records v0.9.0 as having bundled T1.1–T1.6. STABILITY.md:12 still says "Snapshot as of v0.8.0" at tag `v0.10.0`. T1.6 acceptance still requires macOS trace (`bullseye.yaml:78`) which is not shipped (ENT-007).
 - **Mechanism:** Three authorities (bullseye, audit-log, STABILITY snapshot header) disagree on whether discovered-deps is done. The next agent will either re-implement shipped phases or skip remaining macOS work because "v0.9.0 shipped §11".
 - **Blast radius:** planning and `/cv` convergence, not runtime.

@@ -9,16 +9,18 @@ product). The pre-1.0 period exists to get these right.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.8.0.
+Snapshot as of v0.20.0.
 
 ### CLI flags
+
+Build flags:
 
 | Flag | Type | Default | Stability |
 |------|------|---------|-----------|
 | `-B` | bool | `false` | **Stable** |
 | `-C` | string | `""` | **Stable** |
 | `-f` | string | `"cvfile"` | **Stable** |
-| `-j` | int | `-1` | **Stable** |
+| `-j` | int | `-1` (auto; `0` = no limit) | **Stable** |
 | `-n` | bool | `false` | **Stable** |
 | `-v` | bool | `false` | **Stable** |
 | `--graph` | bool | `false` | **Stable** |
@@ -28,6 +30,41 @@ Snapshot as of v0.8.0.
 | `--why` | bool | `false` | **Stable** |
 | `--complete` | bool | `false` | **Needs review** — internal flag for shell completion; may be replaced by a subcommand or hidden flag |
 | `--verify` | bool | `false` | **Needs review** — new in v0.9.0; errors on undeclared reads of in-graph targets and on envelope violations (DESIGN.md §11) |
+
+Detached jobs, pools and the daemon (all **Needs review** — added since v0.10; the
+job, pool and notice flags are still settling):
+
+| Flag | Type | Default | Notes |
+|------|------|---------|-------|
+| `-d` | bool | `false` | shorthand for `--detach` |
+| `--detach` | bool | `false` | run as a detached job; print a job id and return |
+| `--wait` | bool | `false` | `cv -wait ID` waits for a job and exits with its status; with `-d`, starts, waits and exits with its status |
+| `--status` | bool | `false` | list detached jobs |
+| `--log` | job id | `""` | print a job's log |
+| `--follow` | job id | `""` | stream a job's log until it ends |
+| `--cancel` | job id | `""` | stop a job and its recipes |
+| `--resume` | bool | `false` | restart interrupted jobs, or the ids given as arguments |
+| `--resume-on-start` | bool | `true` | with `--daemon`, resume interrupted jobs at startup |
+| `--clean-jobs` | bool | `false` | delete records of jobs that are not running |
+| `--open` | bool | `false` | open a job's live page in the browser |
+| `--json` | bool | `false` | JSON output for `--status` and `--pools` |
+| `--label` | string | `""` | with `-d`, name the job |
+| `--about` | string | `""` | with `-d`, describe what the job is for |
+| `--meta` | `KEY=VALUE` (repeatable) | none | with `-d`, attach metadata; with `--status`, filter on it |
+| `--pool` | string | `""` | hold a slot in a pool when running an ad-hoc command after `--` |
+| `--pools` | bool | `false` | show pools, holders and waiters |
+| `--priority` | int | `0` | standing in pool queues; higher is admitted first |
+| `--needs` | string | `""` | machine capacity required for an ad-hoc command after `--` (e.g. `mem=8G cpu=4`) |
+| `--webhook` | URL | `""` | POST a completion notice when a detached job ends (or `CV_WEBHOOK_URL`) |
+| `--webhook-token` | string | `""` | bearer token for `--webhook` (or `CV_WEBHOOK_TOKEN`) |
+| `--no-notify` | bool | `false` | disable automatic end-of-job notifications |
+| `--daemon` | bool | `false` | run the thin cv daemon on `cvd.sock` |
+| `--mcp` | addr | `""` | serve the read-only MCP interface on a loopback address |
+| `--observe` | bool | `false` | run one pass of the notice observer |
+| `--observe-dry-run` | bool | `false` | with `--observe`, print findings and file nothing |
+| `--observe-follow` | duration | `1h` | with `--observe`, how long a thread has to answer a failure |
+| `--observe-grace` | duration | `10m` | with `--observe`, delay after a job ends before its notice is judged |
+| `--observe-since` | duration | `0` | with `--observe`, backfill jobs that ended within this long |
 
 Positional arguments:
 
@@ -76,10 +113,18 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
 | `[keep]` annotation | `target [keep]: ...` | **Stable** |
 | `[fingerprint: cmd]` annotation | `target [fingerprint: cmd]: ...` | **Stable** |
 | `[deps: <format>]` annotation | `target [deps: gcc\|makefile\|msvc\|json\|lines\|trace]: ...` (DESIGN.md §11) | **Needs review** — new in v0.9.0. `trace` is Linux-only (strace); macOS returns a clear "not yet implemented" error. |
-| `[scan: <cmd>]` annotation | `target [scan: cc -M -MG $input]: ...` (DESIGN.md §11) | **Needs review** — new in v0.9.0. Cheap pre-pass that produces schedulable soft edges before the heavy recipe runs. |
+| `[scan: <cmd>]` annotation | `target [scan: cc -M -MG $input]: ...` (DESIGN.md §11) | **Needs review** — new in v0.9.0. Cheap pre-pass that produces schedulable soft edges before the heavy recipe. Runs as part of its rule, only when the rule is stale, and never under `-n`. |
 | `[scan-format: <format>]` annotation | defaults to `gcc`. Same formats as `[deps: …]`. | **Needs review** — new in v0.9.0 |
-| `[writes: <spec>]` annotation | `target [writes: manifest path/to/manifest]: ...` or `[writes: trace]` (Linux). DESIGN.md §11. | **Needs review** — new in v0.9.0 |
+| `[writes: <spec>]` annotation | `target [writes: manifest path/to/manifest]: ...` or `[writes: trace]` (Linux only, strace). DESIGN.md §11. | **Needs review** — new in v0.9.0 |
 | `[reads: <glob>…]` annotation | declared read envelope; cv warns (or errors under `--verify`) when discovered reads fall outside the globs. | **Needs review** — new in v0.9.0; supports simple `*` and `**` globs. |
+| `[pool: <name>]` annotation | `target [pool: lab]: ...` — recipe holds a slot in a machine-wide pool | **Needs review** — added since v0.10 |
+| `[needs: <spec>]` annotation | `target [needs: mem=8G cpu=4]: ...` — machine capacity required before the recipe starts | **Needs review** — added since v0.10 |
+| `[preempt: kill\|pause\|never]` annotation | whether a higher-priority waiter may preempt the recipe | **Needs review** — added since v0.10 |
+| `[once]` annotation | task runs once until its inputs change; downstream rules see a run stamp | **Needs review** — added since v0.10 |
+| `[gate: "prompt"]` annotation | human gate: the rule waits for an owner decision (DESIGN.md §12) | **Needs review** — added since v0.10 |
+| `[until: <cmd>]` annotation | check command that satisfies a gate; requires `[gate:]` | **Needs review** — added since v0.10 |
+| `[gate-timeout: <dur>]` annotation | bounds how long a gate waits; requires `[gate:]` | **Needs review** — added since v0.10 |
+| Unknown bracketed annotation | `target [bogus]: ...` is a parse error naming the known annotations | **Needs review** — new in v0.21; previously became a target name |
 | Recipe prefix `@` (silent) | **Stable** |
 | Recipe prefix `-` (ignore errors) | **Stable** |
 | Inline comments | `target: dep # comment` | **Stable** |
@@ -176,17 +221,61 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
       "fingerprint_hash": "<sha256-hex>",
       "prereqs": ["<prereq>"],
       "discovered_prereqs": ["<discovered-path>"],
-      "discovered_input_hashes": {"<discovered-path>": "<sha256-hex>"}
+      "discovered_input_hashes": {"<discovered-path>": "<sha256-hex>"},
+      "run_stamp": "<stamp>",
+      "discovered_outputs": ["<written-path>"],
+      "discovered_output_hashes": {"<written-path>": "<sha256-hex>"}
     }
   }
 }
 ```
+
+`output_hash` is checked: a target edited outside the build is rebuilt.
+`run_stamp` identifies a run of a `[once]` task; `discovered_outputs*` are set
+only for rules with `[writes: …]`. The last four fields are omitted when empty.
 
 Config-specific state: `.cv/state-<config1>-<config2>.json`.
 Per-target depfiles emitted by `[deps: …]` rules: `.cv/deps/[<config>/]<target>.d`
 (written by the recipe, parsed and removed by cv after a successful run).
 
 Stability: **Needs review** — format is functional but may gain fields (e.g. build timestamps, output size). Existing fields are unlikely to change.
+
+### Machine-wide ledger
+
+`~/.local/state/cv/ledger.db` (SQLite) records detached jobs, pool holders and
+notices. The schema is versioned (`ledgerSchemaVersion`, currently 8); an older
+cv refuses a newer schema.
+
+Stability: **Needs review** — added since v0.10; schema migrates forward only.
+
+### Pool configuration (`~/.config/cv/pools.yaml`)
+
+Maps pool names to sizes; an unlisted pool admits one job at a time. The
+directory honours `$CV_CONFIG_HOME`, then `$XDG_CONFIG_HOME/cv`.
+
+Stability: **Needs review** — added since v0.10.
+
+### Job notifications
+
+| Surface | Stability |
+|---------|-----------|
+| Webhook: POST of JSON `{event, job_id, state, exit_code, dir, args, attempts, created, finished, log_path}` with optional bearer token | **Needs review** — added since v0.10; fields may be added |
+| T3 Code thread notice (`t3 thread send`) for jobs started from a T3 thread | **Needs review** — added since v0.10 |
+
+### MCP server (`--mcp`)
+
+Read-only, Streamable HTTP, loopback only, at `http://ADDR/mcp`. Tools:
+`cv_jobs`, `cv_job`, `cv_support`.
+
+Stability: **Needs review** — added since v0.10; tool names and output shapes may change.
+
+### Daemon socket (`cvd.sock`)
+
+`cv --daemon` listens on `cvd.sock` under the state home (override with
+`CV_DAEMON_SOCKET`) to start jobs and answer waits. When it is down, cv starts
+the job itself and polls.
+
+Stability: **Needs review** — added since v0.10; the wire protocol is internal.
 
 ### Go exported API
 
@@ -196,7 +285,8 @@ cv is primarily a CLI tool. The Go API is exported for testability and potential
 |--------|-----------|
 | `Parse(io.Reader) (*File, error)` | **Stable** |
 | `BuildGraph(*File, *Vars, *BuildState, []string) (*Graph, error)` | **Needs review** — signature may change as features are added |
-| `NewExecutor(...)` | **Needs review** — parameter list is long; may become an options struct |
+| `NewExecutor(*Graph, *BuildState, *Vars, *ExecutorArgs)` | **Needs review** — takes an options struct (`ExecutorArgs`); fields may be added |
+| Job, ledger, pool and notice APIs (`Job*`, `Ledger`, `Lease`, `NotifySpec`, …) | **Fluid** — internal to the CLI, exported for `cmd/cv` |
 | `NewVars() *Vars` | **Stable** |
 | `Vars.Get`, `Set`, `Expand`, `Clone`, etc. | **Stable** |
 | `LoadState(string) *BuildState` | **Stable** |
@@ -213,13 +303,13 @@ cv is primarily a CLI tool. The Go API is exported for testability and potential
 
 | File | Stability |
 |------|-----------|
-| `completions/cv.bash` | **Stable** — tracks CLI flags |
-| `completions/cv.zsh` | **Stable** — tracks CLI flags |
+| `completions/cv.bash` | **Stable** — tracks CLI flags; `TestCompletionsOfferEveryFlag` checks it against `cv -help` |
+| `completions/cv.zsh` | **Stable** — tracks CLI flags; `TestCompletionsOfferEveryFlag` checks it against `cv -help` |
 
 ## Gaps and prerequisites for 1.0
 
 - **`Graph.Resolve` return type**: Returns unexported `*resolvedRule`. Either export the type or unexport the method.
-- **`NewExecutor` signature**: 7 parameters — consider an options struct.
+- **`NewExecutor` signature**: already an options struct (`ExecutorArgs`); confirm the field set before locking it in.
 - **`BuildGraph` signature**: May need additional parameters as features grow — consider an options struct.
 - **Config composition**: The `target:config1+config2` CLI syntax and config block semantics need more real-world usage before locking in.
 - **Constrained captures**: Glob and regex constraint syntax (`{name:glob}`, `{name/regex}`) needs more usage to confirm the design.
