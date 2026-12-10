@@ -39,6 +39,38 @@ include std/go.cv
 !release-tap:
     ./scripts/release-tap.sh
 
+# The whole release as one workflow, run as one detached job:
+#   cv -d -wait -label 'release v0.N.0' release version=v0.N.0 notes=<file>
+# The gate attests the committed tree, master is pushed (the pre-push hook
+# checks the attestation), the tag's release is created, its build is
+# watched, and the tap is published. The version and notes come from the
+# /release skill; this target does not choose them.
+!release: gate
+    case "$version" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "release: pass version=vX.Y.Z" >&2; exit 2;; esac
+    test -s "$notes" || { echo "release: pass notes=<file with the release notes>" >&2; exit 2; }
+    git push origin master
+    gh release create $version --title $version --notes-file "$notes"
+    run=""
+    for i in $$(seq 1 60); do run=$$(gh run list --workflow=release.yml --limit 20 --json databaseId,headBranch -q '.[] | select(.headBranch=="$version") | .databaseId' | head -1); [ -n "$$run" ] && break; sleep 5; done
+    test -n "$$run" || { echo "release: no release.yml run for $version" >&2; exit 1; }
+    gh run watch "$$run" --exit-status
+    ./scripts/release-tap.sh $version
+
+# On the owner's Mac, after release: install the released cv as the signed
+# ~/.local/bin/cv that cvd runs, and restart cvd onto it (a schema change
+# needs the restart at once). Signs with CV_SIGN_IDENTITY.
+!install-local:
+    test -n "$$CV_SIGN_IDENTITY" || { echo "install-local: set CV_SIGN_IDENTITY" >&2; exit 2; }
+    brew update -q
+    brew upgrade marcelocantos/tap/cv || brew install marcelocantos/tap/cv
+    cp "$$(brew --prefix)/bin/cv" "$$HOME/.local/bin/cv.new"
+    chmod u+w "$$HOME/.local/bin/cv.new"
+    codesign --force --options runtime --timestamp --identifier cv --sign "$$CV_SIGN_IDENTITY" "$$HOME/.local/bin/cv.new"
+    chmod 555 "$$HOME/.local/bin/cv.new"
+    mv -f "$$HOME/.local/bin/cv.new" "$$HOME/.local/bin/cv"
+    "$$HOME/.local/bin/cv" -version
+    svc restart cvd
+
 # Build, sign and install CV Gate.app, the macOS helper for human gates
 # (gate/macos): it posts a gate's notification, whose Proceed and Stop
 # answer the gate. Signs with CV_SIGN_IDENTITY, else the one Developer ID
