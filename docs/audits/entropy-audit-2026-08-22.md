@@ -191,6 +191,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P1
 - **Dimensions:** Build / release / operations; Correctness / verification; Documentation / governance
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.4):** by the owner's gated-push model rather than PR CI, since cv ships by direct push to master. `cv gate` (vet + `go test ./... -race`) writes `.git/gate-attestation` for the tree it passed, and `scripts/hooks/pre-push` (`core.hooksPath scripts/hooks`) builds, vets and refuses a push whose tip tree is not attested or was attested with uncommitted changes. Planted checks: a vet failure left the attestation unchanged; the hook refused HEAD~1 and a dirty attestation and passed the attested HEAD. The release workflow still runs the suite on macOS and Linux for every tag.
 - **Evidence:**
   - `.github/workflows/` contains only `release.yml`
   - `release.yml:3-6` triggers solely on `push: tags: ['v*']`
@@ -345,6 +346,7 @@ Staleness, hashing, and the build DB live in `state.go`. Variable expansion is g
 - **Priority:** P3
 - **Dimensions:** Build / release / operations; Security / dependencies
 - **Status:** observed fact
+- **Closed (2026-12-10, 🎯T2.13):** the release workflow now uploads `<asset>.sha256` beside each tarball, and the Homebrew formula already pins each tarball's sha256 (tapper's `skip_checksum` only skips homebrew-releaser's separate checksum.txt). The release job runs the full suite on `macos-latest` as well as two Linux runners (v0.20.0's run, 48469792360, includes the macOS job). Darwin/amd64 stays unbuilt.
 - **Evidence:** `release.yml:68` `skip_checksum: true`; `release.yml:13` `runs-on: ubuntu-latest` only; `release.yml:55` `target_darwin_amd64: false`. No SBOM, signing, or provenance.
 - **Mechanism:** Homebrew consumers rely on the tap token path without checksum verification as configured. Darwin/amd64 is explicitly dropped. Trace code is never exercised in CI (Linux runner could, but `[deps: trace]` tests on this repo skip/error on missing platform rather than running strace).
 - **Blast radius:** release consumers; Intel Macs; Linux-only features.

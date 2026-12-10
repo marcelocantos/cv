@@ -47,7 +47,7 @@ jobs:
             go test -v -timeout 10m ./... 2>&1 | tee test.log
           status=${PIPESTATUS[0]}
           grep -E "^(--- FAIL|FAIL|ok|panic)" test.log || true
-          exit $status
+          exit "$status"
 
       - name: Build binary
         run: |
@@ -77,4 +77,8 @@ jobs:
           version="${tag#v}"
           # Create the release if no other platform's job has yet.
           gh release create "$tag" --title "$tag" --generate-notes 2>/dev/null || true
-          gh release upload "$tag" "cv-${version}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" --clobber
+          asset="cv-${version}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
+          # A checksum beside each asset, for anyone who downloads it
+          # directly (the Homebrew formula pins its own sha256).
+          shasum -a 256 "$asset" > "$asset.sha256"
+          gh release upload "$tag" "$asset" "$asset.sha256" --clobber

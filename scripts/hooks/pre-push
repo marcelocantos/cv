@@ -1,0 +1,43 @@
+#!/bin/sh
+# Pre-push: build and vet, then check that `cv gate` attested the tree at
+# the tip of every ref being pushed (🎯T2.4). The hook does not run the
+# suite: it takes minutes, and git has already opened the connection to
+# the remote when the hook starts. `cv gate` writes .git/gate-attestation
+# when it passes; the attestation is never committed. Agents must not
+# pass --no-verify.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+zero=0000000000000000000000000000000000000000
+# git sends one line per ref: <local ref> <local sha> <remote ref> <remote sha>.
+shas=""
+while read -r _ local_sha _ _; do
+    [ "$local_sha" = "$zero" ] && continue # a delete pushes no tree
+    shas="$shas $local_sha"
+done
+[ -z "$shas" ] && exit 0
+
+GOWORK=off go build ./...
+GOWORK=off go vet ./...
+echo "✓ build + vet"
+
+att="$(git rev-parse --git-dir)/gate-attestation"
+if [ ! -f "$att" ]; then
+    echo "pre-push: no gate attestation in this clone. Commit, run cv gate, then push." >&2
+    exit 1
+fi
+tree=$(sed -n 's/^tree=//p' "$att")
+dirty=$(sed -n 's/^dirty=//p' "$att")
+at=$(sed -n 's/^at=//p' "$att")
+if [ "${dirty:-1}" != "0" ]; then
+    echo "pre-push: the last cv gate ($at) ran with $dirty uncommitted change(s). Commit, run cv gate, then push." >&2
+    exit 1
+fi
+for sha in $shas; do
+    pushed=$(git rev-parse "$sha^{tree}")
+    if [ "$pushed" != "$tree" ]; then
+        echo "pre-push: cv gate last attested tree $tree ($at); $(git rev-parse --short "$sha") has tree $pushed. Run cv gate on this commit, then push." >&2
+        exit 1
+    fi
+done
+echo "✓ gate attestation covers the pushed tree ($at)"

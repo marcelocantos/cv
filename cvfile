@@ -7,10 +7,20 @@ include std/go.cv
     rm -f cv
 
 # Run the full test suite (including the model test and multi-process ledger
-# harness) with the race detector.
+# harness) with the race detector. On success it attests the committed tree
+# it measured in .git/gate-attestation, which scripts/hooks/pre-push checks
+# (🎯T2.4): the hook does not rerun the suite. Uncommitted changes are
+# counted, and the hook refuses an attestation made with any.
 !gate:
+    tree=$$(git rev-parse 'HEAD^{tree}')
+    dirty=$$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')
     $go vet ./...
     $go test ./... -race -count=1
+    now=$$(git status --porcelain --untracked-files=no | wc -l | tr -d ' ')
+    if [ "$$now" -gt "$$dirty" ]; then dirty=$$now; fi
+    if [ "$$(git rev-parse 'HEAD^{tree}')" != "$$tree" ]; then echo "cv gate: HEAD moved while the gate ran; not attesting" >&2; exit 1; fi
+    printf 'tree=%s\ndirty=%s\nat=%s\n' "$$tree" "$$dirty" "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$$(git rev-parse --git-dir)/gate-attestation"
+    echo "cv gate: attested tree $$tree (uncommitted changes: $$dirty)"
 
 # Run the 1,000-cycle multi-process real-time soak harness (>= 8 concurrent
 # cv processes, live daemon restarts, preemption, and independent P1/P5/P10
