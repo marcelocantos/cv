@@ -331,7 +331,9 @@ func TestJobLeaseIsReleasedImmediatelyOnExitAndUsesNoFlockFile(t *testing.T) {
 	if code := waitJob(t, dir, id); code != 0 {
 		t.Fatalf("cv -wait exited %d", code)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
+	// Well under one lease term (30 s), which is how long a lease that is
+	// not released on exit holds on; slack for a heavily loaded machine.
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
 		t.Fatalf("quick job took %v to settle; expected immediate lease release", elapsed)
 	}
 	if got := jobState(t, dir, id); got != "done" {

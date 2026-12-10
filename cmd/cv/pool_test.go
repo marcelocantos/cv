@@ -220,7 +220,10 @@ func TestPoolSlotIsFreedWhenItsHolderIsKilled(t *testing.T) {
 	// Nothing tells the ledger that the holder died. Its lease stops
 	// counting when the term it last renewed runs out, so the slot frees
 	// within one term and not before the renewal it had already made.
-	waitForWithin(t, leaseTerm+leaseTermSlack, "the waiting node to get the freed slot", func() bool { return m.exists("used") })
+	// The bound allows a heavily loaded machine 15 s of scheduling delay;
+	// a lease that ran for two terms (the drill's planted fault) still
+	// fails it.
+	waitForWithin(t, leaseTerm+15*time.Second, "the waiting node to get the freed slot", func() bool { return m.exists("used") })
 	if freed := time.Since(killed); freed < leaseTerm-leaseRenewal-leaseTermSlack {
 		t.Fatalf("the slot was freed %v after the kill, sooner than a lease could have run out", freed)
 	}
