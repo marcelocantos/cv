@@ -54,7 +54,12 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	cvBin = filepath.Join(dir, "cv")
-	if out, err := exec.Command("go", "build", "-o", cvBin, ".").CombinedOutput(); err != nil {
+	out, err := exec.Command("go", "build", "-o", cvBin, ".").CombinedOutput()
+	if err != nil && strings.Contains(string(out), "go-build") && strings.Contains(string(out), "no such file or directory") {
+		// Another process cleared the shared Go build cache mid-build.
+		out, err = exec.Command("go", "build", "-o", cvBin, ".").CombinedOutput()
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "building cv: %v\n%s", err, out)
 		os.Exit(1)
 	}

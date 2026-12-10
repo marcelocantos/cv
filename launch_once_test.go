@@ -4,6 +4,7 @@
 package cv
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -23,10 +24,21 @@ import (
 func buildCV(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "cv")
-	if out, err := exec.Command("go", "build", "-o", bin, "./cmd/cv").CombinedOutput(); err != nil {
+	if out, err := goBuild(bin, "./cmd/cv"); err != nil {
 		t.Fatalf("building cv: %v\n%s", err, out)
 	}
 	return bin
+}
+
+// goBuild builds pkg to out, once more if the first build lost files from
+// the shared Go build cache: another process clearing the cache
+// (`go clean -cache`) mid-build is not a defect of the code under test.
+func goBuild(out, pkg string) ([]byte, error) {
+	b, err := exec.Command("go", "build", "-o", out, pkg).CombinedOutput()
+	if err != nil && bytes.Contains(b, []byte("go-build")) && bytes.Contains(b, []byte("no such file or directory")) {
+		b, err = exec.Command("go", "build", "-o", out, pkg).CombinedOutput()
+	}
+	return b, err
 }
 
 // dieAfterClaiming starts args as a launcher that stops dead between
