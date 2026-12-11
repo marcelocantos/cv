@@ -335,6 +335,9 @@ func realMain() int {
 	}
 
 	if hasCmd {
+		// A detached job waits here for the machine's cores, before its
+		// command starts.
+		cv.AdmitJob(&cv.AdmitJobArgs{Declared: adhocNeeds, Priority: *priority})
 		code, err := cv.RunAdhocCommand(&cv.AdhocCommandArgs{
 			Pool:     *poolFlag,
 			Needs:    adhocNeeds,
@@ -542,7 +545,7 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 		}
 		for _, j := range jobs {
 			// An interrupted job is unfinished work; keep it for -resume.
-			if j.State == cv.JobRunning || j.State == cv.JobInterrupted {
+			if j.State.Live() || j.State == cv.JobInterrupted {
 				continue
 			}
 			if err := cv.RemoveJob(j.ID); err != nil {
@@ -613,6 +616,12 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 					j.Created.Local().Format("2006-01-02 15:04"), label, j.Dir, strings.Join(j.Args, " "))
 			}
 			w.Flush()
+			// Why each queued job has not started, under the table.
+			for _, j := range jobs {
+				if j.State == cv.JobQueued && j.Admission != nil {
+					fmt.Printf("job %s queued: %s\n", j.ID, j.Admission.Reason)
+				}
+			}
 		}
 	}
 
@@ -694,7 +703,15 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 			os.Exit(128 + int(sig.(syscall.Signal)))
 		}()
 	}
+	// A job waiting for the machine's cores is healthy: say what it
+	// waits for, and keep waiting.
+	stopWatch := cv.WatchJobQueue(id,
+		func(reason string) { fmt.Fprintf(os.Stderr, "cv: job %s queued: %s\n", id, reason) },
+		func(waited time.Duration) {
+			fmt.Fprintf(os.Stderr, "cv: job %s started after %s queued\n", id, waited.Round(time.Second))
+		})
 	st, err := cv.WaitJob(exe, id)
+	stopWatch()
 	if err != nil {
 		hold.Release()
 		return 1, err
@@ -874,6 +891,13 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		return g.PrintGraph(buildTargets)
 	}
 
+	// A detached job waits here for the machine's cores, before any
+	// recipe starts.
+	if !dryRun {
+		all := append(g.ConfigRequires(), buildTargets...)
+		cv.AdmitJob(&cv.AdmitJobArgs{Declared: g.DeclaredNeeds(all), Priority: priority})
+	}
+
 	// Normal build
 	exec := cv.NewExecutor(g, state, vars, &cv.ExecutorArgs{
 		Verbose:      verbose,
@@ -913,6 +937,9 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 	if j.State == cv.JobDone || j.State == cv.JobFailed {
 		state += fmt.Sprintf(" (exit %d)", j.ExitCode)
 	}
+	if j.State == cv.JobQueued && j.Admission != nil {
+		state += ": " + j.Admission.Reason
+	}
 	fmt.Fprintf(w, "job %s: %s\n", j.ID, state)
 	field := func(name, value string) {
 		if value != "" {
@@ -927,6 +954,12 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 	}
 	field("dir", j.Dir)
 	field("args", strings.Join(j.Args, " "))
+	if a := j.Admission; a != nil {
+		field("estimate", a.Estimate())
+		if a.WaitedMS >= 1000 {
+			field("waited", (time.Duration(a.WaitedMS) * time.Millisecond).Round(time.Second).String())
+		}
+	}
 	field("priority", cv.JobPriority(j))
 	if pools := formatJobPools(j.Leases); pools != "-" {
 		field("pools", pools)

@@ -74,12 +74,19 @@ var errJobNotClaimed = errors.New("job does not own its submission")
 type JobState string
 
 const (
+	// Waiting for the machine's core budget (admission.go). The job's
+	// own process is alive and waiting; nothing of the job's work has
+	// started. It is healthy, and becomes running by itself.
+	JobQueued      JobState = "queued"
 	JobRunning     JobState = "running"
 	JobDone        JobState = "done"        // exited 0
 	JobFailed      JobState = "failed"      // exited non-zero
 	JobCancelled   JobState = "cancelled"   // stopped by --cancel
 	JobInterrupted JobState = "interrupted" // its lease lapsed without a result
 )
+
+// Live reports whether the job has not ended: it is queued or running.
+func (s JobState) Live() bool { return s == JobQueued || s == JobRunning }
 
 // JobStatus is a Job together with its current state and active pool leases.
 type JobStatus struct {
@@ -88,6 +95,10 @@ type JobStatus struct {
 	ExitCode int             `json:"exit_code"`          // meaningful for JobDone and JobFailed
 	Finished time.Time       `json:"finished,omitempty"` // zero unless the job wrote a result
 	Leases   []LeaseSnapshot `json:"leases,omitempty"`   // active user-pool leases held/waited by this job
+	// Admission is the job's standing with the machine's core budget:
+	// its estimate, and while State is JobQueued what it waits for. It
+	// is set for a live job, and for one asked about by id.
+	Admission *JobAdmission `json:"admission,omitempty"`
 }
 
 var currentJobID string
@@ -450,6 +461,8 @@ func EnterJob() (finish func(exitCode int)) {
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID
+	var job Job
+	_ = readJSONFile(filepath.Join(dir, "job.json"), &job) // without it the job runs unadmitted
 	warnIfThrottled()
 	// Recipes see which job they run in, and a job one of them submits
 	// records it as its parent (JobOrigin.ParentJob).
@@ -466,6 +479,16 @@ func EnterJob() (finish func(exitCode int)) {
 			}
 		}
 	}
+	if ledger != nil && job.ID == jobID {
+		if job.Origin == nil {
+			job.Origin = jobOriginFromEnv(job.Env)
+		}
+		// AdmitJob, called before the job's work starts, waits here for
+		// the machine's core budget.
+		thisJob.mu.Lock()
+		thisJob.job, thisJob.ledger = &job, ledger
+		thisJob.mu.Unlock()
+	}
 
 	// Serialize shutdown between SIGTERM and normal return so SIGTERM never
 	// calls os.Exit mid-webhook-delivery while holding a 30 s delivery claim.
@@ -478,6 +501,7 @@ func EnterJob() (finish func(exitCode int)) {
 		case <-sigCh:
 			finishMu.Lock()
 			killActiveRecipes(3 * time.Second)
+			leaveAdmission(143, false)
 			if lease != nil {
 				_ = lease.Release()
 			}
@@ -501,6 +525,10 @@ func EnterJob() (finish func(exitCode int)) {
 		if !cancelled {
 			_ = writeJSONFile(filepath.Join(dir, "result"), &jobResult{ExitCode: exitCode, Finished: time.Now()})
 		}
+		// What the run cost is kept before the job is seen to end, so the
+		// next run of the same work, started the moment this one ends,
+		// is estimated from it.
+		leaveAdmission(exitCode, !cancelled)
 		if lease != nil {
 			_ = lease.Release()
 		}
@@ -534,7 +562,17 @@ func jobStatusOf(id string, sweep bool) (*JobStatus, error) {
 	if sweep {
 		ledger.SweepJobNotices()
 	}
-	return readJobStatusWithLedger(ledger, dir)
+	st, err := readJobStatusWithLedger(ledger, dir)
+	if err != nil {
+		return nil, err
+	}
+	if st.Admission == nil {
+		// An ended job's estimate is still worth showing.
+		if st.Admission, err = ledger.JobAdmission(st.ID); err != nil && !isBusy(err) {
+			return nil, err
+		}
+	}
+	return st, nil
 }
 
 func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
@@ -562,6 +600,14 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 	switch {
 	case running:
 		st.State = JobRunning
+		// A busy ledger leaves the job shown as running: the next look
+		// says whether it is queued.
+		if adm, err := ledger.JobAdmission(st.ID); err == nil && adm != nil {
+			st.Admission = adm
+			if adm.Queued {
+				st.State = JobQueued
+			}
+		}
 	case fileExists(filepath.Join(dir, "cancelled")):
 		st.State = JobCancelled
 	case readJSONFile(filepath.Join(dir, "result"), &res) == nil:
@@ -612,7 +658,7 @@ func jobWorkerAlive(ledger *Ledger, id string) bool {
 // and its worker is gone.
 func waitIsOver(ledger *Ledger, id string, st *JobStatus) bool {
 	switch st.State {
-	case JobRunning:
+	case JobQueued, JobRunning:
 		return false
 	case JobInterrupted:
 		return !jobWorkerAlive(ledger, id)
@@ -672,7 +718,7 @@ func listJobs(sweep bool) ([]*JobStatus, error) {
 		if err != nil {
 			continue // a directory still being created, or damaged
 		}
-		if st.State == JobRunning {
+		if st.State.Live() {
 			st.Leases = leasesByJob[st.ID]
 		}
 		jobs = append(jobs, st)
@@ -900,7 +946,7 @@ func resumeJobProcess(exe, id string, onlyInterrupted bool) (*exec.Cmd, int64, e
 	if err != nil {
 		return nil, 0, err
 	}
-	if st.State == JobRunning {
+	if st.State.Live() {
 		// Its lease may have lapsed in a stall, but its runner is alive
 		// (🎯T28): a second launch would collide with it (🎯T30).
 		return nil, 0, errJobRunning

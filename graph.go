@@ -724,6 +724,38 @@ func (g *Graph) HasRuleFor(path string) bool {
 	return false
 }
 
+// DeclaredNeeds returns the largest [needs:] CPU declaration among the
+// rules that building targets can reach: what a detached job running them
+// declares for admission (admission.go). A target with no rule is a file
+// and declares nothing.
+func (g *Graph) DeclaredNeeds(targets []string) CapacityNeeds {
+	var out CapacityNeeds
+	visited := map[string]bool{}
+	var visit func(target string)
+	visit = func(target string) {
+		if visited[target] {
+			return
+		}
+		visited[target] = true
+		rule, err := g.Resolve(target)
+		if err != nil {
+			return
+		}
+		out.CPUCores = max(out.CPUCores, rule.needs.CPUCores)
+		out.CPUPct = max(out.CPUPct, rule.needs.CPUPct)
+		for _, p := range rule.prereqs {
+			visit(p)
+		}
+		for _, p := range rule.orderOnlyPrereqs {
+			visit(p)
+		}
+	}
+	for _, t := range targets {
+		visit(t)
+	}
+	return out
+}
+
 // PrintGraph prints the dependency subgraph rooted at the given targets as DOT.
 func (g *Graph) PrintGraph(targets []string) error {
 	fmt.Println("digraph cv {")

@@ -110,8 +110,12 @@ type jobPageData struct {
 	Started   time.Time  `json:"started"`
 	Finished  *time.Time `json:"finished,omitempty"`
 	Attempts  int        `json:"attempts"`
-	Steps     []jobStep  `json:"steps"`
-	Log       []string   `json:"log"`
+	// While the job is queued for the machine's cores: what it waits
+	// for. Estimate is the cores it reserves and where the figure is from.
+	Waiting  string    `json:"waiting,omitempty"`
+	Estimate string    `json:"estimate,omitempty"`
+	Steps    []jobStep `json:"steps"`
+	Log      []string  `json:"log"`
 	// True while the job runs: the page reloads itself.
 	Live bool `json:"live"`
 	// The job's human gates, and how many gates wait on any job.
@@ -178,7 +182,7 @@ func checklist(started, planned []string, state JobState) []jobStep {
 		s := jobStep{Text: text, State: "done"}
 		if i == len(started)-1 {
 			switch state {
-			case JobRunning:
+			case JobQueued, JobRunning:
 				s.State = "current"
 			case JobDone:
 				s.State = "done"
@@ -294,9 +298,15 @@ func (p *jobPages) data(id string) (*jobPageData, int, error) {
 		Dir:      st.Dir,
 		Started:  st.Created,
 		Attempts: st.Attempts,
-		Live:     st.State == JobRunning,
+		Live:     st.State.Live(),
 	}
 	_, _, d.Command = describeArgs(st.Args)
+	if a := st.Admission; a != nil {
+		d.Estimate = a.Estimate()
+		if st.State == JobQueued {
+			d.Waiting = a.Reason
+		}
+	}
 	if st.Origin != nil {
 		d.ParentJob = st.Origin.ParentJob
 	}
@@ -419,7 +429,7 @@ const pageStyle = `<style>
 body{background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0;padding:24px 16px}
 main{max-width:860px;margin:0 auto}
 h1{font-size:22px;margin:0 0 4px}
-.state{font-weight:600}.running{color:var(--cur)}.done{color:var(--ok)}.failed,.cancelled,.interrupted{color:var(--bad)}
+.state{font-weight:600}.running,.queued{color:var(--cur)}.done{color:var(--ok)}.failed,.cancelled,.interrupted{color:var(--bad)}
 dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 16px;margin:12px 0 20px;color:var(--muted)}
 dd{margin:0;color:var(--fg);overflow-wrap:anywhere}
 code,pre{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
@@ -447,6 +457,7 @@ var jobPageTemplate = template.Must(template.Must(template.New("job").Funcs(page
 {{if .OpenGates}}<a class="banner" href="/gates">{{.OpenGates}} gate{{if gt .OpenGates 1}}s{{end}} waiting for you</a>{{end}}
 <h1>Job {{.ID}}{{with .Label}}: {{.}}{{end}}</h1>
 <div class="state {{.State}}">{{.State}}{{with .ExitCode}}, exit status {{.}}{{end}}{{if .Live}} <span class="muted">· updates every ` + fmt.Sprint(jobPageRefreshSeconds) + ` s</span>{{end}}</div>
+{{with .Waiting}}<p class="about">Not started yet: {{.}}. It starts by itself.</p>{{end}}
 {{with .About}}<p class="about">{{.}}</p>{{end}}
 <dl>
 <dt>Command</dt><dd><code>{{join .Command}}</code></dd>
@@ -454,6 +465,7 @@ var jobPageTemplate = template.Must(template.Must(template.New("job").Funcs(page
 <dt>Started</dt><dd>{{when .Started}}</dd>
 {{with .Finished}}<dt>Ended</dt><dd>{{when .}}</dd>{{end}}
 {{if gt .Attempts 1}}<dt>Attempts</dt><dd>{{.Attempts}}</dd>{{end}}
+{{with .Estimate}}<dt>Estimate</dt><dd>{{.}}</dd>{{end}}
 {{with .ParentJob}}<dt>Started from</dt><dd><a href="/jobs/{{.}}">job {{.}}</a></dd>{{end}}
 {{range .Meta}}<dt>{{.Key}}</dt><dd>{{.Value}}</dd>{{end}}
 </dl>

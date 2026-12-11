@@ -48,6 +48,11 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
+	cleanup, err := isolateAdmission()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	dir, err := os.MkdirTemp("", "cv-bin-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -65,7 +70,34 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
+	cleanup()
 	os.Exit(code)
+}
+
+// roomyAdmission is an admission budget no test reaches, so the jobs of
+// tests about something else all start at once, as they did before every
+// job was admitted against the machine's cores. Tests of admission write
+// their own.
+const roomyAdmission = "cores: 100000\nunknown_jobs: 100000\n"
+
+// isolateAdmission points every cv the suite starts at a config directory
+// holding roomyAdmission, and at a loadmon address nothing answers, so a
+// loadmon running on this machine decides nothing in a test.
+func isolateAdmission() (cleanup func(), err error) {
+	dir, err := os.MkdirTemp("", "cv-config-")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "admission.yaml"), []byte(roomyAdmission), 0o644); err != nil {
+		return nil, err
+	}
+	if err := os.Setenv("CV_CONFIG_HOME", dir); err != nil {
+		return nil, err
+	}
+	if err := os.Setenv("CV_LOADMON_URL", "http://127.0.0.1:1"); err != nil {
+		return nil, err
+	}
+	return func() { os.RemoveAll(dir) }, nil
 }
 
 func TestTheSuiteCannotReachTheOutsideWorld(t *testing.T) {

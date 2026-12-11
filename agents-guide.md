@@ -495,6 +495,7 @@ cv -open $id                     # open an existing job's page
 
 | State | Meaning |
 |---|---|
+| `queued` | Waiting for the machine's core budget; nothing of the job has started (see below) |
 | `running` | The job holds a live lease in the ledger |
 | `done` / `failed` | It exited 0 / non-zero and released its lease |
 | `cancelled` | Stopped by `--cancel` |
@@ -509,6 +510,73 @@ interrupted), pass `--webhook URL` (or `CV_WEBHOOK_URL`) and optionally
 delivery). Inside a T3 Code thread (`T3CODE_THREAD_ID` and
 `T3CODE_CLI_PATH`), cv notifies the thread automatically unless
 `--webhook` or `--no-notify` is set.
+
+### Queued jobs: every job is admitted against the machine's cores
+
+Every `cv -d` job, in every repository, reserves CPU cores from one
+machine-wide budget before any of its work starts. There is no flag to
+skip this. A job that does not fit is `queued`:
+
+```
+$ cv -d -wait gate
+2310
+cv: job 2310 queued: waiting for 6 cores; 14 of 16 in use by jobs 2301, 2305; 2 jobs ahead
+cv: job 2310 started after 3m12s queued
+cv: job 2310 done
+```
+
+**A queued job is healthy.** It has started no recipe and no command, so
+none of its own timeouts is running, and it starts by itself when there
+is room. Do not cancel it, submit it again, or wrap it in a shorter
+timeout: each of those only puts the work at the back of the queue, or
+adds a second copy of it. Wait for it as for any job: `cv -wait ID` and
+`cv -d -wait` say why it is queued, keep waiting, and exit with the job's
+own status. If a `timeout` around the wait ends it, wait again (the loop
+below).
+
+Where the reason shows: the job's log, `cv -status` (state `queued`, and
+a line per queued job under the table), `cv -status ID`, `cv -wait`, the
+job page, and `cv_jobs` and `cv_job` over MCP (`state: "queued"`, with
+`queued.reason`, `queued.ahead` and `queued.waited_seconds`).
+
+What a job reserves is an estimate of the cores it uses, shown by
+`cv -status ID` with where it came from:
+
+| Source | Meaning |
+|---|---|
+| `declared` | `-needs cpu=N` on the command, or the largest `[needs: cpu=N]` among the rules the job can reach. A declaration overrides what was measured. |
+| `history` | Measured by cv on earlier runs: the CPU time of every process the job started and waited for, over the time it ran. The highest of the last ten runs of the same command from the same place in the same repository (every worktree of a repository shares its history); else of runs with the same `-label` there; else the median of that repository's recent runs. |
+| `default` | Nothing known: 4 cores. No more than two such jobs run at once. After one run the job has history. |
+| `parent` | The job was started from inside a running job (`cv -d` in a recipe). It draws on that job's reservation and never queues, so a recipe that runs `cv -d -wait` cannot wait on itself. |
+
+So give work that recurs a stable command line or a stable `-label`: a
+script with a new random name each time has no history of its own. cv
+does not see CPU used by processes a job leaves behind without waiting
+for them (a Gradle or Bazel daemon, a simulator, a container). Declare
+`-needs cpu=N` for a job whose work happens there.
+
+Admission is in queue order: `-priority N` first, then arrival, a
+waiting job gaining one level a minute. Nothing behind the first job in
+the queue starts before it. A job too big for the budget runs when
+nothing else is running. And nothing waits for ever: if no job has been
+admitted for 10 minutes, the first in the queue is admitted although it
+does not fit.
+
+The budget is `cores` in `~/.config/cv/admission.yaml` (beside
+`pools.yaml`; `$CV_CONFIG_HOME` or `$XDG_CONFIG_HOME/cv` move both). With
+no file it is the machine's logical core count, with no over-commit.
+Agents do not change it.
+
+```yaml
+cores: 16          # how many cores' worth of jobs run at once
+default_cores: 4   # a job with no history
+unknown_jobs: 2    # how many of those run at once
+```
+
+When loadmon reports the machine's CPU or memory as critical, no job is
+admitted until it eases. Without loadmon, jobs are admitted on the budget
+alone, and each job's log says so once. Pools, `[needs:]` on rules and
+`[preempt:]` work as before, inside an admitted job.
 
 ### Start and wait: `cv -d -wait`
 

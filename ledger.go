@@ -263,6 +263,28 @@ const ledgerMigrateV8ToV9 = `
 ALTER TABLE lease ADD COLUMN capacity TEXT NOT NULL DEFAULT '';
 `
 
+// What each run of a detached job cost, for the next run's estimate
+// (admission.go, 🎯T32). This table is added without a new schema version,
+// and made on every open if it is missing: a cv from before it reads and
+// writes the rest of the ledger as it always did, so the jobs such a cv is
+// still running when a newer cv first opens the ledger are not locked out
+// of it, as a version they do not know would lock them out.
+const ledgerJobCost = `
+CREATE TABLE IF NOT EXISTS job_cost (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id    TEXT    NOT NULL CHECK (job_id <> ''),
+    repo      TEXT    NOT NULL,
+    command   TEXT    NOT NULL,
+    label     TEXT    NOT NULL DEFAULT '',
+    run_ms    INTEGER NOT NULL,
+    cpu_ms    INTEGER NOT NULL,
+    exit_code INTEGER NOT NULL,
+    ended_at  TEXT    NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS job_cost_repo ON job_cost (repo);
+`
+
 // A detached job's submission key (job.go) is claimed here exactly once,
 // so a request that reaches the daemon and is then retried locally
 // launches one job, not two.
@@ -373,7 +395,8 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 		}
 		switch {
 		case version == ledgerSchemaVersion:
-			return nil
+			_, err := tx.Exec(ledgerJobCost)
+			return err
 		case version > ledgerSchemaVersion:
 			return fmt.Errorf("%s was written by a newer cv (schema %d, this cv knows %d)", path, version, ledgerSchemaVersion)
 		case version == 0:
@@ -421,6 +444,9 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 					return err
 				}
 			}
+		}
+		if _, err := tx.Exec(ledgerJobCost); err != nil {
+			return err
 		}
 		// PRAGMA takes no bound parameters; the value is a constant.
 		_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", ledgerSchemaVersion))
@@ -523,6 +549,9 @@ type LeaseRequest struct {
 	Token    string // UUID identifying the process/recipe holding this lease
 	JobID    string // detached job id owning this pool request, if any
 	Preempt  string // PreemptNever (default), PreemptKill, or PreemptPause
+	// Grant, when set, is recorded with the waiter from the moment it
+	// queues: a job's estimate of the cores it will use (admission.go).
+	Grant string
 	// Attempt, when positive, makes ClaimImmediate a compare-and-set: the
 	// claim succeeds only as the pool's Attempt-th lease ever. A job's
 	// launches are the leases on its job pool, so a launcher that saw N
@@ -556,9 +585,9 @@ func (l *Ledger) Enqueue(req *LeaseRequest) (int64, error) {
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		now := l.uptimeMS()
 		res, err := tx.Exec(`
-			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, preempt, boot_id, queued_up_ms, expires_up_ms, queued_at)
-			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
-			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, req.JobID, normalizePreempt(req.Preempt), l.clock.BootID(),
+			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, preempt, capacity, boot_id, queued_up_ms, expires_up_ms, queued_at)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, req.JobID, normalizePreempt(req.Preempt), req.Grant, l.clock.BootID(),
 			now, now+leaseTTL.Milliseconds(), l.wallText())
 		if err != nil {
 			return err
@@ -1397,7 +1426,8 @@ type PoolSnapshot struct {
 }
 
 // PoolSnapshots returns every configured or active user pool (excluding
-// internal "job:*" liveness leases), sorted by pool name, with holders in
+// internal "job:*" liveness leases and the jobs' "sys:cores" reservations,
+// which JobAdmission reports), sorted by pool name, with holders in
 // admission order and waiters in priority+aging order.
 func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error) {
 	byPool := map[string]*PoolSnapshot{}
@@ -1417,9 +1447,9 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 			SELECT id, pool, state, owner, job_id, pid, pgid, priority,
 			       queued_up_ms, expires_up_ms, queued_at, COALESCE(admitted_at, '')
 			FROM lease
-			WHERE pool NOT LIKE 'job:%' AND `+leaseCounts+`
+			WHERE pool NOT LIKE 'job:%' AND pool <> ? AND `+leaseCounts+`
 			ORDER BY id`,
-			boot, now)
+			coresPoolName, boot, now)
 		if err != nil {
 			return err
 		}

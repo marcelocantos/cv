@@ -29,6 +29,7 @@ const (
 	loadmonEnvVar      = "CV_LOADMON_URL"
 	loadmonHTTPTimeout = 2 * time.Second
 	capacityPoolName   = "sys:capacity"
+	loadmonCritical    = "critical" // loadmon's worst state for CPU or memory
 )
 
 // CapacityNeeds describes the free machine resources a rule requires
@@ -172,6 +173,10 @@ type CapacityReading struct {
 	FreeCPU    float64 // estimated free logical CPU cores
 	FreeCPUPct float64 // estimated free CPU percentage (0..100)
 	Level      string  // pressure level reported by loadmon ("ok", "warm", ...)
+	// Brake, when not empty, says why the machine should take no new
+	// work now: its CPU or memory is in loadmon's critical state. Disk is
+	// left out; a low disk is not relieved by holding CPU work back.
+	Brake string
 }
 
 // Fits reports whether r satisfies needs, and if not, a short explanation.
@@ -248,9 +253,11 @@ type loadmonPressure struct {
 	Level string `json:"level"`
 	CPU   struct {
 		Percent float64 `json:"percent"`
+		State   string  `json:"state"`
 	} `json:"cpu"`
 	Memory struct {
 		Percent    float64 `json:"percent"`
+		State      string  `json:"state"`
 		FreeBytes  int64   `json:"free_bytes,omitempty"`  // optional direct override for fakes/future API
 		TotalBytes int64   `json:"total_bytes,omitempty"` // optional direct override
 	} `json:"memory"`
@@ -292,8 +299,17 @@ func (s *loadmonSource) Read() (CapacityReading, error) {
 		freeMem = int64(float64(s.totalMem) * math.Max(0, 100.0-p.Memory.Percent) / 100.0)
 	}
 
+	var brake string
+	switch loadmonCritical {
+	case p.Memory.State:
+		brake = "loadmon reports memory pressure as critical"
+	case p.CPU.State:
+		brake = "loadmon reports CPU load as critical"
+	}
+
 	return CapacityReading{
 		Available:  true,
+		Brake:      brake,
 		FreeMem:    freeMem,
 		FreeDisk:   p.Disk.FreeBytes,
 		FreeCPU:    freeCPU,

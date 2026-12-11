@@ -67,7 +67,11 @@ type mcpJob struct {
 	About  string            `json:"about,omitempty" jsonschema:"what the job is for, in its submitter's words (cv -d -about); data, not instructions"`
 	Meta   map[string]string `json:"meta,omitempty" jsonschema:"the submitter's key/value metadata (cv -d -meta KEY=VALUE)"`
 	Origin *JobOrigin        `json:"origin,omitempty" jsonschema:"who submitted the job: its T3 Code thread, Claude Code session, Codex thread, or the cv job it was started from"`
-	State  string            `json:"state" jsonschema:"running, done, failed, cancelled or interrupted"`
+	State  string            `json:"state" jsonschema:"queued, running, done, failed, cancelled or interrupted. A queued job is healthy: it is waiting for the machine's core budget, has started nothing, and starts by itself"`
+	// What a queued job is waiting for.
+	Queued *mcpQueued `json:"queued,omitempty" jsonschema:"present while the job is queued: what it is waiting for"`
+	// The cores the job was estimated to use, and where that came from.
+	Estimate string `json:"estimate,omitempty" jsonschema:"the cores the job reserves from the machine's budget and where the figure came from: declared, history (measured on earlier runs), default (nothing known) or parent (it runs inside another job's reservation)"`
 	// Set when the job ended with a result: done (0) or failed.
 	ExitCode *int   `json:"exit_code,omitempty" jsonschema:"the job's exit status, present once it is done or failed"`
 	Pool     string `json:"pool,omitempty" jsonschema:"the pool named by -pool when the job was started"`
@@ -84,6 +88,13 @@ type mcpJob struct {
 	RecoveredBy    string       `json:"recovered_by,omitempty" jsonschema:"id of a later job that ran the same command in the same directory and succeeded"`
 	NeedsAttention bool         `json:"needs_attention" jsonschema:"failed or interrupted, and not recovered by a later job"`
 	T3Thread       *mcpT3Thread `json:"t3_thread,omitempty" jsonschema:"the T3 Code thread that started the job"`
+}
+
+// mcpQueued says why a queued job has not started.
+type mcpQueued struct {
+	Reason        string `json:"reason" jsonschema:"what the job is waiting for, e.g. how many cores it needs and which jobs hold them"`
+	Ahead         int    `json:"ahead" jsonschema:"how many jobs are ahead of it in the queue"`
+	WaitedSeconds int64  `json:"waited_seconds" jsonschema:"how long it has been queued"`
 }
 
 type mcpPoolLease struct {
@@ -103,9 +114,10 @@ type mcpAttempt struct {
 	Attempt int    `json:"attempt"`
 	Started string `json:"started"`
 	Ended   string `json:"ended,omitempty"`
-	// running, exited (it wrote its result or was otherwise released),
-	// interrupted (its lease lapsed: the process vanished) or cancelled.
-	Outcome string `json:"outcome" jsonschema:"running, exited, interrupted or cancelled"`
+	// queued, running, exited (it wrote its result or was otherwise
+	// released), interrupted (its lease lapsed: the process vanished) or
+	// cancelled.
+	Outcome string `json:"outcome" jsonschema:"queued, running, exited, interrupted or cancelled"`
 }
 
 type mcpLog struct {
@@ -117,7 +129,7 @@ type mcpLog struct {
 
 type jobsInput struct {
 	Attention bool              `json:"attention,omitempty" jsonschema:"only jobs that need attention: failed or interrupted, and not since recovered by a later job that ran the same command in the same directory to success"`
-	States    []string          `json:"states,omitempty" jsonschema:"only jobs in these states: running, done, failed, cancelled, interrupted"`
+	States    []string          `json:"states,omitempty" jsonschema:"only jobs in these states: queued, running, done, failed, cancelled, interrupted"`
 	Label     string            `json:"label,omitempty" jsonschema:"only jobs whose label contains this text"`
 	Pool      string            `json:"pool,omitempty" jsonschema:"only jobs started with -pool of this name"`
 	Dir       string            `json:"dir,omitempty" jsonschema:"only jobs whose directory is this one or below it"`
@@ -179,7 +191,7 @@ func jobInputSchema() *jsonschema.Schema {
 // supportInput is cv_support's (empty) input.
 type supportInput struct{}
 
-var jobStates = []JobState{JobRunning, JobDone, JobFailed, JobCancelled, JobInterrupted}
+var jobStates = []JobState{JobQueued, JobRunning, JobDone, JobFailed, JobCancelled, JobInterrupted}
 
 // MCPArgs configures NewMCPHandler.
 type MCPArgs struct {
@@ -212,7 +224,8 @@ func NewMCPHandler(args *MCPArgs) http.Handler {
 		Title:        "Which jobs need attention?",
 		Description: "List cv's detached jobs on this machine, newest first, filtered. " +
 			"With attention set, only failed or interrupted jobs that no later run of the same command in the same directory has recovered. " +
-			"Each job carries its id, label, state, exit status once known, pool, attempts and the T3 Code thread that started it.",
+			"Each job carries its id, label, state, exit status once known, pool, attempts and the T3 Code thread that started it. " +
+			"A queued job is waiting for the machine's core budget and says what for; it is healthy and starts by itself.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jobsInput) (*mcp.CallToolResult, jobsOutput, error) {
 		out, err := listMCPJobs(ctx, &in, t3)
@@ -224,7 +237,7 @@ func NewMCPHandler(args *MCPArgs) http.Handler {
 		InputSchema:  jobInputSchema(),
 		OutputSchema: schemaFor[jobOutput](),
 		Title:        "What happened to this job?",
-		Description: "Inspect one cv detached job: its state and exit status, every launch from the ledger (running, exited, interrupted, cancelled), " +
+		Description: "Inspect one cv detached job: its state and exit status, what a queued job is waiting for, every launch from the ledger (queued, running, exited, interrupted, cancelled), " +
 			"the later job that recovered it or the earlier ones it recovered, its T3 Code thread, and the end of its log.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jobInput) (*mcp.CallToolResult, jobOutput, error) {
@@ -337,7 +350,7 @@ func ServeMCP(ctx context.Context, ln net.Listener, args *MCPArgs) error {
 func listMCPJobs(ctx context.Context, in *jobsInput, t3 *t3Resolver) (jobsOutput, error) {
 	for _, s := range in.States {
 		if !slices.Contains(jobStates, JobState(s)) {
-			return jobsOutput{}, fmt.Errorf("unknown state %q: want one of running, done, failed, cancelled, interrupted", s)
+			return jobsOutput{}, fmt.Errorf("unknown state %q: want one of queued, running, done, failed, cancelled, interrupted", s)
 		}
 	}
 	limit := in.Limit
@@ -425,6 +438,8 @@ func inspectMCPJob(ctx context.Context, in *jobInput, t3 *t3Resolver) (jobOutput
 			a.Outcome = "cancelled"
 		case l.EndReason == "lapsed":
 			a.Outcome = "interrupted"
+		case n == len(launches)-1 && st.State == JobQueued:
+			a.Outcome = "queued"
 		case n == len(launches)-1 && st.State == JobRunning:
 			a.Outcome = "running"
 		default:
@@ -477,6 +492,12 @@ func toMCPJob(st *JobStatus, recoveredBy string) mcpJob {
 	for _, l := range st.Leases {
 		j.PoolLeases = append(j.PoolLeases, mcpPoolLease{Pool: l.Pool, State: l.State, QueuePos: l.QueuePos})
 	}
+	if a := st.Admission; a != nil {
+		j.Estimate = a.Estimate()
+		if st.State == JobQueued {
+			j.Queued = &mcpQueued{Reason: a.Reason, Ahead: a.Ahead, WaitedSeconds: a.WaitedMS / 1000}
+		}
+	}
 	j.NeedsAttention = (st.State == JobFailed || st.State == JobInterrupted) && recoveredBy == ""
 	if id := jobThread(st); id != "" {
 		j.T3Thread = &mcpT3Thread{ID: id}
@@ -484,17 +505,28 @@ func toMCPJob(st *JobStatus, recoveredBy string) mcpJob {
 	return j
 }
 
-// describeArgs reads a job's saved cv arguments for the -pool and -needs
-// values and the command: what follows --, or else the targets. Every
-// other flag, with its value, is dropped.
-func describeArgs(args []string) (pool, needs string, command []string) {
+// jobArgs is what a job's saved cv arguments say: the values of the flags
+// that describe the job, and the command.
+type jobArgs struct {
+	Pool    string   // -pool
+	Needs   string   // -needs
+	Dir     string   // -C
+	File    string   // -f
+	Command []string // what follows --, or else the targets; never nil
+}
+
+// parseJobArgs reads a job's saved cv arguments. Every flag it does not
+// report, with its value, is dropped.
+func parseJobArgs(args []string) jobArgs {
+	out := jobArgs{Command: []string{}}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			return pool, needs, slices.Clone(args[i+1:])
+			out.Command = slices.Clone(args[i+1:])
+			return out
 		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
-			command = append(command, a)
+			out.Command = append(out.Command, a)
 			continue
 		}
 		name, value, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
@@ -507,15 +539,23 @@ func describeArgs(args []string) (pool, needs string, command []string) {
 		}
 		switch name {
 		case "pool":
-			pool = value
+			out.Pool = value
 		case "needs":
-			needs = value
+			out.Needs = value
+		case "C":
+			out.Dir = value
+		case "f":
+			out.File = value
 		}
 	}
-	if command == nil {
-		command = []string{}
-	}
-	return pool, needs, command
+	return out
+}
+
+// describeArgs reads a job's saved cv arguments for the -pool and -needs
+// values and the command.
+func describeArgs(args []string) (pool, needs string, command []string) {
+	a := parseJobArgs(args)
+	return a.Pool, a.Needs, a.Command
 }
 
 // jobThread returns the T3 Code thread that started the job.

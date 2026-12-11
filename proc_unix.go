@@ -11,6 +11,17 @@ import (
 	"time"
 )
 
+// childCPUTime returns the CPU time, user and system, of every process
+// this one started and has waited for, and of theirs in turn. A process
+// its parent never waited for is not in it.
+func childCPUTime() (time.Duration, bool) {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_CHILDREN, &ru); err != nil {
+		return 0, false
+	}
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano()), true
+}
+
 // detachedProcAttr puts a detached job in a new session: no controlling
 // terminal, and a process group of its own that the caller's signals do
 // not reach.

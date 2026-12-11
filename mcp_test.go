@@ -154,8 +154,12 @@ func TestMCPAnswersWhichJobsNeedAttentionAndWhatHappened(t *testing.T) {
 		t.Fatalf("cv_job %s = %+v, want failed after one launch that exited", failed.ID, what)
 	}
 	// A CI runner may itself run throttled, and then the job's log starts
-	// with cv's priority warning (🎯T31); this test is about the rest.
-	lines := slices.DeleteFunc(slices.Clone(what.Log.Lines), func(l string) bool { return strings.HasPrefix(l, throttleWarning) })
+	// with cv's priority warning (🎯T31); and with no loadmon answering,
+	// it says once that the job was admitted on the core budget alone
+	// (🎯T32). This test is about the rest.
+	lines := slices.DeleteFunc(slices.Clone(what.Log.Lines), func(l string) bool {
+		return strings.HasPrefix(l, throttleWarning) || strings.HasPrefix(l, loadmonAbsentNote)
+	})
 	if !slices.Equal(lines, []string{"missing ok"}) || what.Log.Truncated {
 		t.Fatalf("log = %+v, want the one line the job wrote", what.Log)
 	}

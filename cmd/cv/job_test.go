@@ -620,12 +620,16 @@ func TestARunningNodesOutputIsInTheLogUnderParallelExecution(t *testing.T) {
 	}
 }
 
-// withoutPriorityWarning drops the line a job's log starts with when the
-// process that started it runs throttled, as a CI runner may (🎯T31).
+// withoutPriorityWarning drops the lines of cv's own that a job's log may
+// start with: the warning when the process that started it runs throttled,
+// as a CI runner may (🎯T31), and the note that no loadmon answered, so
+// the job was admitted on the core budget alone (🎯T32).
 func withoutPriorityWarning(log string) string {
-	first, rest, ok := strings.Cut(log, "\n")
-	if ok && strings.HasPrefix(first, "cv: warning: this job runs at ") {
-		return rest
+	for {
+		first, rest, ok := strings.Cut(log, "\n")
+		if !ok || !(strings.HasPrefix(first, "cv: warning: this job runs at ") || strings.HasPrefix(first, "cv: loadmon unavailable at ")) {
+			return log
+		}
+		log = rest
 	}
-	return log
 }

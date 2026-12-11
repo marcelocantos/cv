@@ -13,6 +13,7 @@ import (
 
 var errJobsUnsupported = errors.New("detached jobs are not supported on this platform")
 
+func childCPUTime() (time.Duration, bool)    { return 0, false }
 func detachedProcAttr() *syscall.SysProcAttr { return nil }
 func recipeProcAttr() *syscall.SysProcAttr   { return nil }
 func pgidHasToken(pgid int, token string) bool {

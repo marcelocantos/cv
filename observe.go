@@ -255,7 +255,7 @@ func Observe(ctx context.Context, args *ObserveArgs) error {
 	found := 0
 	for _, st := range jobs {
 		n, ok := notices[st.ID]
-		if !ok || st.State == JobRunning || state.Jobs[st.ID] != nil {
+		if !ok || st.State.Live() || state.Jobs[st.ID] != nil {
 			continue
 		}
 		end := ended[st.ID]

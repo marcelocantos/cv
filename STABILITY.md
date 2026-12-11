@@ -245,9 +245,11 @@ Stability: **Needs review** — format is functional but may gain fields (e.g. b
 
 ### Machine-wide ledger
 
-`~/.local/state/cv/ledger.db` (SQLite) records detached jobs, pool holders and
-notices. The schema is versioned (`ledgerSchemaVersion`, currently 8); an older
-cv refuses a newer schema.
+`~/.local/state/cv/ledger.db` (SQLite) records detached jobs, pool holders,
+notices and what each job cost. The schema is versioned (`ledgerSchemaVersion`,
+currently 9); an older cv refuses a newer schema. The `job_cost` table was
+added without a new version, so that jobs an older cv is still running keep
+their access to the ledger across an upgrade.
 
 Stability: **Needs review** — added since v0.10; schema migrates forward only.
 
@@ -257,6 +259,20 @@ Maps pool names to sizes; an unlisted pool admits one job at a time. The
 directory honours `$CV_CONFIG_HOME`, then `$XDG_CONFIG_HOME/cv`.
 
 Stability: **Needs review** — added since v0.10.
+
+### Admission configuration (`~/.config/cv/admission.yaml`)
+
+`cores` (the machine-wide budget of CPU cores for detached jobs; default the
+logical core count), `default_cores` (a job with no history; default 4) and
+`unknown_jobs` (how many such jobs run at once; default 2). Same directory
+rules as `pools.yaml`. Every detached job is admitted against the budget; a
+job that does not fit has the state `queued`, shown with its reason by
+`--status`, `--wait`, the job page and MCP (`queued`, `estimate`). In
+`--status --json` a job carries `admission` (`queued`, `cores`, `source`,
+`basis`, `reason`, `ahead`, `waited_ms`, `forced`).
+
+Stability: **Needs review** — added with admission by default (🎯T32); the
+reason text is for people and agents to read, not to parse.
 
 ### Job notifications
 

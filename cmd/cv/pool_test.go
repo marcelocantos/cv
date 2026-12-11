@@ -39,7 +39,16 @@ func newMachine(t *testing.T) *machine {
 			t.Fatal(err)
 		}
 	}
+	m.admission(roomyAdmission)
 	return m
+}
+
+// admission writes the machine's admission settings.
+func (m *machine) admission(content string) {
+	m.t.Helper()
+	if err := os.WriteFile(filepath.Join(m.root, "config", "admission.yaml"), []byte(content), 0o644); err != nil {
+		m.t.Fatal(err)
+	}
 }
 
 func (m *machine) shared(name string) string { return filepath.Join(m.root, "shared", name) }

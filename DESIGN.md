@@ -866,6 +866,77 @@ order and check live free capacity from `loadmon`
 `CV_LOADMON_URL`). On a machine without loadmon, cv admits the work and
 warns once. For ad-hoc commands, `--needs` provides the same gate.
 
+### Admission of detached jobs
+
+Pools and `[needs:]` are opt-in, and a machine whose jobs mostly opt out
+is limited by nothing: on one day sixty detached jobs were alive at once,
+fifty-three of them outside every pool. So every detached job is admitted
+against one machine-wide budget of CPU cores, with no way to opt out.
+
+A detached job's own process, before it runs a recipe or a command, joins
+the ledger's `sys:cores` queue with an estimate of the cores it will use,
+and starts its work when the estimates of the running jobs plus its own
+fit the budget. Until then the job's state is `queued`. It has started
+nothing, so no timeout of its own is running; the process that waits is
+the job's supervisor, which is why a queued job needs no daemon to start
+it and survives the daemon being replaced.
+
+The estimate is, in order:
+
+1. **declared**: `--needs cpu=N` on an ad-hoc command, or the largest
+   `[needs: cpu=N]` among the rules the job's targets can reach.
+2. **history**: what cv measured the last times the same work ran. When a
+   job ends its supervisor reads the CPU time of every process it started
+   and waited for (`getrusage(RUSAGE_CHILDREN)`), and the ledger keeps it
+   with the time the job ran, under the job's repository (the main
+   repository of its worktree, plus the directory within it), its command
+   (the targets, or the ad-hoc command line) and its label. The estimate
+   is the highest cores (CPU time over run time) of the last ten runs of
+   the same command there: a run starved by a loaded machine measures
+   low. Failing that, the same from runs with the same label; failing
+   that, the median of the repository's last ten runs, as a prior for a
+   command not seen before.
+3. **default**: 4 cores, and at most two jobs admitted on the default run
+   at once.
+
+A job started from inside a running job draws on that job's reservation
+and is admitted at once: queued behind a parent that is waiting for it,
+it would never start.
+
+The queue is in `--priority` order, then arrival, with the usual aging.
+Admission is strictly from the head, so a large job is not passed for
+ever by small ones. A job with an estimate over the budget is admitted
+when nothing else holds cores. Two rules keep the queue moving: a job
+held only by the limit on jobs without history does not hold up the jobs
+behind it; and when nothing has been admitted for ten minutes the head
+is admitted although it does not fit, so one long-running job cannot
+stop the queue. The budget can then be exceeded by one job every ten
+minutes.
+
+A running job that holds no reservation counts as one core: a job
+started by a cv from before admission, or one whose process has not yet
+reached the queue.
+
+When loadmon reports CPU or memory as critical, nothing is admitted
+until it eases (the ten-minute rule still applies). The budget, not
+loadmon's reading, is the control: a reading lags, and at a load average
+of 258 loadmon's CPU figure was 67%. Without loadmon, jobs are admitted
+on the budget alone and each says so once.
+
+The budget is `cores` in `~/.config/cv/admission.yaml`, by default the
+machine's logical core count:
+
+```yaml
+cores: 16          # how many cores' worth of jobs run at once
+default_cores: 4   # a job with no history
+unknown_jobs: 2    # how many of those run at once
+```
+
+What the measure misses: a process the job leaves behind without waiting
+for it (a build daemon, a simulator, a container) is not in its CPU time,
+and an average over the run hides a short peak. A declaration covers
+both. Memory and disk are not admitted on.
+
 ### Preemption
 
 ```
