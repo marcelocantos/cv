@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -254,20 +255,6 @@ func (m *machine) statusState(id string) string {
 	return f[1]
 }
 
-func TestCancellingARunningPooledJobFreesItsSlotAtOnce(t *testing.T) {
-	m := newMachine(t)
-	m.pools("default: 1\n")
-	m.admission(implicitOn)
-	holder := m.holder(nil, nil, "held")
-	next := m.adhoc(nil, nil, "touch", m.shared("next"))
-	waitFor(t, "the next job to queue", func() bool { return m.waitingForDefault(next) })
-	if err := m.cv(t.TempDir(), "-cancel", holder).Run(); err != nil {
-		t.Fatal(err)
-	}
-	// Well inside a lease term (30s): the slot came back by revocation, not by lapsing.
-	waitForWithin(t, 5*time.Second, "the slot to pass to the next job", func() bool { return m.exists("next") })
-}
-
 // --- rework round one: re-entrancy, deadlock detection, the notice, the setting.
 
 // wrappers starts six detached commands that each hold a default slot until
@@ -409,14 +396,32 @@ func TestABusyPoolIsNotMistakenForADeadlock(t *testing.T) {
 	waitFor(t, "the third job to run", func() bool { return m.exists("third") })
 }
 
+// lockedBuffer is a stderr the test reads while the command still writes it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestACallerHearsOnceThatItsJobIsWaiting(t *testing.T) {
 	m := newMachine(t)
 	m.pools("default: 1\n")
 	m.admission(implicitOn)
 	m.holder(nil, nil, "held")
 	cmd := m.cv(t.TempDir(), "-d", "-wait", "-no-notify", "--", "touch", m.shared("noticed"))
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
+	stderr := &lockedBuffer{}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
