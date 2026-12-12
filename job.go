@@ -450,6 +450,7 @@ func EnterJob() (finish func(exitCode int)) {
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID
+	inheritedJobID = os.Getenv(JobIDEnv) // the submitter's job, if any (admission.go)
 	warnIfThrottled()
 	// Recipes see which job they run in, and a job one of them submits
 	// records it as its parent (JobOrigin.ParentJob).
@@ -807,6 +808,16 @@ func CancelJob(id string) error {
 		}
 		if err := ledger.Revoke(h.ID); err != nil {
 			return err
+		}
+	}
+	// The job's pool leases, a queue place it was waiting in or a slot its
+	// command held, would otherwise stay until they lapse, up to a lease
+	// term after the job is gone, holding the head of the queue.
+	if leases, err := ledger.JobLeases(); err == nil {
+		for _, l := range leases[id] {
+			if err := ledger.Revoke(l.ID); err != nil {
+				return err
+			}
 		}
 	}
 	ledger.DeliverJobNotice(id)

@@ -335,8 +335,14 @@ func realMain() int {
 	}
 
 	if hasCmd {
+		pool, err := cv.ImplicitAdhocPool(*poolFlag)
+		if err != nil {
+			// A bad settings file must not stop every job: run as if off.
+			fmt.Fprintf(os.Stderr, "cv: %s; implicit pool ignored\n", err)
+			pool = *poolFlag
+		}
 		code, err := cv.RunAdhocCommand(&cv.AdhocCommandArgs{
-			Pool:     *poolFlag,
+			Pool:     pool,
 			Needs:    adhocNeeds,
 			Priority: *priority,
 			Argv:     cmdArgv,

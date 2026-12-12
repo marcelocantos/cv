@@ -299,6 +299,18 @@ if nobody else took it meanwhile; if someone did, its recipe is stopped.
 Waiting recipes are admitted highest `-priority N` first (default 0), then
 in order of arrival; waiting a minute is worth one level of priority.
 
+**Implicit pool.** When `~/.config/cv/admission.yaml` holds the line
+`implicit_pool: default`, a detached one-off command (`cv -d -- cmd`) that
+names no `-pool` takes that pool, so it waits its turn instead of running
+at once. While it waits its job is still `running`: `cv -status` shows
+`wait:default(#N)`, `cv -log ID` says `waiting for pool "default"`, and the
+command (with any timeout of its own) has not started; `cv -wait ID` keeps
+waiting and returns the command's own exit status. A job started from
+inside another cv job (it inherited `CV_JOB_ID`) is exempt, so a pooled
+parent waiting on a child cannot deadlock. A cvfile job and a job with an
+explicit `-pool` are unchanged. The file is read for each new job: remove
+the line and the next job runs unpooled again, with no daemon restart.
+
 `[needs: mem=8G cpu=4 disk=10G]` holds a recipe in priority order until
 live free machine capacity (from loadmon at `127.0.0.1:18746`, or
 `$CV_LOADMON_URL`) satisfies the requirement. If loadmon is unavailable,

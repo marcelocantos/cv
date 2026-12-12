@@ -806,6 +806,20 @@ A pool the file does not mention has size 1. A cvfile can therefore name
 a resource without every machine being configured first, and the
 unconfigured case is the safe one.
 
+**Implicit pool (🎯T37).** `~/.config/cv/admission.yaml` (a separate file,
+because an older cv reads every key of `pools.yaml` as a pool) may hold
+`implicit_pool: <pool>`. A detached ad-hoc job whose command names no
+`-pool` then takes that pool through the ordinary pooled path, unless the
+job was started from inside another job. Nesting is read from the
+`CV_JOB_ID` the job's supervisor inherited from its submitter, recorded in
+`EnterJob` before it overwrites the variable with the job's own id; it
+needs no live parent. A parent holding a slot while it waits for a child
+asking for the same pool could otherwise wait for ever. Cvfile jobs take
+none (their pools are per rule), and the file is read for each job, so
+removing the line switches the next job back to unpooled. A cancelled
+job's pool leases are revoked at once, so a waiting job leaves the queue and
+a running one frees its slot without waiting for a lease term to lapse.
+
 A slot is a lease: a row in the machine's ledger, a SQLite database at
 `~/.local/state/cv/ledger.db`. A lease is valid for 30 seconds. The cv
 process that holds one renews it while its recipe runs: it starts trying
