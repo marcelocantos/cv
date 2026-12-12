@@ -66,6 +66,8 @@ func TestImplicitAdhocPool(t *testing.T) {
 func TestImplicitAdhocPoolRejectsABadSettingsFile(t *testing.T) {
 	for _, content := range []string{
 		"implicit_pool: ../etc\n",
+		"implicit_pool: def\n", // half a write must not select a one-slot pool
+		"implicit_pool: lab\n", // only default is accepted
 		"implicit_pool\n",
 		"implicit_pools: default\n", // a typo must not silently mean "off"
 		"implicit_pool: a\nimplicit_pool: b\n",

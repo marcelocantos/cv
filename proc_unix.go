@@ -109,3 +109,12 @@ func resumeVerifiedProcessGroup(pgid int, token string) error {
 	}
 	return signalGroup(pgid, syscall.SIGCONT)
 }
+
+// processGroupOf returns pid's process group, or 0 when it cannot be read.
+func processGroupOf(pid int) int {
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil {
+		return 0
+	}
+	return pgid
+}

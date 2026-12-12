@@ -290,7 +290,7 @@ func realMain() int {
 			Exe:    exe,
 			Dir:    startDir,
 			Args:   withoutDetach(os.Args[1:]),
-			Env:    withoutNotifySecrets(os.Environ()),
+			Env:    cv.WithSubmitGroup(withoutNotifySecrets(os.Environ())),
 			Notify: notify,
 			Label:  *label,
 			About:  *about,
@@ -655,7 +655,7 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 					if h.JobID != "" {
 						lbl = fmt.Sprintf("job:%s (%s)", h.JobID, h.Owner)
 					}
-					parts = append(parts, fmt.Sprintf("hold:%s[p%d]", lbl, h.Priority))
+					parts = append(parts, fmt.Sprintf("hold:%s[p%d, held %s]", lbl, h.Priority, (time.Duration(h.HeldMS)*time.Millisecond).Truncate(time.Second)))
 				}
 				for _, wt := range p.Waiters {
 					lbl := wt.Owner
@@ -700,7 +700,12 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 			os.Exit(128 + int(sig.(syscall.Signal)))
 		}()
 	}
+	// Say once if the job queues for a pool, so a caller whose own timeout
+	// is shorter than the queue knows the job is alive (🎯T37).
+	stopNotice := make(chan struct{})
+	go announcePoolWait(id, stopNotice)
 	st, err := cv.WaitJob(exe, id)
+	close(stopNotice)
 	if err != nil {
 		hold.Release()
 		return 1, err
@@ -716,6 +721,31 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 		return st.ExitCode, nil
 	default:
 		return 1, nil
+	}
+}
+
+// announcePoolWait prints the pool-wait notice for job id the first time
+// the job is found queued for a pool slot, and then stops.
+func announcePoolWait(id string, stop <-chan struct{}) {
+	ledger, err := cv.OpenLedger("")
+	if err != nil {
+		return
+	}
+	defer ledger.Close()
+	for tick := 0; ; tick++ {
+		if notice := cv.PoolWaitNotice(ledger, id); notice != "" {
+			fmt.Fprintln(os.Stderr, notice)
+			return
+		}
+		pause := time.Second
+		if tick > 30 {
+			pause = 5 * time.Second
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(pause):
+		}
 	}
 }
 
@@ -934,6 +964,7 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 	field("dir", j.Dir)
 	field("args", strings.Join(j.Args, " "))
 	field("priority", cv.JobPriority(j))
+	field("note", j.Note)
 	if pools := formatJobPools(j.Leases); pools != "-" {
 		field("pools", pools)
 	}

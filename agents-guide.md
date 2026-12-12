@@ -310,6 +310,13 @@ inside another cv job (it inherited `CV_JOB_ID`) is exempt, so a pooled
 parent waiting on a child cannot deadlock. A cvfile job and a job with an
 explicit `-pool` are unchanged. The file is read for each new job: remove
 the line and the next job runs unpooled again, with no daemon restart.
+A job that holds a slot in a pool and runs cv work needing the same pool
+(a `[pool: default]` rule, a foreground `cv -pool default`) uses its own
+slot instead of queueing for another. If `cv -d -wait` stays silent past
+your timeout, the job may be queued: it prints `job N is waiting for a slot
+in pool default (...)` once; `cv -wait N` keeps waiting. `cv -pools` shows
+how long each holder has held its slot; a command that never ends holds one
+for ever, so give long-running servers their own pool (`-pool NAME`).
 
 `[needs: mem=8G cpu=4 disk=10G]` holds a recipe in priority order until
 live free machine capacity (from loadmon at `127.0.0.1:18746`, or

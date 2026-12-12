@@ -23,3 +23,6 @@ func killVerifiedProcessGroup(pgid int, token string, grace time.Duration) error
 }
 func pauseVerifiedProcessGroup(pgid int, token string) error  { return errJobsUnsupported }
 func resumeVerifiedProcessGroup(pgid int, token string) error { return errJobsUnsupported }
+
+// processGroupOf: process groups are not read on this platform.
+func processGroupOf(pid int) int { return 0 }

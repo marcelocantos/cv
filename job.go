@@ -88,6 +88,7 @@ type JobStatus struct {
 	ExitCode int             `json:"exit_code"`          // meaningful for JobDone and JobFailed
 	Finished time.Time       `json:"finished,omitempty"` // zero unless the job wrote a result
 	Leases   []LeaseSnapshot `json:"leases,omitempty"`   // active user-pool leases held/waited by this job
+	Note     string          `json:"note,omitempty"`     // something cv did to the job that its exit code does not say
 }
 
 var currentJobID string
@@ -450,7 +451,8 @@ func EnterJob() (finish func(exitCode int)) {
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID
-	inheritedJobID = os.Getenv(JobIDEnv) // the submitter's job, if any (admission.go)
+	inheritedJobID = os.Getenv(JobIDEnv)        // the submitter's job, if any (admission.go)
+	_ = os.Remove(filepath.Join(dir, noteFile)) // a resumed attempt starts without the last one's note
 	warnIfThrottled()
 	// Recipes see which job they run in, and a job one of them submits
 	// records it as its parent (JobOrigin.ParentJob).
@@ -558,6 +560,9 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 	running, err := jobIsRunningWithLedger(ledger, st.ID)
 	if err != nil {
 		return nil, err
+	}
+	if note, err := os.ReadFile(filepath.Join(dir, noteFile)); err == nil {
+		st.Note = strings.TrimSpace(string(note))
 	}
 	var res jobResult
 	switch {
@@ -808,16 +813,6 @@ func CancelJob(id string) error {
 		}
 		if err := ledger.Revoke(h.ID); err != nil {
 			return err
-		}
-	}
-	// The job's pool leases, a queue place it was waiting in or a slot its
-	// command held, would otherwise stay until they lapse, up to a lease
-	// term after the job is gone, holding the head of the queue.
-	if leases, err := ledger.JobLeases(); err == nil {
-		for _, l := range leases[id] {
-			if err := ledger.Revoke(l.ID); err != nil {
-				return err
-			}
 		}
 	}
 	ledger.DeliverJobNotice(id)

@@ -1055,6 +1055,7 @@ func (l *Ledger) Queue(pool string) ([]int64, error) {
 type Lease struct {
 	ledger      *Ledger
 	id          int64
+	pool        string // the pool the lease is in (empty for a capacity lease)
 	preempt     string
 	size        int           // the pool's capacity, for Reclaim; 0 when admission was not by count
 	lost        chan struct{} // closed if the lease lapsed or was revoked while held
@@ -1148,6 +1149,8 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 	if err != nil {
 		return nil, err
 	}
+	var lastCheck time.Time
+	var deadlockedSince time.Time
 	for announced := false; ; {
 		standing, lapsed, err := l.tryAdmit(id, args.Size)
 		if isBusy(err) {
@@ -1164,6 +1167,7 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 			lease := &Lease{
 				ledger:  l,
 				id:      id,
+				pool:    args.Pool,
 				preempt: normalizePreempt(args.Preempt),
 				size:    args.Size,
 				lost:    make(chan struct{}),
@@ -1198,6 +1202,24 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 		if !announced && args.Waiting != nil {
 			announced = true
 			args.Waiting()
+		}
+		if time.Since(lastCheck) >= deadlockCheckEvery {
+			lastCheck = time.Now()
+			if cycle, newest := l.poolCycle(args.Pool, args.Size); cycle == "" {
+				deadlockedSince = time.Time{}
+			} else {
+				if deadlockedSince.IsZero() {
+					deadlockedSince = time.Now()
+				}
+				if newest == id && time.Since(deadlockedSince) >= deadlockAfter() {
+					msg := cycle + "; failing the newest waiter (this one) so the others can finish"
+					noteJob(msg)
+					if err := l.End(id); err != nil && !isBusy(err) {
+						return nil, err
+					}
+					return nil, &PoolDeadlockError{Message: msg}
+				}
+			}
 		}
 		l.sleep(l.jittered(poolPollInterval))
 	}
@@ -1384,6 +1406,7 @@ type LeaseSnapshot struct {
 	AdmittedAt        string `json:"admitted_at,omitempty"`
 	ExpiresInMS       int64  `json:"expires_in_ms"`
 	WaitedMS          int64  `json:"waited_ms"`
+	HeldMS            int64  `json:"held_ms,omitempty"`   // for holders: how long the slot has been held
 	QueuePos          int    `json:"queue_pos,omitempty"` // 1-based for waiters
 }
 
@@ -1434,6 +1457,9 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 				return err
 			}
 			s.WaitedMS = max(0, now-queuedUp)
+			if admitted, err := time.Parse(time.RFC3339Nano, s.AdmittedAt); err == nil {
+				s.HeldMS = max(0, l.clock.Wall().Sub(admitted).Milliseconds())
+			}
 			s.ExpiresInMS = max(0, expiresUp-now)
 			s.EffectivePriority = int64(s.Priority) + s.WaitedMS/agingInterval.Milliseconds()
 

@@ -62,6 +62,12 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		return 1, err
 	}
 
+	// A command that runs inside a slot of this pool uses that slot.
+	pool := args.Pool
+	if pool != "" && ledger.HoldsOwnSlot(pool) {
+		pool = ""
+	}
+
 	var capLease *Lease
 	if !args.Needs.Empty() {
 		src := NewLoadmonSource()
@@ -94,13 +100,16 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		}()
 	}
 
-	if args.Pool == "" {
+	if pool == "" {
 		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		err = cmd.Run()
-		relErr := capLease.Release()
+		var relErr error
+		if capLease != nil {
+			relErr = capLease.Release()
+		}
 		capLease = nil
 		if err != nil {
 			return exitCodeOf(err), errors.Join(err, relErr)
@@ -177,7 +186,7 @@ func runLeasedCommand(argv []string, lease *Lease, token string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), "CV_LEASE_TOKEN="+token)
+	cmd.Env = append(withHeldLease(os.Environ(), lease.pool, token), "CV_LEASE_TOKEN="+token)
 	cmd.SysProcAttr = recipeProcAttr()
 	if err := cmd.Start(); err != nil {
 		return err

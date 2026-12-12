@@ -816,9 +816,39 @@ job was started from inside another job. Nesting is read from the
 needs no live parent. A parent holding a slot while it waits for a child
 asking for the same pool could otherwise wait for ever. Cvfile jobs take
 none (their pools are per rule), and the file is read for each job, so
-removing the line switches the next job back to unpooled. A cancelled
-job's pool leases are revoked at once, so a waiting job leaves the queue and
-a running one frees its slot without waiting for a lease term to lapse.
+removing the line switches the next job back to unpooled. The only value
+accepted is `default`; anything else is off, with a warning in the job's
+log. Replace the file atomically (write, then rename over it), because a
+job reads it at any moment. A job runs with the config home of the
+environment it was submitted from, so one submitted with a different `HOME`,
+`XDG_CONFIG_HOME` or `CV_CONFIG_HOME` reads another file and is unlimited.
+
+*A holder's tree uses the slot it has.* A command that holds a slot in pool
+P and then runs cv work asking for P (a rule with `[pool: P]`, a foreground
+`cv -pool P`) does not queue for a second slot: six wrappers each running a
+`default` rule would otherwise fill the pool with holders waiting for
+waiters. A leased command passes the slots it holds down as `CV_HELD_LEASES`
+(`pool=token` entries), and a process that finds a token for the pool it
+wants, naming a live holding lease in the ledger, runs under it. This
+applies to every pool, implicit or explicit. Concurrency inside the tree is
+the holder's own business, as it is for the command itself.
+
+*A tree that cannot be recognised* (its environment was scrubbed) queues
+like anyone else, so the cycle can still form. A waiter checks every two
+seconds: the pool is deadlocked when every slot is held by a command whose
+own process group contains a waiter for the same pool, either a foreground
+cv in that group or a job whose submitting `cv -d` ran there (recorded as
+`CV_SUBMIT_PGID` in the job's environment). When that has held for a minute
+(`CV_DEADLOCK_AFTER`), the newest such waiter fails with a message naming the
+cycle, which `cv -status ID` shows as `note:`; its holder then ends and the
+others drain. An ordinary busy pool never matches, because its holders'
+groups contain no waiter for it.
+
+`cv -d -wait` and `cv -wait ID` print one line on stderr when the job is
+found queued for a pool (`job N is waiting for a slot in pool default (6 of
+6 in use); cv -wait N to keep waiting`), so a caller with a shorter timeout
+knows the job is alive. `cv -pools` shows how long each holder has held its
+slot.
 
 A slot is a lease: a row in the machine's ledger, a SQLite database at
 `~/.local/state/cv/ledger.db`. A lease is valid for 30 seconds. The cv
