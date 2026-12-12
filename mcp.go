@@ -74,6 +74,7 @@ type mcpJob struct {
 	Needs    string `json:"needs,omitempty" jsonschema:"the capacity spec named by -needs"`
 	// The live pool leases of a running job: held, or still queued for.
 	PoolLeases []mcpPoolLease `json:"pool_leases,omitempty" jsonschema:"pool slots a running job holds or waits for"`
+	Note       string         `json:"note,omitempty" jsonschema:"set when a pool this job holds or waits in may be deadlocked: why, and who holds and waits; nothing has been stopped"`
 	Dir        string         `json:"dir"`
 	Command    []string       `json:"command" jsonschema:"the command after --, or the cvfile targets"`
 	Created    time.Time      `json:"created"`
@@ -474,6 +475,7 @@ func toMCPJob(st *JobStatus, recoveredBy string) mcpJob {
 			j.Finished = &finished
 		}
 	}
+	j.Note = st.Note
 	for _, l := range st.Leases {
 		j.PoolLeases = append(j.PoolLeases, mcpPoolLease{Pool: l.Pool, State: l.State, QueuePos: l.QueuePos})
 	}

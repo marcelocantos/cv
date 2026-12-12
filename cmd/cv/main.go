@@ -341,8 +341,13 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: %s; implicit pool ignored\n", err)
 			pool = *poolFlag
 		}
+		implicit := pool != "" && *poolFlag == ""
+		if implicit {
+			cv.MarkImplicitPool()
+		}
 		code, err := cv.RunAdhocCommand(&cv.AdhocCommandArgs{
 			Pool:     pool,
+			Implicit: implicit,
 			Needs:    adhocNeeds,
 			Priority: *priority,
 			Argv:     cmdArgv,
@@ -619,6 +624,13 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 					j.Created.Local().Format("2006-01-02 15:04"), label, j.Dir, strings.Join(j.Args, " "))
 			}
 			w.Flush()
+			noted := map[string]bool{}
+			for _, j := range jobs {
+				if j.Note != "" && !noted[j.Note] {
+					noted[j.Note] = true
+					fmt.Printf("cv: %s\n", j.Note)
+				}
+			}
 		}
 	}
 
@@ -635,6 +647,10 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 		ledger.Close()
 		if err != nil {
 			return 1, err
+		}
+		possible := cv.PossibleDeadlocks(snaps)
+		for i := range snaps {
+			snaps[i].PossibleDeadlock = possible[snaps[i].Name]
 		}
 		if jsonOut {
 			if snaps == nil {
@@ -671,6 +687,11 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 				fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%s\n", p.Name, p.Size, len(p.Holders), len(p.Waiters), detail)
 			}
 			w.Flush()
+			for _, p := range snaps {
+				if p.PossibleDeadlock != "" {
+					fmt.Printf("cv: %s\n", p.PossibleDeadlock)
+				}
+			}
 		}
 	}
 
@@ -703,7 +724,9 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 	// Say once if the job queues for a pool, so a caller whose own timeout
 	// is shorter than the queue knows the job is alive (🎯T37).
 	stopNotice := make(chan struct{})
-	go announcePoolWait(id, stopNotice)
+	if cv.ImplicitPoolOn() {
+		go announcePoolWait(id, stopNotice)
+	}
 	st, err := cv.WaitJob(exe, id)
 	close(stopNotice)
 	if err != nil {

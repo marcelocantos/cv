@@ -490,9 +490,7 @@ func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, 
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = append(append([]string{}, env...), "CV_LEASE_TOKEN="+token)
-	if lease != nil {
-		cmd.Env = withHeldLease(cmd.Env, lease.pool, token)
-	}
+
 	cmd.SysProcAttr = recipeProcAttr()
 	if err := cmd.Start(); err != nil {
 		return err

@@ -306,17 +306,25 @@ at once. While it waits its job is still `running`: `cv -status` shows
 `wait:default(#N)`, `cv -log ID` says `waiting for pool "default"`, and the
 command (with any timeout of its own) has not started; `cv -wait ID` keeps
 waiting and returns the command's own exit status. A job started from
-inside another cv job (it inherited `CV_JOB_ID`) is exempt, so a pooled
-parent waiting on a child cannot deadlock. A cvfile job and a job with an
+inside another cv job (it inherited `CV_JOB_ID`) is exempt from taking a slot, so a
+parent holding one never waits on a child for the slot itself (see Residual). A cvfile job and a job with an
 explicit `-pool` are unchanged. The file is read for each new job: remove
 the line and the next job runs unpooled again, with no daemon restart.
-A job that holds a slot in a pool and runs cv work needing the same pool
-(a `[pool: default]` rule, a foreground `cv -pool default`) uses its own
-slot instead of queueing for another. If `cv -d -wait` stays silent past
-your timeout, the job may be queued: it prints `job N is waiting for a slot
-in pool default (...)` once; `cv -wait N` keeps waiting. `cv -pools` shows
-how long each holder has held its slot; a command that never ends holds one
-for ever, so give long-running servers their own pool (`-pool NAME`).
+A command admitted to `default` this way that runs cv work needing
+`default` (a `[pool: default]` rule, a foreground `cv -pool default`) uses
+its own slot instead of queueing for another; nothing else shares a slot, and
+a detached child you start from it takes none. If `cv -d -wait` stays silent
+past your timeout, the job may be queued: it prints `job N is waiting for a
+slot in pool default (...)` once; `cv -wait N` keeps waiting. `cv -pools`
+shows how long each holder has held its slot; a command that never ends holds
+one for ever, so give long-running servers their own pool (`-pool NAME`).
+
+**Residual.** A cycle through a child that scrubbed its environment (and so
+is not recognised as nested), or through a nested detached child whose own
+command needs a `default` rule, can wait until someone clears it. cv does not
+fail or cancel anything for it. While the setting is on, `cv -pools`,
+`cv -status` and the MCP `cv_job` note say when a pool *may* be deadlocked and
+name its holders and waiters; cancel a waiter or a holder to clear it.
 
 `[needs: mem=8G cpu=4 disk=10G]` holds a recipe in priority order until
 live free machine capacity (from loadmon at `127.0.0.1:18746`, or

@@ -823,29 +823,37 @@ job reads it at any moment. A job runs with the config home of the
 environment it was submitted from, so one submitted with a different `HOME`,
 `XDG_CONFIG_HOME` or `CV_CONFIG_HOME` reads another file and is unlimited.
 
-*A holder's tree uses the slot it has.* A command that holds a slot in pool
-P and then runs cv work asking for P (a rule with `[pool: P]`, a foreground
-`cv -pool P`) does not queue for a second slot: six wrappers each running a
-`default` rule would otherwise fill the pool with holders waiting for
-waiters. A leased command passes the slots it holds down as `CV_HELD_LEASES`
-(`pool=token` entries), and a process that finds a token for the pool it
-wants, naming a live holding lease in the ledger, runs under it. This
-applies to every pool, implicit or explicit. Concurrency inside the tree is
-the holder's own business, as it is for the command itself.
+*An implicit holder's tree uses the slot it has.* A command this feature
+admitted to `default` runs cv work that asks for `default` (a rule with
+`[pool: default]`, a foreground `cv -pool default`) under the slot it holds
+rather than queueing for another: six such wrappers would otherwise fill the
+pool with holders waiting for waiters. The holder passes its slot down as
+`CV_HELD_LEASES=default=<token>` (replacing whatever it inherited; a job
+supervisor drops it), and a foreground process that finds a token naming a
+live holding lease in `default` runs under it. Nothing else is reused: an
+explicit `-pool`, any other pool, a cvfile job's rules and a detached child
+all behave as on master, and with the setting off nothing is reused. A
+detached child of an implicit holder takes no slot (it is nested, so exempt)
+and shares none.
 
-*A tree that cannot be recognised* (its environment was scrubbed) queues
-like anyone else, so the cycle can still form. A waiter checks every two
-seconds: the pool is deadlocked when every slot is held by a command whose
-own process group contains a waiter for the same pool, either a foreground
-cv in that group or a job whose submitting `cv -d` ran there (recorded as
-`CV_SUBMIT_PGID` in the job's environment). When that has held for a minute
-(`CV_DEADLOCK_AFTER`), the newest such waiter fails with a message naming the
-cycle, which `cv -status ID` shows as `note:`; its holder then ends and the
-others drain. An ordinary busy pool never matches, because its holders'
-groups contain no waiter for it.
+*What that leaves.* A cycle through work that was not recognised can wait
+until someone clears it: a child that scrubbed its environment (so it is not
+nested, and takes its own implicit slot), or a nested detached child whose
+own command needs a `default` rule (it is exempt, holds nothing, and so
+queues for one). cv never fails, cancels or reorders a job for it. While the
+setting is on, `cv -pools`, `cv -status`, `cv -status ID` and the MCP job
+view say when a pool *may* be deadlocked: every slot is held by a command
+whose own process group also contains a waiter for the pool (a foreground cv
+in that group, or a job whose submitting `cv -d` ran there, recorded as
+`CV_SUBMIT_PGID`), and those waiters have waited a minute
+(`CV_DEADLOCK_AFTER`). The message names the holders and waiters. It can be a
+false alarm (a holder that submitted work and carried on matches), and it
+cannot see a waiter the process groups do not connect to a holder. An
+ordinary busy pool is not flagged.
 
-`cv -d -wait` and `cv -wait ID` print one line on stderr when the job is
-found queued for a pool (`job N is waiting for a slot in pool default (6 of
+While the setting is on, `cv -d -wait` and `cv -wait ID` print one line on
+stderr when a job this feature put in `default` is found queued
+(`job N is waiting for a slot in pool default (6 of
 6 in use); cv -wait N to keep waiting`), so a caller with a shorter timeout
 knows the job is alive. `cv -pools` shows how long each holder has held its
 slot.

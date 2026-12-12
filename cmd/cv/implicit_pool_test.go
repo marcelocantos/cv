@@ -311,21 +311,104 @@ func TestWrappersThatRunAForegroundDefaultRuleAllComplete(t *testing.T) {
 	}
 }
 
-func TestAnExplicitPoolIsReentrantForItsHoldersTree(t *testing.T) {
+// --- an explicit pool is exactly as on master
+
+func TestAnExplicitPoolHolderStillQueuesItsOwnRules(t *testing.T) {
 	m := newMachine(t)
 	m.pools("default: 1\n")
-	// No implicit pool: the holder asked for the slot itself.
+	m.admission(implicitOn)
 	proj := m.project("!use [pool: default]:\n    touch SHARED/inner\n")
+	// The holder asked for default itself; its rule in default queues behind
+	// it, as on master. Nothing reuses an explicit holder's slot.
 	id := m.adhoc(nil, []string{"-pool", "default"}, "sh", "-c", "cd "+proj+" && "+cvBin+" use")
-	if code, ok := m.waitBounded(id, 20*time.Second); !ok || code != 0 || !m.exists("inner") {
-		t.Fatalf("a holder's own rule on its pool: ended=%v exit %d\n%s", ok, code, m.jobLog(id))
+	time.Sleep(2500 * time.Millisecond)
+	if m.exists("inner") {
+		t.Fatal("a rule ran under an explicit holder's slot")
+	}
+	if got := m.jobLog(id); !strings.Contains(got, `waiting for pool "default"`) {
+		t.Fatalf("the rule did not queue:\n%s", got)
 	}
 }
 
-// With every trace of the holder's tree scrubbed from the environment the
-// child cannot be recognised, so it waits; the cycle must then be named and
-// broken, never waited on for ever.
-func TestAScrubbedForegroundChildFailsWithANamedCycleInsteadOfHanging(t *testing.T) {
+func TestParallelRulesUnderAnImplicitHolderStillQueueOnTheirOwnPool(t *testing.T) {
+	m := newMachine(t)
+	m.pools("default: 2\nlab: 1\n")
+	m.admission(implicitOn)
+	a := m.project("!use [pool: lab]:" + exclusiveRecipe)
+	b := m.project("!use [pool: lab]:" + exclusiveRecipe)
+	id := m.adhoc(nil, nil, "sh", "-c", fmt.Sprintf("(cd %s && %s use) & (cd %s && %s use) & wait", a, cvBin, b, cvBin))
+	if code, ok := m.waitBounded(id, 30*time.Second); !ok || code != 0 {
+		t.Fatalf("holder: ended=%v exit %d\n%s", ok, code, m.jobLog(id))
+	}
+	if m.exists("overlap") {
+		t.Fatal("two rules in a pool of size 1 ran at once under one holder")
+	}
+}
+
+func TestOnlyTheHoldersOwnSlotIsPassedDown(t *testing.T) {
+	m := newMachine(t)
+	m.pools("default: 3\n")
+	m.admission(implicitOn)
+	parent := m.adhoc(nil, nil, "sh", "-c",
+		"echo \"parent:$CV_HELD_LEASES\" > "+m.shared("env")+"; "+cvBin+" -d -wait -no-notify -- sh -c 'echo \"child:$CV_HELD_LEASES\" >> "+m.shared("env")+"'")
+	if code, ok := m.waitBounded(parent, 20*time.Second); !ok || code != 0 {
+		t.Fatalf("parent: ended=%v exit %d\n%s", ok, code, m.jobLog(parent))
+	}
+	lines := m.lines("env")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "parent:default=") || strings.Contains(lines[0], " ") || lines[1] != "child:" {
+		t.Fatalf("held leases = %q; want one default entry for the holder and none for its detached child", lines)
+	}
+}
+
+func TestWithTheSettingOffNothingIsReusedAndNothingIsAnnounced(t *testing.T) {
+	m := newMachine(t)
+	m.pools("default: 1\n") // no admission.yaml
+	proj := m.project("!use [pool: default]:\n    touch SHARED/inner\n")
+	id := m.adhoc(nil, []string{"-pool", "default"}, "sh", "-c", "cd "+proj+" && "+cvBin+" use")
+	time.Sleep(2 * time.Second)
+	if m.exists("inner") {
+		t.Fatal("slot reuse is active with the setting off")
+	}
+	cmd := m.cv(t.TempDir(), "-wait", id)
+	stderr := &lockedBuffer{}
+	cmd.Stderr = stderr
+	cmd.Start()
+	time.Sleep(2500 * time.Millisecond)
+	cmd.Process.Kill()
+	cmd.Wait()
+	if strings.Contains(stderr.String(), "waiting for a slot") {
+		t.Fatalf("a wait notice with the setting off:\n%s", stderr.String())
+	}
+	if out, _ := m.cv(t.TempDir(), "-pools").Output(); strings.Contains(string(out), "deadlock") {
+		t.Fatalf("the diagnostic is active with the setting off:\n%s", out)
+	}
+}
+
+func TestAnExplicitlyPooledJobGetsNoWaitNotice(t *testing.T) {
+	m := newMachine(t)
+	m.pools("default: 1\n")
+	m.admission(implicitOn)
+	m.holder(nil, nil, "held")
+	cmd := m.cv(t.TempDir(), "-d", "-wait", "-no-notify", "-pool", "default", "--", "touch", m.shared("explicit"))
+	stderr := &lockedBuffer{}
+	cmd.Stderr = stderr
+	cmd.Start()
+	time.Sleep(2500 * time.Millisecond)
+	m.touch("release")
+	cmd.Wait()
+	if strings.Contains(stderr.String(), "waiting for a slot") {
+		t.Fatalf("an explicit -pool job got the implicit pool's notice:\n%s", stderr.String())
+	}
+}
+
+// --- the diagnostic names a possible deadlock and never acts on it
+
+func (m *machine) poolsText() string {
+	out, _ := m.cv(m.t.TempDir(), "-pools").Output()
+	return string(out)
+}
+
+func TestAScrubbedForegroundChildIsFlaggedNotFailed(t *testing.T) {
 	m := newMachine(t)
 	m.pools("default: 6\n")
 	m.admission(implicitOn)
@@ -334,21 +417,10 @@ func TestAScrubbedForegroundChildFailsWithANamedCycleInsteadOfHanging(t *testing
 		return "cd " + proj + " && env -u CV_HELD_LEASES -u CV_JOB_ID " + cvBin + " use"
 	})
 	m.touch("go")
-	named := 0
-	for n, id := range ids {
-		if _, ok := m.waitBounded(id, 60*time.Second); !ok {
-			t.Fatalf("wrapper %d (job %s) still waiting after 60s: the cycle was not broken\n%s", n, id, m.jobLog(id))
-		}
-		if strings.Contains(m.jobLog(id), "deadlock") {
-			named++
-		}
-	}
-	if named == 0 {
-		t.Fatal("no job's log names the deadlock")
-	}
+	m.checkFlaggedNotFailed(ids, env)
 }
 
-func TestAScrubbedDetachedChildFailsWithANamedCycleAndStatusSaysSo(t *testing.T) {
+func TestAScrubbedDetachedChildIsFlaggedNotFailed(t *testing.T) {
 	m := newMachine(t)
 	m.pools("default: 6\n")
 	m.admission(implicitOn)
@@ -357,27 +429,90 @@ func TestAScrubbedDetachedChildFailsWithANamedCycleAndStatusSaysSo(t *testing.T)
 		return "env -u CV_HELD_LEASES -u CV_JOB_ID " + cvBin + " -d -wait -no-notify -- sh -c 'cd " + proj + " && " + cvBin + " use'"
 	})
 	m.touch("go")
-	for n, id := range ids {
-		if _, ok := m.waitBounded(id, 60*time.Second); !ok {
-			t.Fatalf("wrapper %d (job %s) still waiting after 60s: the cycle was not broken\n%s", n, id, m.jobLog(id))
+	m.checkFlaggedNotFailed(ids, env)
+}
+
+// checkFlaggedNotFailed waits for the cycle to be named, then checks that
+// the pool, cv -status, and the JSON say so, that no job failed, and that
+// clearing the cycle by cancelling a holder lets the rest finish.
+func (m *machine) checkFlaggedNotFailed(ids []string, env []string) {
+	m.t.Helper()
+	withEnv := func(args ...string) *exec.Cmd {
+		cmd := m.cv(m.t.TempDir(), args...)
+		cmd.Env = append(cmd.Env, env...)
+		return cmd
+	}
+	waitForWithin(m.t, 30*time.Second, "cv -pools to flag the pool", func() bool {
+		out, _ := withEnv("-pools").Output()
+		return strings.Contains(string(out), `pool "default" may be deadlocked`)
+	})
+	out, _ := withEnv("-pools").Output()
+	if !strings.Contains(string(out), "Holders: job ") || !strings.Contains(string(out), "Waiters: ") || !strings.Contains(string(out), "Nothing has been stopped") {
+		m.t.Fatalf("the finding does not name holders and waiters:\n%s", out)
+	}
+	if js, _ := withEnv("-pools", "-json").Output(); !strings.Contains(string(js), "possible_deadlock") {
+		m.t.Fatalf("-pools -json carries no finding:\n%s", js)
+	}
+	if st, _ := withEnv("-status").Output(); !strings.Contains(string(st), "may be deadlocked") {
+		m.t.Fatalf("-status carries no finding:\n%s", st)
+	}
+	if detail, _ := withEnv("-status", ids[0]).Output(); !strings.Contains(string(detail), "note:") {
+		m.t.Fatalf("-status ID shows no note:\n%s", detail)
+	}
+	// Nothing was failed, cancelled or stopped: every wrapper still runs.
+	time.Sleep(3 * time.Second)
+	for _, id := range ids {
+		if state := m.statusState(id); state != "running" {
+			m.t.Fatalf("job %s is %s; the diagnostic must not act\n%s", id, state, m.jobLog(id))
 		}
 	}
-	// One of the children failed with the named cycle, and cv -status says so.
-	out, _ := m.cv(t.TempDir(), "-status", "-json").Output()
-	if !strings.Contains(string(out), "deadlock") {
-		t.Fatalf("no job's status mentions the deadlock:\n%s", out)
+	for _, id := range ids {
+		if strings.Contains(m.jobLog(id), "deadlocked") {
+			m.t.Fatalf("job %s's log carries a failure naming a deadlock:\n%s", id, m.jobLog(id))
+		}
 	}
-	var noted bool
-	for id := 1; id <= 20 && !noted; id++ {
-		detail, _ := m.cv(t.TempDir(), "-status", fmt.Sprint(id)).Output()
-		noted = strings.Contains(string(detail), "note:") && strings.Contains(string(detail), "deadlock")
-	}
-	if !noted {
-		t.Fatal("no `cv -status ID` shows a note naming the deadlock")
+	// A person clears it: cancel every wrapper, and the pool is free again.
+	for _, id := range ids {
+		m.cv(m.t.TempDir(), "-cancel", id).Run()
 	}
 }
 
-func TestABusyPoolIsNotMistakenForADeadlock(t *testing.T) {
+func TestHoldersThatSubmitWithoutWaitingLoseNothing(t *testing.T) {
+	m := newMachine(t)
+	m.pools("default: 6\n")
+	m.admission(implicitOn)
+	env := []string{"CV_DEADLOCK_AFTER=1s"}
+	// Each holder submits a child with the holder's identity scrubbed and
+	// carries on without waiting for it.
+	ids := m.wrappers(env, func(proj string, n int) string {
+		return fmt.Sprintf("env -u CV_JOB_ID -u CV_HELD_LEASES %s -d -no-notify -- touch %s; sleep 4",
+			cvBin, m.shared(fmt.Sprintf("child%d", n)))
+	})
+	m.touch("go")
+	for n, id := range ids {
+		if code, ok := m.waitBounded(id, 40*time.Second); !ok || code != 0 {
+			t.Fatalf("holder %d: ended=%v exit %d\n%s", n, ok, code, m.jobLog(id))
+		}
+	}
+	for n := 0; n < 6; n++ {
+		name := fmt.Sprintf("child%d", n)
+		waitFor(t, name, func() bool { return m.exists(name) })
+	}
+	out, _ := m.cv(t.TempDir(), "-status", "-json").Output()
+	var jobs []struct {
+		ID       string `json:"id"`
+		State    string `json:"state"`
+		ExitCode int    `json:"exit_code"`
+	}
+	if err := json.Unmarshal(out, &jobs); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range jobs {
+		waitFor(t, "job "+j.ID+" to end", func() bool { return m.statusState(j.ID) == "done" })
+	}
+}
+
+func TestABusyPoolIsNotFlagged(t *testing.T) {
 	m := newMachine(t)
 	m.pools("default: 2\n")
 	m.admission(implicitOn)
@@ -388,9 +523,13 @@ func TestABusyPoolIsNotMistakenForADeadlock(t *testing.T) {
 	m.adhoc(env, nil, "sh", "-c", "touch "+m.shared("h2")+"; sleep 4")
 	waitFor(t, "h2", func() bool { return m.exists("h2") })
 	third := m.adhoc(env, nil, "touch", m.shared("third"))
+	waitFor(t, "the third job to queue", func() bool { return m.waitingForDefault(third) })
 	time.Sleep(3 * time.Second)
-	if strings.Contains(m.jobLog(third), "deadlock") {
-		t.Fatalf("an ordinary busy pool was called a deadlock:\n%s", m.jobLog(third))
+	cmd := m.cv(t.TempDir(), "-pools")
+	cmd.Env = append(cmd.Env, env...)
+	out, _ := cmd.Output()
+	if strings.Contains(string(out), "deadlock") {
+		t.Fatalf("an ordinary busy pool was flagged:\n%s", out)
 	}
 	m.touch("release")
 	waitFor(t, "the third job to run", func() bool { return m.exists("third") })

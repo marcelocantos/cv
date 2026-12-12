@@ -1055,7 +1055,6 @@ func (l *Ledger) Queue(pool string) ([]int64, error) {
 type Lease struct {
 	ledger      *Ledger
 	id          int64
-	pool        string // the pool the lease is in (empty for a capacity lease)
 	preempt     string
 	size        int           // the pool's capacity, for Reclaim; 0 when admission was not by count
 	lost        chan struct{} // closed if the lease lapsed or was revoked while held
@@ -1149,8 +1148,6 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 	if err != nil {
 		return nil, err
 	}
-	var lastCheck time.Time
-	var deadlockedSince time.Time
 	for announced := false; ; {
 		standing, lapsed, err := l.tryAdmit(id, args.Size)
 		if isBusy(err) {
@@ -1167,7 +1164,6 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 			lease := &Lease{
 				ledger:  l,
 				id:      id,
-				pool:    args.Pool,
 				preempt: normalizePreempt(args.Preempt),
 				size:    args.Size,
 				lost:    make(chan struct{}),
@@ -1202,24 +1198,6 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 		if !announced && args.Waiting != nil {
 			announced = true
 			args.Waiting()
-		}
-		if time.Since(lastCheck) >= deadlockCheckEvery {
-			lastCheck = time.Now()
-			if cycle, newest := l.poolCycle(args.Pool, args.Size); cycle == "" {
-				deadlockedSince = time.Time{}
-			} else {
-				if deadlockedSince.IsZero() {
-					deadlockedSince = time.Now()
-				}
-				if newest == id && time.Since(deadlockedSince) >= deadlockAfter() {
-					msg := cycle + "; failing the newest waiter (this one) so the others can finish"
-					noteJob(msg)
-					if err := l.End(id); err != nil && !isBusy(err) {
-						return nil, err
-					}
-					return nil, &PoolDeadlockError{Message: msg}
-				}
-			}
 		}
 		l.sleep(l.jittered(poolPollInterval))
 	}
@@ -1417,6 +1395,9 @@ type PoolSnapshot struct {
 	Size    int             `json:"size"`
 	Holders []LeaseSnapshot `json:"holders"`
 	Waiters []LeaseSnapshot `json:"waiters"`
+	// PossibleDeadlock, set by cv -pools while the implicit-pool setting is
+	// on, says why the pool may be deadlocked (deadlock.go).
+	PossibleDeadlock string `json:"possible_deadlock,omitempty"`
 }
 
 // PoolSnapshots returns every configured or active user pool (excluding

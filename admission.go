@@ -57,6 +57,12 @@ func ImplicitAdhocPool(explicit string) (string, error) {
 	if explicit != "" || currentJobID == "" || inheritedJobID != "" {
 		return explicit, nil
 	}
+	return implicitPoolSetting()
+}
+
+// implicitPoolSetting reads admission.yaml: "default" when the setting is
+// on, "" when it is off, and an error for a file it cannot make sense of.
+func implicitPoolSetting() (string, error) {
 	path, err := AdmissionFile()
 	if err != nil {
 		return "", err
@@ -85,11 +91,41 @@ func ImplicitAdhocPool(explicit string) (string, error) {
 	return pool, nil
 }
 
-// PoolWaitNotice says, for a caller that is waiting for job id, that the
-// job is queued for a pool slot, so a caller whose own timeout is shorter
+// ImplicitPoolOn reports whether the setting is on. Everything this feature
+// adds beyond a job taking the pool (slot reuse, the possible-deadlock
+// diagnostic) is active only while it is.
+func ImplicitPoolOn() bool {
+	pool, err := implicitPoolSetting()
+	return err == nil && pool == implicitPoolValue
+}
+
+// implicitMarker, in a job's directory, says the job was put in the default
+// pool by the setting rather than by -pool.
+const implicitMarker = "implicit_pool"
+
+// MarkImplicitPool records that this detached job took its pool from the
+// setting.
+func MarkImplicitPool() {
+	if id := CurrentJobID(); id != "" {
+		if dir, err := jobDir(id); err == nil {
+			_ = os.WriteFile(filepath.Join(dir, implicitMarker), nil, 0o600)
+		}
+	}
+}
+
+func jobIsImplicit(id string) bool {
+	dir, err := jobDir(id)
+	return err == nil && fileExists(filepath.Join(dir, implicitMarker))
+}
+
+// PoolWaitNotice says, for a caller that is waiting for job id, that a job
+// this feature put in the default pool is queued for a slot, so a caller whose own timeout is shorter
 // than the queue knows the job is alive and will not resubmit it. It is ""
 // while the job is not waiting for a pool.
 func PoolWaitNotice(l *Ledger, id string) string {
+	if !jobIsImplicit(id) {
+		return "" // only a job this feature put in a pool; explicit pools print what they always did
+	}
 	leases, err := l.JobLeases()
 	if err != nil {
 		return ""
