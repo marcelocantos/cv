@@ -29,7 +29,11 @@ const (
 	loadmonEnvVar      = "CV_LOADMON_URL"
 	loadmonHTTPTimeout = 2 * time.Second
 	capacityPoolName   = "sys:capacity"
-	loadmonCritical    = "critical" // loadmon's worst state for CPU or memory
+	// What loadmon's /v1/pressure says: cpu.state is ok or busy,
+	// memory.state is ok, warn or critical.
+	loadmonCritical   = "critical"
+	loadmonBusy       = "busy"
+	loadmonMemoryWarn = "warn"
 )
 
 // CapacityNeeds describes the free machine resources a rule requires
@@ -174,9 +178,14 @@ type CapacityReading struct {
 	FreeCPUPct float64 // estimated free CPU percentage (0..100)
 	Level      string  // pressure level reported by loadmon ("ok", "warm", ...)
 	// Brake, when not empty, says why the machine should take no new
-	// work now: its CPU or memory is in loadmon's critical state. Disk is
-	// left out; a low disk is not relieved by holding CPU work back.
+	// work now: loadmon reports its memory as critical. (Loadmon's CPU
+	// state is only ok or busy, and its disk is not relieved by holding
+	// CPU work back.)
 	Brake string
+	// Busy, when not empty, says why jobs whose cost is not known should
+	// wait: loadmon reports the CPU as busy (above its threshold for five
+	// minutes) or memory as warn.
+	Busy string
 }
 
 // Fits reports whether r satisfies needs, and if not, a short explanation.
@@ -299,17 +308,21 @@ func (s *loadmonSource) Read() (CapacityReading, error) {
 		freeMem = int64(float64(s.totalMem) * math.Max(0, 100.0-p.Memory.Percent) / 100.0)
 	}
 
-	var brake string
-	switch loadmonCritical {
-	case p.Memory.State:
+	var brake, busy string
+	if p.Memory.State == loadmonCritical {
 		brake = "loadmon reports memory pressure as critical"
-	case p.CPU.State:
-		brake = "loadmon reports CPU load as critical"
+	}
+	switch {
+	case p.CPU.State == loadmonBusy:
+		busy = "loadmon reports the CPU as busy"
+	case p.Memory.State == loadmonMemoryWarn:
+		busy = "loadmon reports memory pressure as warn"
 	}
 
 	return CapacityReading{
 		Available:  true,
 		Brake:      brake,
+		Busy:       busy,
 		FreeMem:    freeMem,
 		FreeDisk:   p.Disk.FreeBytes,
 		FreeCPU:    freeCPU,

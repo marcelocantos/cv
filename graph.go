@@ -724,6 +724,124 @@ func (g *Graph) HasRuleFor(path string) bool {
 	return false
 }
 
+// DeclaredNeedsFromFile reads the cvfile at path, and the files it
+// includes by literal name, without evaluating anything in it, and
+// returns the largest [needs:] CPU declaration among the rules that
+// building targets can reach: what a detached job declares for admission
+// before any of its cvfile is evaluated, since evaluating it can run
+// shell. Without targets, the default target's. A rule it cannot place by
+// name (a pattern, a loop, a variable) counts when it declares, and so does
+// every rule when a target cannot be found by name, so that a declaration
+// is over-read rather than missed. A file it cannot read declares nothing.
+func DeclaredNeedsFromFile(path string, targets []string) CapacityNeeds {
+	var rules []*Rule
+	var collect func(path string, depth int)
+	var walk func(stmts []Node, dir string, depth int)
+	seen := map[string]bool{}
+	walk = func(stmts []Node, dir string, depth int) {
+		for _, n := range stmts {
+			switch n := n.(type) {
+			case Rule:
+				r := n
+				rules = append(rules, &r)
+			case Include:
+				if depth < maxIncludeDepth && !strings.ContainsAny(n.Path, "$%*{") {
+					collect(filepath.Join(dir, n.Path), depth+1)
+				}
+			case Conditional:
+				for _, b := range n.Branches {
+					walk(b.Body, dir, depth)
+				}
+			case Loop:
+				walk(n.Body, dir, depth)
+			}
+		}
+	}
+	collect = func(path string, depth int) {
+		if seen[path] {
+			return
+		}
+		seen[path] = true
+		f, err := os.Open(path)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		ast, err := Parse(f)
+		if err != nil {
+			return
+		}
+		walk(ast.Stmts, filepath.Dir(path), depth)
+	}
+	collect(path, 0)
+
+	var out CapacityNeeds
+	add := func(r *Rule) {
+		if n, err := ParseCapacityNeeds(r.Needs); err == nil {
+			out.CPUCores = max(out.CPUCores, n.CPUCores)
+			out.CPUPct = max(out.CPUPct, n.CPUPct)
+		}
+	}
+	byTarget := map[string][]*Rule{}
+	for _, r := range rules {
+		unplaced := false
+		for _, t := range r.Targets {
+			if strings.ContainsAny(t, "$%*{[") {
+				unplaced = true
+			}
+			byTarget[t] = append(byTarget[t], r)
+		}
+		if unplaced && r.Needs != "" {
+			add(r)
+		}
+	}
+	if len(targets) == 0 {
+		for _, r := range rules {
+			if !r.IsTask && len(r.Targets) > 0 {
+				targets = []string{r.Targets[0]}
+				break
+			}
+		}
+	}
+	all := func() {
+		for _, r := range rules {
+			add(r)
+		}
+	}
+	if len(targets) == 0 {
+		all()
+		return out
+	}
+	visited := map[string]bool{}
+	var visit func(t string) bool
+	visit = func(t string) bool {
+		if visited[t] {
+			return true
+		}
+		visited[t] = true
+		rs := byTarget[t]
+		for _, r := range rs {
+			add(r)
+			for _, p := range r.Prereqs {
+				visit(p)
+			}
+			for _, p := range r.OrderOnlyPrereqs {
+				visit(p)
+			}
+		}
+		return len(rs) > 0
+	}
+	for _, t := range targets {
+		if !visit(t) {
+			all()
+			break
+		}
+	}
+	return out
+}
+
+const maxIncludeDepth = 8
+
 // DeclaredNeeds returns the largest [needs:] CPU declaration among the
 // rules that building targets can reach: what a detached job running them
 // declares for admission (admission.go). A target with no rule is a file

@@ -544,10 +544,16 @@ What a job reserves is an estimate of the cores it uses, shown by
 
 | Source | Meaning |
 |---|---|
-| `declared` | `-needs cpu=N` on the command, or the largest `[needs: cpu=N]` among the rules the job can reach. A declaration overrides what was measured. |
-| `history` | Measured by cv on earlier runs: the CPU time of every process the job started and waited for, over the time it ran. The highest of the last ten runs of the same command from the same place in the same repository (every worktree of a repository shares its history); else of runs with the same `-label` there; else the median of that repository's recent runs. |
+| `declared` | `-needs cpu=N` on the command, or the largest `[needs: cpu=N]` among the rules the job can reach (read from the cvfile without running it, so only literal rule names and includes are seen). The larger of a core count and a percentage is reserved. A declaration overrides what was measured. |
+| `history` | Measured by cv on earlier runs: the CPU time of every process the job started and waited for, over the time it ran. The 90th percentile (the highest, when there are fewer than ten) of the last ten runs of the same command (its argument vector) from the same place in the same repository (every worktree of a repository shares its history); else of runs with the same `-label` there; else the median of that repository's recent runs. |
 | `default` | Nothing known: 4 cores. No more than two such jobs run at once. After one run the job has history. |
-| `parent` | The job was started from inside a running job (`cv -d` in a recipe). It draws on that job's reservation and never queues, so a recipe that runs `cv -d -wait` cannot wait on itself. |
+
+A job started from inside a running job (`cv -d` in a recipe) is charged
+against that job's reservation while the parent holds one: it runs when it
+is the only such job or fits what its siblings leave, so a fan-out is
+bounded by the parent's reservation, and a recipe that waits on a child
+cannot deadlock. Its `basis` says so. Once the parent has ended, a child
+that runs on is charged as a job of its own.
 
 So give work that recurs a stable command line or a stable `-label`: a
 script with a new random name each time has no history of its own. cv
@@ -560,7 +566,8 @@ waiting job gaining one level a minute. Nothing behind the first job in
 the queue starts before it. A job too big for the budget runs when
 nothing else is running. And nothing waits for ever: if no job has been
 admitted for 10 minutes, the first in the queue is admitted although it
-does not fit.
+does not fit, at most one job per 10 minutes for the whole machine, and
+never while loadmon reports memory as critical.
 
 The budget is `cores` in `~/.config/cv/admission.yaml` (beside
 `pools.yaml`; `$CV_CONFIG_HOME` or `$XDG_CONFIG_HOME/cv` move both). With
@@ -573,10 +580,18 @@ default_cores: 4   # a job with no history
 unknown_jobs: 2    # how many of those run at once
 ```
 
-When loadmon reports the machine's CPU or memory as critical, no job is
-admitted until it eases. Without loadmon, jobs are admitted on the budget
-alone, and each job's log says so once. Pools, `[needs:]` on rules and
-`[preempt:]` work as before, inside an admitted job.
+When loadmon reports memory as `critical`, no job is admitted until it
+eases. When it reports the CPU as `busy` (or memory as `warn`), jobs with
+no history wait, and jobs with history that fit the budget do not. Without
+loadmon, jobs are admitted on the budget alone, and each job's log says so
+once. If the ledger itself errors, a job stays queued and retries; after
+5 minutes of errors one job at a time runs without a reservation, and says
+so loudly in its log.
+
+Pools, `[needs:]` on rules and `[preempt:]` work as before. A job takes a
+pool before its cores, and a cvfile job that has no recipe running gives
+its cores back while it waits for a pool, so a job waiting for a pool holds
+none of the machine's cores.
 
 ### Start and wait: `cv -d -wait`
 

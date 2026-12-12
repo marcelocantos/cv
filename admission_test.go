@@ -5,6 +5,8 @@ package cv
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +38,7 @@ func queueJob(t *testing.T, l *Ledger, job string, cores float64, source string,
 // knock is one visit of a queued job.
 func knock(t *testing.T, l *Ledger, id int64, s *AdmissionSettings) (Standing, coreGrant) {
 	t.Helper()
-	standing, grant, err := l.tryAdmitCores(id, s, "", nil)
+	standing, grant, err := l.tryAdmitCores(id, s, loadSignal{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,6 +235,17 @@ func TestARunningJobWithoutAReservationCountsForACore(t *testing.T) {
 	if standing, _ := knock(t, l, waiter, s); standing != StandingHolding {
 		t.Fatal("not admitted once the old job had ended")
 	}
+	l.End(waiter)
+	// A job from a cv that admits its jobs, that has not reached the queue
+	// (it is waiting for a pool, say), reserves nothing.
+	if _, err := l.ClaimImmediate(&LeaseRequest{Pool: jobPool("80"), Owner: "job 80", JobID: "80", Grant: jobAdmitsMarker}); err != nil {
+		t.Fatal(err)
+	}
+	other := queueJob(t, l, "81", 2, EstimateHistory, 0)
+	if standing, _ := knock(t, l, other, s); standing != StandingHolding {
+		t.Fatal("a job that admits itself, not yet in the queue, was counted against the budget")
+	}
+	l.End(other)
 	// The waiter's own liveness lease is not counted against it.
 	if _, err := l.ClaimImmediate(&LeaseRequest{Pool: jobPool("79"), Owner: "job 79", JobID: "79"}); err != nil {
 		t.Fatal(err)
@@ -254,7 +267,7 @@ func TestAQueuedJobTakesAFreshEstimateWhenItsWorkHasBeenMeasured(t *testing.T) {
 		t.Fatalf("reason = %q, want the limit on jobs with no history", got)
 	}
 	measured := coreGrant{Cores: 2.5, Source: EstimateHistory, Basis: "highest of 1 run of this command"}
-	standing, grant, err := l.tryAdmitCores(third, s, "", &measured)
+	standing, grant, err := l.tryAdmitCores(third, s, loadSignal{}, &measured)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,17 +279,250 @@ func TestAQueuedJobTakesAFreshEstimateWhenItsWorkHasBeenMeasured(t *testing.T) {
 	}
 }
 
-func TestAJobInsideARunningJobIsAdmittedAtOnce(t *testing.T) {
+// queueChild queues a job started from inside job parent.
+func queueChild(t *testing.T, l *Ledger, job, parent string, cores float64) int64 {
+	t.Helper()
+	id, err := l.Enqueue(&LeaseRequest{
+		Pool: coresPoolName, Owner: "job " + job, JobID: job,
+		Grant: coreGrant{Cores: cores, Source: EstimateHistory, Parent: parent}.text(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// A job inside a running job is charged against that job's reservation:
+// it does not queue behind other jobs (the parent may be waiting for it),
+// and no more of them run than the parent's reservation holds.
+func TestAJobInsideARunningJobIsChargedToItsParent(t *testing.T) {
 	l := testLedger(t, newFakeClock())
-	s := budget(1)
-	admitNow(t, l, "1", 1, EstimateHistory, s)
-	queued := queueJob(t, l, "2", 1, EstimateHistory, 0)
+	s := budget(4)
+	parent := admitNow(t, l, "1", 2, EstimateHistory, s)
+	admitNow(t, l, "2", 2, EstimateHistory, s) // the rest of the budget
+	// Another job waits for cores; the parent's children do not wait behind it.
+	queued := queueJob(t, l, "3", 2, EstimateHistory, 0)
 	mustWait(t, l, queued, s)
-	// Job 1's recipe starts job 3 and waits for it. Queued behind job 2,
-	// which waits for job 1, it would never start.
-	child := queueJob(t, l, "3", 0, EstimateParent, 0)
-	if standing, grant := knock(t, l, child, s); standing != StandingHolding || grant.Forced {
-		t.Fatalf("a job inside a running job: standing %d, grant %+v; want admitted at once", standing, grant)
+
+	one := queueChild(t, l, "11", "1", 1)
+	two := queueChild(t, l, "12", "1", 1)
+	three := queueChild(t, l, "13", "1", 1)
+	for _, id := range []int64{one, two} {
+		if standing, grant := knock(t, l, id, s); standing != StandingHolding || !grant.OnParent || grant.Forced {
+			t.Fatalf("a child that fits its parent's 2 cores: standing %d, grant %+v; want admitted on the parent", standing, grant)
+		}
+	}
+	got := mustWait(t, l, three, s)
+	if want := "waiting for room in job 1's reservation of 2 cores: 2 of it in use by jobs 11, 12"; got != want {
+		t.Fatalf("reason = %q, want %q", got, want)
+	}
+	// The queue's own jobs are still counted as before: the children added nothing.
+	if got := mustWait(t, l, queued, s); !strings.HasPrefix(got, "waiting for 2 cores; 4 of 4 in use by jobs 1, 2") {
+		t.Fatalf("with two children running inside job 1, another job waits with %q", got)
+	}
+	// A child bigger than its parent's reservation still runs, alone: the
+	// parent may be waiting for it.
+	big := queueChild(t, l, "14", "1", 9)
+	l.End(one)
+	l.End(two)
+	if standing, _ := knock(t, l, three, s); standing != StandingHolding {
+		t.Fatal("a child was not admitted when the parent's reservation had room again")
+	}
+	l.End(three)
+	if standing, grant := knock(t, l, big, s); standing != StandingHolding || !grant.OnParent {
+		t.Fatalf("a child bigger than its parent's reservation, alone: standing %d, grant %+v; want admitted", standing, grant)
+	}
+	_ = parent
+}
+
+// When the parent has gone and its child runs on, the child is charged
+// as a job of its own: the budget cannot be outrun by fanning out and
+// exiting.
+func TestAChildIsChargedForItselfOnceItsParentHasEnded(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	s := budget(4)
+	parent := admitNow(t, l, "1", 1, EstimateHistory, s)
+	child := queueChild(t, l, "2", "1", 3)
+	if standing, grant := knock(t, l, child, s); standing != StandingHolding || !grant.OnParent {
+		t.Fatalf("child: standing %d, grant %+v", standing, grant)
+	}
+	// While the parent is there, the child's 3 cores are inside its 1.
+	other := queueJob(t, l, "3", 3, EstimateHistory, 0)
+	if standing, _ := knock(t, l, other, s); standing != StandingHolding {
+		t.Fatal("a job that fits beside the parent's reservation was held")
+	}
+	l.End(other)
+	if err := l.End(parent); err != nil {
+		t.Fatal(err)
+	}
+	next := queueJob(t, l, "4", 2, EstimateHistory, 0)
+	if got, want := mustWait(t, l, next, s), "waiting for 2 cores; 3 of 4 in use by job 2"; got != want {
+		t.Fatalf("after the parent ended, a job waits with %q, want %q: the child runs on and must be counted", got, want)
+	}
+}
+
+// A child whose parent holds no reservation (a parent from before
+// admission, or one that gave its reservation up) is a job of its own.
+func TestAChildOfAJobWithNoReservationIsAJobOfItsOwn(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	s := budget(2)
+	admitNow(t, l, "1", 2, EstimateHistory, s)
+	child := queueChild(t, l, "2", "99", 1)
+	if got := mustWait(t, l, child, s); !strings.HasPrefix(got, "waiting for 1 core; 2 of 2 in use") {
+		t.Fatalf("reason = %q", got)
+	}
+}
+
+// Brake and busy are what loadmon really says: memory critical stops
+// everything; CPU busy (or memory warn) holds jobs of unknown cost and not
+// jobs with history that fit.
+func TestLoadmonsRealStatesBrakeAndHold(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	s := budget(16)
+	busy := loadSignal{Busy: "loadmon reports the CPU as busy"}
+	unknown := queueJob(t, l, "1", 4, EstimateDefault, 0)
+	known := queueJob(t, l, "2", 4, EstimateHistory, 0)
+	standing, grant, err := l.tryAdmitCores(unknown, s, busy, nil)
+	if err != nil || standing != StandingWaiting || !strings.Contains(grant.Reason, "loadmon reports the CPU as busy") {
+		t.Fatalf("a job of unknown cost while the CPU is busy: standing %d, %+v, %v; want held with the reason", standing, grant, err)
+	}
+	// It does not hold up the job behind it, which has history and fits.
+	if standing, _, _ := l.tryAdmitCores(known, s, busy, nil); standing != StandingHolding {
+		t.Fatal("a job with history that fits was held by a busy CPU")
+	}
+	// Memory critical holds the lot.
+	crit := loadSignal{Brake: "loadmon reports memory pressure as critical"}
+	other := queueJob(t, l, "3", 1, EstimateHistory, 0)
+	if standing, _, _ := l.tryAdmitCores(other, s, crit, nil); standing != StandingWaiting {
+		t.Fatal("a job was admitted while memory was critical")
+	}
+}
+
+// A job whose cost history cannot be read is held, with the reason, and
+// admitted when it can; held for ever it would freeze the queue, so after
+// the stall interval it is admitted on the default.
+func TestAJobWhoseHistoryCannotBeReadIsHeldNotRunUnreserved(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	s := budget(16)
+	id, err := l.Enqueue(&LeaseRequest{Pool: coresPoolName, Owner: "job 1", JobID: "1",
+		Grant: coreGrant{Cores: 4, Source: EstimateDefault, Hold: "the cost history cannot be read (disk I/O error); retrying"}.text()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mustWait(t, l, id, s); got != "waiting: the cost history cannot be read (disk I/O error); retrying" {
+		t.Fatalf("reason = %q", got)
+	}
+	fresh := coreGrant{Cores: 2, Source: EstimateHistory, Basis: "highest of 1 run of this command"}
+	if standing, grant, _ := l.tryAdmitCores(id, s, loadSignal{}, &fresh); standing != StandingHolding || grant.Cores != 2 || grant.Hold != "" {
+		t.Fatalf("once the history could be read: standing %d, %+v", standing, grant)
+	}
+	// And a hold that never lifts does not last for ever.
+	stuck, err := l.Enqueue(&LeaseRequest{Pool: coresPoolName, Owner: "job 2", JobID: "2",
+		Grant: coreGrant{Cores: 4, Source: EstimateDefault, Hold: "the cost history cannot be read; retrying"}.text()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if standing, _ := keepFor(t, l, clock, admissionStallAfter+time.Minute, s, stuck, id); standing != StandingHolding {
+		t.Fatal("a job held for its unreadable history was never admitted")
+	}
+}
+
+// The escape for a failing ledger: nothing for a long while; then one job
+// at a time, loudly; and the next waits until that job has gone.
+func TestAFailingLedgerLetsOneJobAtATimeRunAfterAWhile(t *testing.T) {
+	now := time.Now()
+	lock := filepath.Join(t.TempDir(), "escape.lock")
+	var log1, log2 strings.Builder
+	mk := func(job string, log *strings.Builder) *errorEscape {
+		return &errorEscape{job: job, after: 5 * time.Minute, lockPath: lock, now: func() time.Time { return now }, lock: tryLockFile, log: log}
+	}
+	a, b := mk("1", &log1), mk("2", &log2)
+	boom := errors.New("database disk image is malformed")
+	if a.failing(boom) || b.failing(boom) {
+		t.Fatal("a job ran unreserved at the first failure")
+	}
+	if !strings.Contains(log1.String(), "held in the queue") || !strings.Contains(log1.String(), "malformed") {
+		t.Fatalf("the failure was not reported in the job's log: %q", log1.String())
+	}
+	now = now.Add(4 * time.Minute)
+	if a.failing(boom) {
+		t.Fatal("a job ran unreserved before the escape interval")
+	}
+	now = now.Add(2 * time.Minute)
+	if !a.failing(boom) {
+		t.Fatal("no job was let run after the ledger had failed for longer than the interval")
+	}
+	if !strings.Contains(log1.String(), "WARNING: job 1 runs WITHOUT a reservation") {
+		t.Fatalf("running unreserved was not loud: %q", log1.String())
+	}
+	if b.failing(boom) {
+		t.Fatal("a second job ran unreserved while the first did: want one at a time")
+	}
+	a.release()
+	if !b.failing(boom) {
+		t.Fatal("the second job was not let run once the first had gone")
+	}
+	// A ledger that answers resets the clock.
+	c := mk("3", &log1)
+	c.failing(boom)
+	c.healthy()
+	now = now.Add(time.Hour)
+	if c.failing(boom) {
+		t.Fatal("an answered ledger did not reset the failure clock")
+	}
+}
+
+// Declaring both cores and a percentage reserves for the larger.
+func TestMixedDeclarationsReserveTheLarger(t *testing.T) {
+	for _, c := range []struct {
+		needs CapacityNeeds
+		want  float64
+	}{
+		{CapacityNeeds{CPUCores: 1, CPUPct: 75}, 12},
+		{CapacityNeeds{CPUCores: 14, CPUPct: 50}, 14},
+		{CapacityNeeds{CPUCores: 3}, 3},
+		{CapacityNeeds{CPUPct: 25}, 4},
+		{CapacityNeeds{}, 0},
+	} {
+		if got := declaredCores(c.needs, 16); got != c.want {
+			t.Errorf("declaredCores(%+v, 16) = %g, want %g", c.needs, got, c.want)
+		}
+	}
+}
+
+// Declarations are read from the cvfile without evaluating it.
+func TestDeclarationsAreReadFromTheCvfileWithoutRunningIt(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	main := "x = $[shell touch " + marker + "]\ninclude sub.cv\n\n!light:\n    true\n\n!heavy [needs: cpu=3]: light\n    true\n\n!viainclude: helper\n    true\n\n!pct [needs: cpu=50%]:\n    true\n"
+	sub := "!helper [needs: cpu=7]:\n    true\n"
+	if err := os.WriteFile(filepath.Join(dir, "cvfile"), []byte(main), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub.cv"), []byte(sub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := func(targets ...string) CapacityNeeds {
+		return DeclaredNeedsFromFile(filepath.Join(dir, "cvfile"), targets)
+	}
+	if got := read("light"); got != (CapacityNeeds{}) {
+		t.Errorf("light declares %+v, want nothing", got)
+	}
+	if got := read("heavy"); got.CPUCores != 3 {
+		t.Errorf("heavy declares %+v, want 3 cores", got)
+	}
+	if got := read("viainclude"); got.CPUCores != 7 {
+		t.Errorf("viainclude (through an included file's rule) declares %+v, want 7 cores", got)
+	}
+	if got := read("pct"); got.CPUPct != 50 {
+		t.Errorf("pct declares %+v, want 50%%", got)
+	}
+	if got := read("nosuchtarget"); got.CPUCores != 7 {
+		t.Errorf("an unknown target declares %+v, want the largest in the file, 7 cores", got)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("reading the declarations ran the cvfile's $[shell …]")
 	}
 }
 
@@ -284,7 +530,7 @@ func TestABrakeHoldsNewJobsUntilItLifts(t *testing.T) {
 	l := testLedger(t, newFakeClock())
 	s := budget(8)
 	id := queueJob(t, l, "1", 1, EstimateHistory, 0)
-	standing, grant, err := l.tryAdmitCores(id, s, "loadmon reports memory pressure as critical", nil)
+	standing, grant, err := l.tryAdmitCores(id, s, loadSignal{Brake: "loadmon reports memory pressure as critical"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +719,7 @@ func TestAJobsKeyIsTheSameInEveryWorktreeOfItsRepository(t *testing.T) {
 	if main != other {
 		t.Fatalf("the same target from two worktrees has keys\n%+v\n%+v", main, other)
 	}
-	if !strings.HasSuffix(main.Repo, filepath.Join("repo", "sub")) || main.Command != "t mode=fast" {
+	if !strings.HasSuffix(main.Repo, filepath.Join("repo", "sub")) || main.Command != commandKey([]string{"t", "mode=fast"}) {
 		t.Fatalf("key = %+v, want the main repository's sub directory and the target with its variables", main)
 	}
 	// Another directory of the repository, another cvfile and another
@@ -582,5 +828,72 @@ func TestMCPShowsAQueuedJobAndWhatItWaitsFor(t *testing.T) {
 	callTool(t, cs, "cv_job", map[string]any{"id": queued.ID}, &after)
 	if after.Job.State != "done" || after.Job.Queued != nil {
 		t.Fatalf("after it ran, cv_job = %+v; want done, no longer queued", after.Job)
+	}
+}
+
+// More than 64 admissions out of arrival order, and then the queue's
+// stall rule fires for the oldest waiter: it is one forced admission per
+// interval for the whole machine, not one per waiter that the last 64
+// rows happen not to show.
+func TestTheStallEscapeAdmitsOneJobPerIntervalWhateverTheAdmissionOrder(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	s := budget(4)
+	old := queueJob(t, l, "old", 4, EstimateHistory, 0)
+	next := queueJob(t, l, "next", 4, EstimateHistory, 0)
+	// Seventy later arrivals of higher priority, each tiny, are admitted
+	// ahead of the two waiters above.
+	var keep []int64
+	for i := range 70 {
+		id := queueJob(t, l, fmt.Sprintf("small-%d", i), 0.05, EstimateHistory, 5)
+		if standing, grant := knock(t, l, id, s); standing != StandingHolding {
+			t.Fatalf("small job %d: %s", i, grant.Reason)
+		}
+		keep = append(keep, id)
+	}
+	if standing, _ := keepFor(t, l, clock, admissionStallAfter+time.Minute, s, old, append(keep, next)...); standing != StandingHolding {
+		t.Fatal("the oldest waiter was not forced in after the queue stalled")
+	}
+	if standing, grant := knock(t, l, next, s); standing != StandingWaiting {
+		t.Fatalf("a second job was forced in at once (standing %d, %+v); want one forced admission per interval", standing, grant)
+	}
+	if standing, _ := keepFor(t, l, clock, admissionStallAfter-30*time.Second, s, next, append(keep, old)...); standing != StandingWaiting {
+		t.Fatal("a second job was forced in before another interval had passed")
+	}
+	if standing, _ := keepFor(t, l, clock, time.Minute, s, next, append(keep, old)...); standing != StandingHolding {
+		t.Fatal("the second waiter was never forced in after a full interval")
+	}
+}
+
+// One slow run among the last ten does not set the estimate for the next
+// ten: it is a high percentile (the 90th, nearest rank), not the maximum.
+func TestOneOutlierRunDoesNotPinTheEstimate(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	s := budget(16)
+	key := jobKey{Repo: "/repo", Command: "gate"}
+	for i := range costHistoryRuns {
+		cpu := time.Second * 100
+		if i == 3 {
+			cpu = time.Second * 800 // one run measured at 8 cores
+		}
+		if err := l.recordJobCost(&jobCost{JobID: "1", Key: key, Run: 100 * time.Second, CPU: cpu}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g, err := l.estimateJob(key, 0, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Cores != 1 || !strings.Contains(g.Basis, "90th percentile") {
+		t.Fatalf("estimate = %+v, want 1 core from the 90th percentile of ten runs, not the outlier's 8", g)
+	}
+}
+
+// Two commands whose arguments join to the same text are not the same work.
+func TestCommandsWhoseArgumentsJoinAlikeHaveDifferentKeys(t *testing.T) {
+	a := jobKeyOf(&Job{Dir: t.TempDir(), Args: []string{"--", "sh", "-c", "a b"}})
+	b := jobKeyOf(&Job{Dir: a.Repo, Args: []string{"--", "sh", "-c", "a", "b"}})
+	if a.Command == b.Command {
+		t.Fatalf("`sh -c 'a b'` and `sh -c a b` share the key %q", a.Command)
 	}
 }

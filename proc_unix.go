@@ -7,9 +7,25 @@ package cv
 
 import (
 	"errors"
+	"os"
 	"syscall"
 	"time"
 )
+
+// tryLockFile takes an exclusive lock on the file at path, creating it,
+// without waiting. The lock lasts until release is called or the process
+// ends, and does not need the ledger.
+func tryLockFile(path string) (release func(), ok bool) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, false
+	}
+	return func() { _ = f.Close() }, true
+}
 
 // childCPUTime returns the CPU time, user and system, of every process
 // this one started and has waited for, and of theirs in turn. A process

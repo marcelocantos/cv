@@ -38,6 +38,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		return 1, fmt.Errorf("missing command after --")
 	}
 	if args.Pool == "" && args.Needs.Empty() {
+		AdmitJob(&AdmitJobArgs{Priority: args.Priority})
 		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
@@ -95,6 +96,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 	}
 
 	if args.Pool == "" {
+		AdmitJob(&AdmitJobArgs{Declared: args.Needs, Priority: args.Priority})
 		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
@@ -138,6 +140,9 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		return 1, err
 	}
 
+	// The cores come last: a job holding them while it waits for a pool
+	// keeps out every job that does not need the pool.
+	AdmitJob(&AdmitJobArgs{Declared: args.Needs, Priority: args.Priority})
 	err = runLeasedCommand(args.Argv, lease, token)
 	select {
 	case <-lease.Lost():

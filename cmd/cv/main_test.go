@@ -74,11 +74,11 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// roomyAdmission is an admission budget no test reaches, so the jobs of
-// tests about something else all start at once, as they did before every
-// job was admitted against the machine's cores. Tests of admission write
-// their own.
-const roomyAdmission = "cores: 100000\nunknown_jobs: 100000\n"
+// roomyAdmission is a budget that binds, but loosely: 32 cores, and jobs of
+// no known cost taken for a quarter of a core, at most a thousand at once.
+// The jobs of tests about something else go through admission, and the
+// tests of admission write their own.
+const roomyAdmission = "cores: 32\ndefault_cores: 0.25\nunknown_jobs: 1000\n"
 
 // isolateAdmission points every cv the suite starts at a config directory
 // holding roomyAdmission, and at a loadmon address nothing answers, so a

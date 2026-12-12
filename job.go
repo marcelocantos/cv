@@ -362,6 +362,7 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 		Token:   token,
 		JobID:   job.ID,
 		Attempt: attempt,
+		Grant:   jobAdmitsMarker, // this cv admits its jobs: its own reservation is what counts
 	})
 	if errors.Is(err, errAttemptTaken) {
 		return nil, 0, fmt.Errorf("job %s attempt %d: %w", job.ID, attempt, err)

@@ -283,6 +283,15 @@ CREATE TABLE IF NOT EXISTS job_cost (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS job_cost_repo ON job_cost (repo);
+
+-- When the admission queue last admitted a job, and when it last admitted
+-- one that did not fit: one row each, so the answer does not depend on how
+-- many leases there are or in what order they were taken.
+CREATE TABLE IF NOT EXISTS admission_clock (
+    key     TEXT    PRIMARY KEY,
+    boot_id TEXT    NOT NULL,
+    up_ms   INTEGER NOT NULL
+) STRICT;
 `
 
 // A detached job's submission key (job.go) is claimed here exactly once,
@@ -637,9 +646,9 @@ func (l *Ledger) ClaimImmediate(req *LeaseRequest) (int64, error) {
 			return err
 		}
 		res, err := tx.Exec(`
-			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, boot_id, queued_up_ms, expires_up_ms, queued_at, admitted_at)
-			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
-			req.Pool, req.Priority, leaseHolding, req.Owner, os.Getpid(), req.Token, req.JobID, boot,
+			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, capacity, boot_id, queued_up_ms, expires_up_ms, queued_at, admitted_at)
+			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			req.Pool, req.Priority, leaseHolding, req.Owner, os.Getpid(), req.Token, req.JobID, req.Grant, boot,
 			now, now+leaseTTL.Milliseconds(), wall, wall)
 		if err != nil {
 			return err

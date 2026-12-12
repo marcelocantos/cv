@@ -4,6 +4,10 @@
 package cv
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -216,6 +220,42 @@ func TestUnclaimedCapacity(t *testing.T) {
 		got := unclaimed(CapacityReading{Available: true, FreeCPU: tc.now}, tc.grants).FreeCPU
 		if got != tc.want {
 			t.Errorf("%s: unclaimed = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// What loadmon really reports decides the brake and the hold. The first
+// file is a response recorded from the loadmon running on this machine
+// on 2026-12-12 (its level is busy only because the disk is low); the
+// others are that response with the one state changed that loadmon's
+// Rules.swift defines: cpu is ok or busy, memory is ok, warn or critical,
+// and nothing makes cpu "critical".
+func TestRecordedLoadmonResponsesMapToBrakeAndBusy(t *testing.T) {
+	for _, c := range []struct {
+		file        string
+		brake, busy bool
+	}{
+		{"recorded-2026-12-12-cpu-ok-level-busy-disk-low.json", false, false},
+		{"derived-cpu-busy.json", false, true},
+		{"derived-memory-warn.json", false, true},
+		{"derived-memory-critical.json", true, false},
+	} {
+		body, err := os.ReadFile(filepath.Join("testdata", "loadmon", c.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(body)
+		}))
+		t.Setenv(loadmonEnvVar, srv.URL)
+		reading, err := NewLoadmonSource().Read()
+		srv.Close()
+		if err != nil || !reading.Available {
+			t.Fatalf("%s: %+v, %v", c.file, reading, err)
+		}
+		if (reading.Brake != "") != c.brake || (reading.Busy != "") != c.busy {
+			t.Errorf("%s: brake %q, busy %q; want brake %v, busy %v", c.file, reading.Brake, reading.Busy, c.brake, c.busy)
 		}
 	}
 }

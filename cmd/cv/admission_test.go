@@ -348,7 +348,7 @@ func TestAJobStartedInsideAJobDoesNotQueueBehindIt(t *testing.T) {
 		t.Fatal("the child job did not run")
 	}
 	child := m.job("2")
-	if child.Origin == nil || child.Origin.ParentJob != parent || child.Admission == nil || child.Admission.Source != cv.EstimateParent {
+	if child.Origin == nil || child.Origin.ParentJob != parent || child.Admission == nil || !strings.Contains(child.Admission.Basis, "charged to job "+parent+"'s reservation") {
 		t.Fatalf("the child job: origin %+v, admission %+v; want it admitted on its parent's reservation", child.Origin, child.Admission)
 	}
 }
@@ -579,5 +579,154 @@ func TestHelpAgentSaysAQueuedJobIsHealthy(t *testing.T) {
 		if !strings.Contains(guide, want) {
 			t.Errorf("cv -help-agent does not say %q", want)
 		}
+	}
+}
+
+// Nothing a queued job's cvfile does may happen before the job is
+// admitted: expanding $[shell …] runs commands, and a job that has run
+// them is not queued. Cancelling it cannot take them back.
+func TestNothingOfAQueuedJobsCvfileRunsBeforeItIsAdmitted(t *testing.T) {
+	m := newMachine(t)
+	m.admission("cores: 1\ndefault_cores: 1\nunknown_jobs: 100\n")
+	hold := m.submit(m.holdUntilGo("first-started")...)
+	waitForWithin(t, admissionPatience, "the first job to start", func() bool { return m.exists("first-started") })
+
+	dir := m.project("stamp = $[shell echo x >> SHARED/expanded]\n\n!work:\n    echo ran >> SHARED/ran\n")
+	queued := m.submitIn(dir, nil, "work")
+	m.waitState(queued, cv.JobQueued)
+	time.Sleep(2 * time.Second)
+	if m.exists("expanded") {
+		t.Fatal("the cvfile's $[shell …] ran while its job was queued")
+	}
+	cancelled := m.submitIn(dir, nil, "work")
+	m.waitState(cancelled, cv.JobQueued)
+	m.output("-cancel", cancelled)
+	time.Sleep(time.Second)
+	if m.exists("expanded") {
+		t.Fatal("a queued job that was cancelled had already run its cvfile's shell")
+	}
+
+	m.touch("go")
+	for _, id := range []string{hold, queued} {
+		if out, err := m.cv(m.root, "-wait", id).CombinedOutput(); err != nil {
+			t.Fatalf("cv -wait %s: %v\n%s", id, err, out)
+		}
+	}
+	if n := len(m.lines("expanded")); n != 1 {
+		t.Fatalf("the cvfile's shell ran %d times for the one job that was admitted, want 1", n)
+	}
+	if n := len(m.lines("ran")); n != 1 {
+		t.Fatalf("the recipe ran %d times, want 1", n)
+	}
+}
+
+// A job that waited sees what the job ahead of it did: a [once] recipe
+// that the first job completed is not run again because the second job
+// read the build state while it was queued.
+func TestAQueuedJobSeesWhatTheJobAheadOfItDid(t *testing.T) {
+	m := newMachine(t)
+	m.admission("cores: 1\ndefault_cores: 1\nunknown_jobs: 100\n")
+	dir := m.project("!release [once]:\n    echo run >> SHARED/runs\n    sleep 1\n")
+	first := m.submitIn(dir, nil, "release")
+	waitForWithin(t, admissionPatience, "the first job's recipe to start", func() bool { return m.exists("runs") })
+	second := m.submitIn(dir, nil, "release")
+	m.waitState(second, cv.JobQueued)
+	for _, id := range []string{first, second} {
+		if out, err := m.cv(m.root, "-wait", id).CombinedOutput(); err != nil {
+			t.Fatalf("cv -wait %s: %v\n%s", id, err, out)
+		}
+	}
+	if n := len(m.lines("runs")); n != 1 {
+		t.Fatalf("a [once] recipe ran %d times for two submissions, want 1", n)
+	}
+}
+
+// A job queued for a pool holds no cores while it waits, so a batch job
+// cannot reserve the whole budget and then sit on a pool that a
+// higher-priority job needs, or that the machine's other work is held up
+// behind.
+func TestAJobWaitingForAPoolHoldsNoCores(t *testing.T) {
+	for name, build := range map[string]func(m *machine) []string{
+		"an ad-hoc command": func(m *machine) []string {
+			return []string{"-pool", "lab", "--", "touch", m.shared("b-ran")}
+		},
+		"a cvfile rule": func(m *machine) []string {
+			dir := m.project("!b [pool: lab]:\n    touch SHARED/b-ran\n")
+			return []string{"@" + dir, "b"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMachine(t)
+			m.pools("lab: 1\n")
+			m.admission("cores: 2\ndefault_cores: 1\nunknown_jobs: 100\n")
+			holder := m.submit(append([]string{"-pool", "lab"}, m.holdUntilGo("h-started")...)...)
+			waitForWithin(t, admissionPatience, "the pool holder to start", func() bool { return m.exists("h-started") })
+
+			args := build(m)
+			var batch string
+			if strings.HasPrefix(args[0], "@") {
+				batch = m.submitIn(strings.TrimPrefix(args[0], "@"), nil, args[1:]...)
+			} else {
+				batch = m.submit(args...)
+			}
+			// Let the batch job settle in its wait for the pool.
+			time.Sleep(3 * time.Second)
+			other := m.submit("--", "touch", m.shared("c-ran"))
+			waitForWithin(t, admissionPatience, "an unrelated job to run while the batch job waits for its pool", func() bool { return m.exists("c-ran") })
+			if m.exists("b-ran") {
+				t.Fatal("the batch job ran although the pool was held")
+			}
+			m.touch("go")
+			for _, id := range []string{holder, batch, other} {
+				if out, err := m.cv(m.root, "-wait", id).CombinedOutput(); err != nil {
+					t.Fatalf("cv -wait %s: %v\n%s", id, err, out)
+				}
+			}
+			if !m.exists("b-ran") {
+				t.Fatal("the batch job never ran once the pool was free")
+			}
+		})
+	}
+}
+
+// A job that fans out several jobs of its own and waits for them is
+// charged for them: they run inside its reservation, one at a time here
+// because the reservation is one core, and the pair cannot deadlock.
+func TestAParentsChildrenAreBoundedByItsReservation(t *testing.T) {
+	m := newMachine(t)
+	m.admission("cores: 2\ndefault_cores: 1\nunknown_jobs: 100\n")
+	events := m.shared("events")
+	child := fmt.Sprintf("echo s >> %s; sleep 0.6; echo e >> %s", events, events)
+	parent := m.submitIn(t.TempDir(), []string{"CVBIN=" + cvBin},
+		"--", "sh", "-c", `for i in 1 2 3 4; do "$CVBIN" -d -wait -- sh -c '`+child+`' & done; wait`)
+	done := make(chan error, 1)
+	wait := m.cv(m.root, "-wait", parent)
+	if err := wait.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- wait.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the parent failed: %v\n%s", err, m.output("-log", parent))
+		}
+	case <-time.After(admissionPatience):
+		t.Fatalf("parent and children deadlocked:\n%s", m.output("-status"))
+	}
+	running, peak, starts := 0, 0, 0
+	for _, e := range m.lines("events") {
+		if e == "s" {
+			starts++
+			running++
+			peak = max(peak, running)
+		} else {
+			running--
+		}
+	}
+	if starts != 4 {
+		t.Fatalf("%d children ran, want 4", starts)
+	}
+	if peak != 1 {
+		t.Fatalf("%d children ran together inside a reservation of 1 core, want 1", peak)
 	}
 }

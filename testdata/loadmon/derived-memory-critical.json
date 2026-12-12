@@ -1,0 +1,38 @@
+{
+ "advice": "Defer heavy work if you can: the disk has 82.6 GiB free.",
+ "cpu": {
+  "percent": 62.814985287807055,
+  "state": "ok"
+ },
+ "disk": {
+  "burst": {
+   "fell_bytes": 880410624,
+   "fill_bytes_per_hour": 8222872826.37872,
+   "hours_to_full": 10.78725803996943,
+   "projection_seconds": 300
+  },
+  "fill_bytes_per_hour": 7319076498.75258,
+  "free_bytes": 88702251008,
+  "hours_to_full": 12.11932284395687,
+  "projection": "hour",
+  "projection_seconds": 3600,
+  "state": "low"
+ },
+ "level": "critical",
+ "memory": {
+  "percent": 40.76075553894043,
+  "pressure": 4,
+  "state": "critical",
+  "swap_allocated_bytes": 3221225472,
+  "swap_bytes": 1958674432
+ },
+ "process_list": {
+  "blocked": false,
+  "blocked_seconds": null,
+  "blocked_since": null,
+  "blocks": 8,
+  "last_block_at": 1797033482.9869452,
+  "last_block_seconds": 8.73909,
+  "longest_block_seconds": 8.73909
+ }
+}

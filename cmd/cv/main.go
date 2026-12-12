@@ -335,9 +335,6 @@ func realMain() int {
 	}
 
 	if hasCmd {
-		// A detached job waits here for the machine's cores, before its
-		// command starts.
-		cv.AdmitJob(&cv.AdmitJobArgs{Declared: adhocNeeds, Priority: *priority})
 		code, err := cv.RunAdhocCommand(&cv.AdhocCommandArgs{
 			Pool:     *poolFlag,
 			Needs:    adhocNeeds,
@@ -776,6 +773,19 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 	var activeConfigs []string
 	configSeen := map[string]bool{}
 
+	// A detached job waits here for the machine's cores, before anything
+	// of its cvfile is evaluated (that can run shell) or any build state is
+	// read (the job ahead of it may be changing it). Its declarations are
+	// read from the cvfile without evaluating it.
+	var named []string
+	for _, arg := range args {
+		if _, _, isVar := strings.Cut(arg, "="); !isVar {
+			target, _, _ := strings.Cut(arg, ":")
+			named = append(named, target)
+		}
+	}
+	cv.AdmitJob(&cv.AdmitJobArgs{Declared: cv.DeclaredNeedsFromFile(file, named), Priority: priority})
+
 	for _, arg := range args {
 		if name, value, ok := strings.Cut(arg, "="); ok {
 			vars.Set(name, value)
@@ -889,13 +899,6 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 	// --graph: print dependency subgraph as DOT, then exit
 	if graph {
 		return g.PrintGraph(buildTargets)
-	}
-
-	// A detached job waits here for the machine's cores, before any
-	// recipe starts.
-	if !dryRun {
-		all := append(g.ConfigRequires(), buildTargets...)
-		cv.AdmitJob(&cv.AdmitJobArgs{Declared: g.DeclaredNeeds(all), Priority: priority})
 	}
 
 	// Normal build

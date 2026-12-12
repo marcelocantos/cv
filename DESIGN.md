@@ -891,17 +891,29 @@ The estimate is, in order:
    with the time the job ran, under the job's repository (the main
    repository of its worktree, plus the directory within it), its command
    (the targets, or the ad-hoc command line) and its label. The estimate
-   is the highest cores (CPU time over run time) of the last ten runs of
-   the same command there: a run starved by a loaded machine measures
-   low. Failing that, the same from runs with the same label; failing
+   is the 90th percentile by nearest rank (the highest, with fewer than ten
+   runs) of the cores (CPU time over run time) of the last ten runs of
+   the same command there (its argument vector, not a joined string): a
+   run starved by a loaded machine measures low. Failing that, the same from runs with the same label; failing
    that, the median of the repository's last ten runs, as a prior for a
    command not seen before.
 3. **default**: 4 cores, and at most two jobs admitted on the default run
    at once.
 
-A job started from inside a running job draws on that job's reservation
-and is admitted at once: queued behind a parent that is waiting for it,
-it would never start.
+A job started from inside a running job is charged against that job's
+reservation while the parent holds one, and does not wait in the queue:
+queued behind a parent that is waiting for it, it would never start. It
+runs when it is the only such job (whatever its size) or fits what its
+siblings leave of the parent's cores, so a fan-out is bounded by the
+parent's reservation. A child that runs on after its parent has ended is
+charged as a job of its own.
+
+Nothing of a job runs before it is admitted: a cvfile job is admitted
+before its cvfile is evaluated (evaluating it can run `$[shell …]`) and
+before the build state is read, so a job that waited sees what the job
+ahead of it did. Its declarations are read from the cvfile's syntax
+without evaluating it. A job takes a pool before its cores, and a cvfile
+job with no recipe running gives its cores back while it waits for a pool.
 
 The queue is in `--priority` order, then arrival, with the usual aging.
 Admission is strictly from the head, so a large job is not passed for
@@ -910,15 +922,24 @@ when nothing else holds cores. Two rules keep the queue moving: a job
 held only by the limit on jobs without history does not hold up the jobs
 behind it; and when nothing has been admitted for ten minutes the head
 is admitted although it does not fit, so one long-running job cannot
-stop the queue. The budget can then be exceeded by one job every ten
-minutes.
+stop the queue. This is once per ten minutes for the whole machine
+(recorded in the ledger's `admission_clock`), and never while memory is
+critical; the budget can then be exceeded by one job every ten minutes.
 
-A running job that holds no reservation counts as one core: a job
-started by a cv from before admission, or one whose process has not yet
-reached the queue.
+A running job that holds no reservation counts as one core only if a cv
+from before admission started it (its liveness lease lacks the marker the
+new cv writes); a job of the new cv that has not reached the queue, for
+instance because it waits for a pool, counts for nothing.
 
-When loadmon reports CPU or memory as critical, nothing is admitted
-until it eases (the ten-minute rule still applies). The budget, not
+If the ledger fails, a job stays queued and retries, with the error in its
+log. After five minutes of failures one job at a time (a lock file, which
+needs no ledger) runs without a reservation, with a warning.
+
+Loadmon's `/v1/pressure` gives cpu `ok` or `busy` and memory `ok`, `warn`
+or `critical`. When memory is `critical` nothing is admitted until it
+eases; when the CPU is `busy` or memory is `warn`, jobs of unknown cost
+wait (for at most ten minutes) and jobs with history that fit the budget do
+not. The budget, not
 loadmon's reading, is the control: a reading lags, and at a load average
 of 258 loadmon's CPU figure was 67%. Without loadmon, jobs are admitted
 on the budget alone and each says so once.

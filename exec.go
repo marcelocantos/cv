@@ -312,7 +312,9 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		if e.sem != nil {
 			e.sem <- struct{}{}
 		}
+		BeginWork() // the job's cores, taken again if it gave them up to wait for a pool
 		err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, scan, lease, capLease, leaseToken)
+		EndWork()
 		if e.sem != nil {
 			<-e.sem
 		}
@@ -396,6 +398,7 @@ func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, er
 		Needs:  rule.needs,
 		Source: src,
 		Waiting: func(reason string) {
+			SuspendCoresWhileIdle()
 			e.outputMu.Lock()
 			fmt.Fprintf(os.Stderr, "cv: %q is waiting for capacity (%s)\n", rule.target, reason)
 			e.outputMu.Unlock()
@@ -443,6 +446,7 @@ func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error)
 		},
 		Size: size,
 		Waiting: func() {
+			SuspendCoresWhileIdle()
 			e.outputMu.Lock()
 			fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", rule.target, rule.pool)
 			e.outputMu.Unlock()
@@ -567,6 +571,8 @@ func (e *Executor) recordedScan(rule *resolvedRule, hash string) ([]string, bool
 }
 
 func (e *Executor) runScan(rule *resolvedRule, cmdText string) ([]string, error) {
+	BeginWork()
+	defer EndWork()
 	cmd := exec.Command("sh", "-c", cmdText)
 	cmd.Env = e.vars.Environ()
 	var stdout, stderr bytes.Buffer

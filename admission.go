@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -45,6 +46,11 @@ import (
 
 const (
 	coresPoolName     = "sys:cores"
+	// What a cv that admits its jobs writes on each job's liveness lease.
+	// A running job without it was started by a cv from before admission
+	// and reserves nothing; one with it that holds no reservation is
+	// waiting for something else first, such as a pool, and costs nothing.
+	jobAdmitsMarker = `{"admits":true}`
 	admissionFileName = "admission.yaml"
 
 	// What a job with no declaration and no history is taken to cost: a
@@ -82,9 +88,13 @@ const (
 	// How long a queued job goes on a reading of the settings file or of
 	// loadmon before reading again.
 	admissionRefresh = 5 * time.Second
-	// How many of the latest reservations are searched for the last
-	// admission.
-	recentAdmissions = 64
+	// How long the ledger may fail before one job at a time is let run
+	// without a reservation, so that a broken ledger does not freeze the
+	// machine without anyone being told.
+	admissionErrorEscapeAfter = 5 * time.Minute
+	// How often a failing ledger is complained about in a job's log.
+	admissionErrorNoticeInterval = time.Minute
+	escapeLockName               = "admission-escape.lock"
 	// How many job ids a reason names before it counts the rest.
 	reasonNamesJobs = 6
 	// A queued job says why in its log when it first waits, and again at
@@ -105,7 +115,6 @@ const (
 	EstimateDeclared = "declared" // -needs cpu=N, or [needs: cpu=N] on a rule
 	EstimateHistory  = "history"  // measured on earlier runs
 	EstimateDefault  = "default"  // nothing known
-	EstimateParent   = "parent"   // started inside a running job, on whose reservation it draws
 )
 
 // AdmissionSettings is the machine's admission budget.
@@ -208,6 +217,13 @@ type coreGrant struct {
 	// While waiting: why, and how many jobs are ahead.
 	Reason string `json:"reason,omitempty"`
 	Ahead  int    `json:"ahead,omitempty"`
+	// The job this job was started from, while it ran; and whether this
+	// job was admitted inside that job's reservation, not the machine's.
+	Parent   string `json:"parent,omitempty"`
+	OnParent bool   `json:"on_parent,omitempty"`
+	// While set the job is not admitted: why its estimate could not be
+	// made. It lapses after admissionStallAfter.
+	Hold string `json:"hold,omitempty"`
 	// Once admitted: when, on the ledger's clock, and whether it was
 	// admitted although it did not fit (admissionStallAfter).
 	AdmittedUpMS int64 `json:"admitted_up_ms,omitempty"`
@@ -270,16 +286,63 @@ func nameJobs(ids []string) string {
 	return out
 }
 
+// loadSignal is what loadmon says about the machine, as admission uses it.
+type loadSignal struct {
+	// Brake, when not empty, is why nothing at all is admitted: memory is
+	// critical.
+	Brake string
+	// Busy, when not empty, is why jobs of unknown cost are held: CPU or
+	// memory is under strain. A job with history that fits the budget is
+	// not held by it.
+	Busy string
+}
+
+// admissionState reads or writes one of the queue's two clocks: when a
+// job was last admitted, and when one was last admitted although it did
+// not fit. They are kept in one row each, not worked out from the leases,
+// so what the clocks say does not depend on how many leases there are or
+// in what order they were taken.
+const (
+	clockAdmitted = "admitted"
+	clockForced   = "forced"
+)
+
+// readClock returns the uptime of the named clock's last tick in this
+// boot, or -1 if it has not ticked since boot.
+func readClock(tx *sql.Tx, key, boot string) (int64, error) {
+	var at int64
+	var rowBoot string
+	err := tx.QueryRow(`SELECT boot_id, up_ms FROM admission_clock WHERE key = ?`, key).Scan(&rowBoot, &at)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && rowBoot != boot) {
+		return -1, nil
+	}
+	return at, err
+}
+
+func tickClock(tx *sql.Tx, key, boot string, at int64) error {
+	_, err := tx.Exec(`INSERT INTO admission_clock (key, boot_id, up_ms) VALUES (?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET boot_id = excluded.boot_id, up_ms = excluded.up_ms`, key, boot, at)
+	return err
+}
+
 // tryAdmitCores is a queued job's visit. In one transaction it adds up
 // what the running jobs have reserved and admits waiter id if it is first
 // in the queue and its estimate fits what is left, or nothing else is
-// running, or the queue has stalled (admissionStallAfter). brake, when not
-// empty, is a reason the machine should take no new work at all. estimate,
-// when not nil, replaces the estimate the waiter queued with: the same
-// work may have run, and been measured, while it waited. It returns the
-// waiter's grant as the ledger now has it: with the reason it waits, or
-// with its admission.
-func (l *Ledger) tryAdmitCores(id int64, s *AdmissionSettings, brake string, estimate *coreGrant) (Standing, coreGrant, error) {
+// running, or the queue has stalled (admissionStallAfter).
+//
+// A job started inside a running job is charged against that job's
+// reservation while the job holds it: it runs if it is the only such job
+// or fits what the others leave, and it does not wait in the queue
+// behind other jobs, which would let a parent wait on a child that waits
+// on the parent. Once the parent has ended, the child is charged as a job
+// of its own.
+//
+// load holds the machine back (see loadSignal). estimate, when not nil,
+// replaces the estimate the waiter queued with: the same work may have
+// run, and been measured, while it waited. It returns the waiter's grant
+// as the ledger now has it: with the reason it waits, or with its
+// admission.
+func (l *Ledger) tryAdmitCores(id int64, s *AdmissionSettings, load loadSignal, estimate *coreGrant) (Standing, coreGrant, error) {
 	var standing Standing
 	var grant coreGrant
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
@@ -304,37 +367,53 @@ func (l *Ledger) tryAdmitCores(id int64, s *AdmissionSettings, brake string, est
 		}
 		stored := grant
 		if estimate != nil {
-			grant.Cores, grant.Source, grant.Basis = estimate.Cores, estimate.Source, estimate.Basis
+			grant.Cores, grant.Source, grant.Basis, grant.Hold = estimate.Cores, estimate.Source, estimate.Basis, estimate.Hold
 		}
+		stallMS := admissionStallAfter.Milliseconds()
 
 		// What is reserved: the running jobs' grants.
-		var used float64
-		var usedBy, unknownJobs []string
+		type holder struct {
+			job   string
+			grant coreGrant
+		}
+		var holders []holder
+		heldBy := map[string]float64{} // job id -> cores it reserves in this queue
 		rows, err := tx.Query(`SELECT job_id, capacity FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts+` ORDER BY id`,
 			coresPoolName, leaseHolding, boot, now)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var holder, text string
-			if err := rows.Scan(&holder, &text); err != nil {
+			var h holder
+			var text string
+			if err := rows.Scan(&h.job, &text); err != nil {
 				rows.Close()
 				return err
 			}
-			g := parseCoreGrant(text)
-			used += g.Cores
-			if g.Cores > 0 {
-				usedBy = append(usedBy, holder)
-			}
-			if g.Source == EstimateDefault {
-				unknownJobs = append(unknownJobs, holder)
-			}
+			h.grant = parseCoreGrant(text)
+			holders = append(holders, h)
+			heldBy[h.job] = h.grant.Cores
 		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
 		if err := rows.Err(); err != nil {
 			return err
+		}
+		var used float64
+		var usedBy, unknownJobs []string
+		for _, h := range holders {
+			cores := h.grant.Cores
+			if _, parentHolds := heldBy[h.grant.Parent]; h.grant.OnParent && parentHolds {
+				cores = 0 // inside its parent's reservation, which is counted
+			}
+			used += cores
+			if cores > 0 {
+				usedBy = append(usedBy, h.job)
+			}
+			if h.grant.Source == EstimateDefault && !h.grant.OnParent {
+				unknownJobs = append(unknownJobs, h.job)
+			}
 		}
 
 		// Running jobs with no lease in this queue at all: started by a cv
@@ -343,14 +422,16 @@ func (l *Ledger) tryAdmitCores(id int64, s *AdmissionSettings, brake string, est
 		var uncounted int
 		if err := tx.QueryRow(`
 			SELECT COUNT(DISTINCT job_id) FROM lease
-			WHERE pool >= 'job:' AND pool < 'job;' AND state = ? AND `+leaseCounts+` AND job_id <> '' AND job_id <> ?
+			WHERE pool >= 'job:' AND pool < 'job;' AND state = ? AND `+leaseCounts+` AND capacity = '' AND job_id <> '' AND job_id <> ?
 			  AND job_id NOT IN (SELECT job_id FROM lease WHERE pool = ? AND `+leaseCounts+`)`,
 			leaseHolding, boot, now, jobID, coresPoolName, boot, now).Scan(&uncounted); err != nil {
 			return err
 		}
 		used += float64(uncounted) * uncountedJobCores
 
-		// The queue, in admission order, with each waiter's estimate.
+		// The queue, in admission order, with each waiter's estimate. A
+		// waiter whose parent holds a reservation is not in it: its turn
+		// is within that reservation.
 		queue, err := queueOrder(tx, coresPoolName, boot, now)
 		if err != nil {
 			return err
@@ -380,70 +461,135 @@ func (l *Ledger) tryAdmitCores(id int64, s *AdmissionSettings, brake string, est
 		if err := rows.Err(); err != nil {
 			return err
 		}
-
-		// A job with no history is held while enough of them are running,
-		// for at most admissionStallAfter. A waiter held only by that does
-		// not hold up the jobs behind it: they are not what the limit is
-		// about.
-		stallMS := admissionStallAfter.Milliseconds()
-		heldAsUnknown := func(w waiter) bool {
-			return w.grant.Source == EstimateDefault && len(unknownJobs) >= s.UnknownJobs && now-w.queuedUp < stallMS
+		insideParent := func(g coreGrant) bool {
+			_, held := heldBy[g.Parent]
+			return g.Parent != "" && held
 		}
+
+		// Held aside, for a time: a job whose cost history could not be
+		// read, a job of unknown cost while that many are running or the
+		// machine is busy. A waiter held aside does not hold up the jobs
+		// behind it. None is held past admissionStallAfter.
+		heldAside := func(w waiter) string {
+			if now-w.queuedUp >= stallMS {
+				return ""
+			}
+			switch {
+			case w.grant.Hold != "":
+				return "waiting: " + w.grant.Hold
+			case w.grant.Source == EstimateDefault && len(unknownJobs) >= s.UnknownJobs:
+				return fmt.Sprintf("waiting for a job with no history to end: %s running (%s) is the most at once, and this job has no history either",
+					plural(len(unknownJobs), "such job", "such jobs"), nameJobs(unknownJobs))
+			case w.grant.Source == EstimateDefault && load.Busy != "":
+				return "waiting: " + load.Busy + "; a job with no history is held, one with history that fits is not"
+			}
+			return ""
+		}
+
+		admit := func(g coreGrant, forced bool) error {
+			g.Reason, g.Ahead = "", 0
+			g.AdmittedUpMS = now
+			g.Forced = forced
+			if _, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ?, capacity = ? WHERE id = ?`,
+				leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), g.text(), id); err != nil {
+				return err
+			}
+			if err := tickClock(tx, clockAdmitted, boot, now); err != nil {
+				return err
+			}
+			if forced {
+				if err := tickClock(tx, clockForced, boot, now); err != nil {
+					return err
+				}
+			}
+			grant, standing = g, StandingHolding
+			return nil
+		}
+		wait := func(why string, ahead int) error {
+			grant.Reason, grant.Ahead = why, ahead
+			standing = StandingWaiting
+			renew := expires-now <= (leaseTTL - leaseRenewAfter).Milliseconds()
+			if grant != stored || renew {
+				if renew {
+					expires = now + leaseTTL.Milliseconds()
+				}
+				_, err := tx.Exec(`UPDATE lease SET capacity = ?, expires_up_ms = ? WHERE id = ?`, grant.text(), expires, id)
+				return err
+			}
+			return nil
+		}
+
+		// A job inside a running job.
+		if insideParent(grant) {
+			parentCores := heldBy[grant.Parent]
+			var siblings float64
+			var siblingJobs []string
+			for _, h := range holders {
+				if h.grant.OnParent && h.grant.Parent == grant.Parent {
+					siblings += h.grant.Cores
+					siblingJobs = append(siblingJobs, h.job)
+				}
+			}
+			// A parent can always have one job running inside it, whatever
+			// its size: otherwise it could wait for one that never starts.
+			room := len(siblingJobs) == 0 || siblings+grant.Cores <= parentCores+coreEpsilon
+			switch {
+			case grant.Hold != "" && now-queuedUp < stallMS:
+				return wait("waiting: "+grant.Hold, 0)
+			case load.Brake != "":
+				return wait("waiting: "+load.Brake, 0)
+			case !room:
+				return wait(fmt.Sprintf("waiting for room in job %s's reservation of %s: %s of it in use by %s",
+					grant.Parent, coresText(parentCores), formatCores(siblings), nameJobs(siblingJobs)), 0)
+			}
+			grant.OnParent = true
+			grant.Basis = strings.TrimSuffix(grant.Basis, "; ") + "; charged to job " + grant.Parent + "'s reservation"
+			return admit(grant, false)
+		}
+
 		ahead, first := 0, true
 		for _, wid := range queue {
 			if wid == id {
 				break
 			}
+			w := waiters[wid]
+			if insideParent(w.grant) {
+				continue
+			}
 			ahead++
-			if !heldAsUnknown(waiters[wid]) {
+			if heldAside(w) == "" {
 				first = false
 			}
 		}
-		unknownHeld := heldAsUnknown(waiter{grant, queuedUp})
+		aside := heldAside(waiter{grant, queuedUp})
 
 		need := min(grant.Cores, s.Cores)
 		fits := used <= coreEpsilon || used+need <= s.Cores+coreEpsilon
 
-		// The last admission in this boot: a queue that has admitted
-		// nothing since, for long enough, has stalled.
-		lastAdmit := queuedUp
-		rows, err = tx.Query(`SELECT capacity FROM lease WHERE pool = ? AND state = ? AND boot_id = ? ORDER BY id DESC LIMIT ?`,
-			coresPoolName, leaseHolding, boot, recentAdmissions)
+		// The queue has stalled when nothing has been admitted for a
+		// whole interval. Then, once per interval for the whole machine
+		// and never while memory is critical, its head is admitted although
+		// it does not fit.
+		lastAdmit, err := readClock(tx, clockAdmitted, boot)
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			var text string
-			if err := rows.Scan(&text); err != nil {
-				rows.Close()
-				return err
-			}
-			lastAdmit = max(lastAdmit, parseCoreGrant(text).AdmittedUpMS)
-		}
-		if err := rows.Close(); err != nil {
+		lastForced, err := readClock(tx, clockForced, boot)
+		if err != nil {
 			return err
 		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		stalled := now-lastAdmit >= stallMS
+		stalled := now-max(lastAdmit, queuedUp) >= stallMS
+		mayForce := load.Brake == "" && stalled && (lastForced < 0 || now-lastForced >= stallMS)
 
-		// A job inside a running job draws on that job's reservation: it
-		// waits for nothing, or the pair could wait on each other.
-		inside := grant.Source == EstimateParent
-		if inside || (first && !unknownHeld && ((fits && brake == "") || stalled)) {
-			grant.Reason, grant.Ahead = "", 0
-			grant.AdmittedUpMS = now
-			grant.Forced = !inside && (!fits || brake != "")
-			_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ?, capacity = ? WHERE id = ?`,
-				leaseHolding, l.wallText(), now+leaseTTL.Milliseconds(), grant.text(), id)
-			standing = StandingHolding
-			return err
+		if first && aside == "" && ((fits && load.Brake == "") || mayForce) {
+			return admit(grant, !fits)
 		}
 
 		// Why it waits, for the job's log and for whoever asks about it.
 		var why string
 		switch {
+		case aside != "":
+			why = aside
 		case !fits:
 			why = fmt.Sprintf("waiting for %s; %s of %s in use", coresText(need), formatCores(used), formatCores(s.Cores))
 			if by := nameJobs(usedBy); by != "" {
@@ -452,28 +598,15 @@ func (l *Ledger) tryAdmitCores(id int64, s *AdmissionSettings, brake string, est
 			if uncounted > 0 {
 				why += fmt.Sprintf(" (%s without a reservation counted at %s each)", plural(uncounted, "running job", "running jobs"), coresText(uncountedJobCores))
 			}
-		case brake != "":
-			why = "waiting: " + brake
-		case unknownHeld:
-			why = fmt.Sprintf("waiting for a job with no history to end: %s running (%s) is the most at once, and this job has no history either",
-				plural(len(unknownJobs), "such job", "such jobs"), nameJobs(unknownJobs))
+		case load.Brake != "":
+			why = "waiting: " + load.Brake
 		default:
 			why = fmt.Sprintf("waiting for %s behind the jobs ahead of it", coresText(need))
 		}
 		if ahead > 0 {
 			why += "; " + plural(ahead, "job", "jobs") + " ahead"
 		}
-		grant.Reason, grant.Ahead = why, ahead
-
-		standing = StandingWaiting
-		renew := expires-now <= (leaseTTL - leaseRenewAfter).Milliseconds()
-		if grant != stored || renew {
-			if renew {
-				expires = now + leaseTTL.Milliseconds()
-			}
-			_, err = tx.Exec(`UPDATE lease SET capacity = ?, expires_up_ms = ? WHERE id = ?`, grant.text(), expires, id)
-		}
-		return err
+		return wait(why, ahead)
 	})
 	if err != nil {
 		return 0, coreGrant{}, fmt.Errorf("ledger: admission lease %d: %w", id, err)
@@ -481,25 +614,55 @@ func (l *Ledger) tryAdmitCores(id int64, s *AdmissionSettings, brake string, est
 	return standing, grant, nil
 }
 
+// errRunUnreserved is acquireCores giving up on the ledger: the caller
+// is to run the job without a reservation, as the one job at a time that
+// a failing ledger allows (errorEscape).
+var errRunUnreserved = errors.New("the ledger has failed for too long; this job runs without a reservation")
+
 // acquireCoresArgs describes a job's wait for its cores.
 type acquireCoresArgs struct {
 	LeaseRequest
 	Grant    coreGrant                 // the estimate: cores, source and basis
 	Settings func() *AdmissionSettings // the budget, as of now
-	Brake    func() string             // a reason to admit nothing now, or ""
+	Load     func() loadSignal         // what loadmon says now
 	Estimate func() *coreGrant         // a fresh estimate when there is one to be had, else nil
 	Enqueued func(id int64)            // called with each lease id the wait takes
 	Leaving  func() bool               // true once the process is ending: the wait must take no new place
 	Waiting  func(reason string)       // called while it waits, with the current reason
+	// Failing is called with each error the ledger gives that a retry
+	// may cure. It says whether the wait should stop and let the job run
+	// unreserved; otherwise the wait goes on.
+	Failing func(err error) bool
+	Healthy func() // called when the ledger answers again
 }
 
 // acquireCores waits in the "sys:cores" queue until the job is admitted,
 // and returns its reservation, held, with the grant it was admitted on.
+// An error of the ledger's is not the job's to suffer or to escape: the
+// job stays queued, and the wait tries again, until Failing says
+// otherwise.
 func (l *Ledger) acquireCores(args *acquireCoresArgs) (*Lease, coreGrant, error) {
 	req := args.LeaseRequest
 	req.Pool = coresPoolName
 	req.Grant = args.Grant.text()
-	id, err := l.enqueuePatiently(&req)
+	pause := func() { l.sleep(l.jittered(admissionPollInterval)) }
+	enqueue := func() (int64, error) {
+		for {
+			id, err := l.Enqueue(&req)
+			switch {
+			case err == nil:
+				args.Healthy()
+				return id, nil
+			case isBusy(err):
+				pause()
+			case args.Failing(err):
+				return 0, errRunUnreserved
+			default:
+				pause()
+			}
+		}
+	}
+	id, err := enqueue()
 	if err != nil {
 		return nil, coreGrant{}, err
 	}
@@ -508,14 +671,20 @@ func (l *Ledger) acquireCores(args *acquireCoresArgs) (*Lease, coreGrant, error)
 		if args.Leaving() {
 			select {} // the process is being stopped, and its place is being given up
 		}
-		standing, grant, err := l.tryAdmitCores(id, args.Settings(), args.Brake(), args.Estimate())
+		standing, grant, err := l.tryAdmitCores(id, args.Settings(), args.Load(), args.Estimate())
 		if isBusy(err) {
-			l.sleep(l.jittered(admissionPollInterval))
+			pause()
 			continue
 		}
 		if err != nil {
-			return nil, coreGrant{}, err
+			if args.Failing(err) {
+				_ = l.End(id)
+				return nil, coreGrant{}, errRunUnreserved
+			}
+			pause()
+			continue
 		}
+		args.Healthy()
 		switch standing {
 		case StandingHolding:
 			lease := &Lease{
@@ -535,14 +704,14 @@ func (l *Ledger) acquireCores(args *acquireCoresArgs) (*Lease, coreGrant, error)
 			if err := l.End(id); err != nil && !isBusy(err) {
 				return nil, coreGrant{}, err
 			}
-			if id, err = l.enqueuePatiently(&req); err != nil {
+			if id, err = enqueue(); err != nil {
 				return nil, coreGrant{}, err
 			}
 			args.Enqueued(id)
 			continue
 		}
 		args.Waiting(grant.Reason)
-		l.sleep(l.jittered(admissionPollInterval))
+		pause()
 	}
 }
 
@@ -622,6 +791,16 @@ type jobKey struct {
 	Label   string
 }
 
+// commandKey is a command's key: its argument vector, not its arguments
+// joined with spaces, so `sh -c 'a b'` and `sh -c a b` are two commands.
+func commandKey(argv []string) string {
+	b, err := json.Marshal(argv)
+	if err != nil {
+		return strings.Join(argv, " ")
+	}
+	return string(b)
+}
+
 // jobKeyOf works out job's key. It asks git where the job's directory
 // sits in its repository, so two worktrees of one repository share their
 // history.
@@ -637,9 +816,9 @@ func jobKeyOf(job *Job) jobKey {
 	}
 	dir = filepath.Clean(dir)
 
-	command := strings.Join(a.Command, " ")
+	command := commandKey(a.Command)
 	if a.File != "" && a.File != "cvfile" {
-		command = "-f " + a.File + " " + command
+		command = commandKey([]string{"-f", a.File}) + command
 	}
 	key := jobKey{Repo: dir, Command: command, Label: job.Label}
 
@@ -706,14 +885,16 @@ func (l *Ledger) estimateJob(key jobKey, declared float64, s *AdmissionSettings)
 		return coreGrant{}, fmt.Errorf("ledger: reading job costs: %w", err)
 	}
 	if len(runs) > 0 {
-		return fromHistory(maxOf(runs), "highest of "+plural(len(runs), "run", "runs")+" of this command"), nil
+		cores, basis := estimateOf(runs, "of this command")
+		return fromHistory(cores, basis), nil
 	}
 	if key.Label != "" {
 		if runs, err = l.costRuns(`repo = ? AND label = ?`, key.Repo, key.Label); err != nil {
 			return coreGrant{}, fmt.Errorf("ledger: reading job costs: %w", err)
 		}
 		if len(runs) > 0 {
-			return fromHistory(maxOf(runs), "highest of "+plural(len(runs), "run", "runs")+" with this label"), nil
+			cores, basis := estimateOf(runs, "with this label")
+			return fromHistory(cores, basis), nil
 		}
 	}
 	if runs, err = l.costRuns(`repo = ?`, key.Repo); err != nil {
@@ -726,12 +907,20 @@ func (l *Ledger) estimateJob(key jobKey, declared float64, s *AdmissionSettings)
 	return coreGrant{Cores: s.DefaultCores, Source: EstimateDefault, Basis: "no earlier run to go on"}, nil
 }
 
-func maxOf(xs []float64) float64 {
-	m := xs[0]
-	for _, x := range xs[1:] {
-		m = max(m, x)
+// estimateOf is the cost to expect from runs: their 90th percentile by
+// nearest rank, so one slow run among ten does not set the estimate for
+// the next ten. With fewer than ten runs that is the highest: a few runs
+// say too little to discard any. A run starved by a loaded machine
+// measures low, which is why a percentile and not the mean. It returns
+// the cores and how to say where they came from.
+func estimateOf(runs []float64, what string) (float64, string) {
+	sorted := append([]float64(nil), runs...)
+	sort.Float64s(sorted)
+	rank := int(math.Ceil(0.9*float64(len(sorted)))) - 1
+	if len(sorted) < costHistoryRuns {
+		return sorted[len(sorted)-1], "highest of " + plural(len(sorted), "run", "runs") + " " + what
 	}
-	return m
+	return sorted[rank], "90th percentile of " + plural(len(sorted), "run", "runs") + " " + what
 }
 
 // jobCost is one run's measured cost.
@@ -756,6 +945,52 @@ func (l *Ledger) recordJobCost(c *jobCost) error {
 	return nil
 }
 
+// errorEscape is the one clearly bounded way a job runs without a
+// reservation: when the ledger has failed to answer for a long time, one
+// job at a time, taken in turn through a lock file that the ledger is not
+// needed for, so that a broken ledger does not stop the machine in
+// silence. It says so, loudly, each time it is consulted.
+type errorEscape struct {
+	job      string
+	after    time.Duration
+	lockPath string
+	now      func() time.Time
+	lock     func(path string) (release func(), ok bool)
+	log      io.Writer
+
+	first, said time.Time
+	release     func()
+}
+
+func (e *errorEscape) failing(err error) bool {
+	now := e.now()
+	if e.first.IsZero() {
+		e.first = now
+	}
+	if e.release != nil {
+		return true
+	}
+	if now.Sub(e.first) >= e.after {
+		if release, ok := e.lock(e.lockPath); ok {
+			e.release = release
+			fmt.Fprintf(e.log, "cv: WARNING: job %s runs WITHOUT a reservation of cores. The ledger has failed to admit it for %s (%v). "+
+				"Only one job at a time runs this way, until the ledger works again.\n",
+				e.job, now.Sub(e.first).Round(time.Second), err)
+			return true
+		}
+	}
+	if e.said.IsZero() || now.Sub(e.said) >= admissionErrorNoticeInterval {
+		e.said = now
+		fmt.Fprintf(e.log, "cv: job %s is held in the queue: the ledger gives an error (%v); retrying. "+
+			"After %s of failures one job at a time is let run without a reservation.\n", e.job, err, e.after)
+	}
+	return false
+}
+
+func (e *errorEscape) healthy() {
+	e.first, e.said = time.Time{}, time.Time{}
+}
+
 // thisJob is the detached job this process is, once EnterJob has run: its
 // record, its ledger connection, and its place in the core budget.
 var thisJob struct {
@@ -763,13 +998,25 @@ var thisJob struct {
 	job    *Job
 	ledger *Ledger
 	key    jobKey
+	keyed  bool
 
-	leaseID  int64  // the "sys:cores" lease, waiting or held
-	leaving  bool   // the process is being stopped
-	lease    *Lease // once admitted
-	admitted time.Time
-	cpuThen  time.Duration // child CPU time at admission
+	leaseID    int64  // the "sys:cores" lease, waiting or held
+	lease      *Lease // while admitted
+	leaving    bool   // the process is being stopped
+	unreserved bool   // it runs without a reservation (errorEscape)
+	admitted   time.Time
+	heldFor    time.Duration // time spent holding a reservation, before the present one
+	started    bool          // a reservation has been held at least once
+	cpuThen    time.Duration // child CPU time when the first was granted
+	args       AdmitJobArgs
+
+	// Work in progress, for suspending the reservation while the job
+	// only waits for a pool (SuspendCoresWhileIdle).
+	active int
 }
+
+// admitMu orders the job's admissions and suspensions.
+var admitMu sync.Mutex
 
 // AdmitJobArgs is what a detached job's process knows about its own work
 // when it asks to start.
@@ -781,54 +1028,124 @@ type AdmitJobArgs struct {
 	Priority int // -priority: its standing in the queue
 }
 
+// declaredCores is what a declaration reserves: the larger of its
+// absolute and its percentage figures, so that a declaration of both
+// reserves for both.
+func declaredCores(n CapacityNeeds, budget float64) float64 {
+	return max(n.CPUCores, budget*n.CPUPct/100)
+}
+
 // AdmitJob is called by a detached job's process before it runs anything.
 // It waits until the machine's core budget has room for the job, saying
 // in the job's log why it waits. In a process that is not a detached job
-// it does nothing. It never fails the job: if the ledger cannot be used,
-// it says so and lets the job run.
+// it does nothing. It does not give up: a ledger error leaves the job
+// queued and retried, and the job runs without a reservation only as
+// errorEscape allows.
 func AdmitJob(args *AdmitJobArgs) {
+	admitMu.Lock()
+	defer admitMu.Unlock()
 	thisJob.mu.Lock()
 	job, ledger := thisJob.job, thisJob.ledger
-	done := thisJob.leaseID != 0
+	done := thisJob.leaseID != 0 || thisJob.unreserved
+	if job != nil {
+		thisJob.args = *args
+	}
 	thisJob.mu.Unlock()
 	if job == nil || ledger == nil || done {
 		return
 	}
-	if err := admitJob(job, ledger, args); err != nil {
-		fmt.Fprintf(os.Stderr, "cv: job %s runs without a reservation of cores: %v\n", job.ID, err)
+	admitJob(job, ledger)
+}
+
+// BeginWork is called before the job starts something that uses cores: a
+// recipe, a scan. If the reservation was given up while the job waited
+// for a pool (SuspendCoresWhileIdle), it takes a new one first.
+func BeginWork() {
+	admitMu.Lock()
+	defer admitMu.Unlock()
+	thisJob.mu.Lock()
+	job, ledger := thisJob.job, thisJob.ledger
+	suspended := job != nil && thisJob.started && thisJob.lease == nil && !thisJob.unreserved && !thisJob.leaving
+	if job != nil {
+		thisJob.active++
+	}
+	thisJob.mu.Unlock()
+	if suspended {
+		admitJob(job, ledger)
 	}
 }
 
-func admitJob(job *Job, ledger *Ledger, args *AdmitJobArgs) error {
+// EndWork ends what BeginWork began.
+func EndWork() {
+	thisJob.mu.Lock()
+	if thisJob.job != nil {
+		thisJob.active--
+	}
+	thisJob.mu.Unlock()
+}
+
+// SuspendCoresWhileIdle is called when the job is about to wait for a
+// pool or for capacity. If nothing of the job is running, it gives its
+// reservation back for the wait: a job that holds the machine's cores
+// while it waits for a pool another job holds keeps every other job
+// out, including a higher-priority one that could preempt the pool's
+// holder. BeginWork takes a reservation again before the next work.
+func SuspendCoresWhileIdle() {
+	admitMu.Lock()
+	defer admitMu.Unlock()
+	thisJob.mu.Lock()
+	lease, ledger := thisJob.lease, thisJob.ledger
+	idle := lease != nil && thisJob.active == 0
+	if idle {
+		thisJob.heldFor += time.Since(thisJob.admitted)
+		thisJob.lease = nil
+		thisJob.leaseID = 0
+	}
+	thisJob.mu.Unlock()
+	if idle {
+		_ = lease.Release()
+		_ = ledger
+	}
+}
+
+func admitJob(job *Job, ledger *Ledger) {
+	thisJob.mu.Lock()
+	args := thisJob.args
+	key, keyed := thisJob.key, thisJob.keyed
+	thisJob.mu.Unlock()
+
 	settings, err := LoadAdmissionSettings()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cv: %v; using the default admission settings\n", err)
 	}
-	key := jobKeyOf(job)
-
-	declared := args.Declared.CPUCores
-	if declared <= 0 && args.Declared.CPUPct > 0 {
-		declared = settings.Cores * args.Declared.CPUPct / 100
+	if !keyed {
+		key = jobKeyOf(job)
+		thisJob.mu.Lock()
+		thisJob.key, thisJob.keyed = key, true
+		thisJob.mu.Unlock()
 	}
-	var grant coreGrant
+
+	declared := declaredCores(args.Declared, settings.Cores)
 	parent := ""
 	if job.Origin != nil {
 		parent = job.Origin.ParentJob
 	}
-	if parent != "" && parent != job.ID {
-		if running, err := jobIsRunningWithLedger(ledger, parent); err == nil && running {
-			// Its parent is waiting on it, or running beside it, inside
-			// a reservation already made. Queueing it behind its parent
-			// could wait for ever.
-			grant = coreGrant{Source: EstimateParent, Basis: "runs inside job " + parent + ", on its reservation"}
-		}
+	if parent == job.ID {
+		parent = ""
 	}
-	if grant.Source == "" {
-		if grant, err = ledger.estimateJob(key, declared, settings); err != nil {
-			return err
-		}
-		if grant.Source == EstimateDeclared {
-			grant.Basis = "needs cpu=" + formatCores(declared)
+	grant, estErr := ledger.estimateJob(key, declared, settings)
+	if estErr != nil {
+		// Not admitted until it can be said what the job costs: guessing
+		// could start a burst of jobs the budget would have held.
+		grant = coreGrant{Cores: settings.DefaultCores, Source: EstimateDefault, Basis: "no earlier run to go on",
+			Hold: fmt.Sprintf("the cost history cannot be read (%v); retrying", estErr)}
+	}
+	if grant.Source == EstimateDeclared {
+		grant.Basis = "needs cpu=" + formatCores(declared)
+	}
+	if parent != "" {
+		if running, err := jobIsRunningWithLedger(ledger, parent); err == nil && running {
+			grant.Parent = parent
 		}
 	}
 
@@ -836,13 +1153,19 @@ func admitJob(job *Job, ledger *Ledger, args *AdmitJobArgs) error {
 	// wait, so a change of budget reaches the jobs already queued.
 	settingsAt := time.Now()
 	source := NewLoadmonSource()
-	var brake string
-	var brakeAt time.Time
+	var load loadSignal
+	var loadAt time.Time
 	saidUnavailable := false
 	estimatedAt := time.Now()
 	queued := time.Now()
 	var said string
 	var saidAt time.Time
+	escape := &errorEscape{
+		job: job.ID, after: admissionErrorEscapeAfter, now: time.Now, log: os.Stderr, lock: tryLockFile,
+	}
+	if dir, err := LedgerFile(); err == nil {
+		escape.lockPath = filepath.Join(filepath.Dir(dir), escapeLockName)
+	}
 
 	lease, granted, err := ledger.acquireCores(&acquireCoresArgs{
 		LeaseRequest: LeaseRequest{
@@ -860,33 +1183,35 @@ func admitJob(job *Job, ledger *Ledger, args *AdmitJobArgs) error {
 			}
 			return settings
 		},
-		Brake: func() string {
-			if !brakeAt.IsZero() && time.Since(brakeAt) < admissionRefresh {
-				return brake
+		Load: func() loadSignal {
+			if !loadAt.IsZero() && time.Since(loadAt) < admissionRefresh {
+				return load
 			}
-			brakeAt = time.Now()
+			loadAt = time.Now()
 			reading, _ := source.Read()
 			if !reading.Available && !saidUnavailable {
 				saidUnavailable = true
 				fmt.Fprintf(os.Stderr, "%s%s; admitting job %s on the core budget alone\n", loadmonAbsentNote, source.Endpoint(), job.ID)
 			}
-			brake = reading.Brake
-			return brake
+			load = loadSignal{Brake: reading.Brake, Busy: reading.Busy}
+			return load
 		},
 		Estimate: func() *coreGrant {
 			// A burst of the same new work queues before any of it has
 			// been measured. As the first runs end, the rest take their
 			// measured cost in place of the default.
-			if grant.Source != EstimateDefault && grant.Source != EstimateHistory {
+			if grant.Hold == "" && grant.Source != EstimateDefault && grant.Source != EstimateHistory {
 				return nil
 			}
 			if time.Since(estimatedAt) < admissionRefresh {
 				return nil
 			}
 			estimatedAt = time.Now()
-			fresh, err := ledger.estimateJob(key, 0, settings)
+			fresh, err := ledger.estimateJob(key, declared, settings)
 			if err != nil {
-				return nil
+				held := grant
+				held.Hold = fmt.Sprintf("the cost history cannot be read (%v); retrying", err)
+				return &held
 			}
 			return &fresh
 		},
@@ -907,9 +1232,21 @@ func admitJob(job *Job, ledger *Ledger, args *AdmitJobArgs) error {
 			said, saidAt = reason, time.Now()
 			fmt.Fprintf(os.Stderr, "%s%s queued: %s\n", queuedNotePrefix, job.ID, reason)
 		},
+		Failing: escape.failing,
+		Healthy: escape.healthy,
 	})
+	if errors.Is(err, errRunUnreserved) {
+		thisJob.mu.Lock()
+		thisJob.unreserved, thisJob.leaseID = true, 0
+		thisJob.mu.Unlock()
+		return
+	}
 	if err != nil {
-		return err
+		// Not reachable: acquireCores returns only errRunUnreserved or
+		// leaves the job in the queue. A job that cannot even say so must
+		// not run for free either.
+		fmt.Fprintf(os.Stderr, "cv: job %s: %v\n", job.ID, err)
+		select {}
 	}
 	if said != "" {
 		how := ""
@@ -921,12 +1258,12 @@ func admitJob(job *Job, ledger *Ledger, args *AdmitJobArgs) error {
 	}
 	cpu, _ := childCPUTime()
 	thisJob.mu.Lock()
-	thisJob.key = key
 	thisJob.lease = lease
 	thisJob.admitted = time.Now()
-	thisJob.cpuThen = cpu
+	if !thisJob.started {
+		thisJob.started, thisJob.cpuThen = true, cpu
+	}
 	thisJob.mu.Unlock()
-	return nil
 }
 
 // The lines admission writes to a job's log start with these.
@@ -941,25 +1278,32 @@ func leaveAdmission(exitCode int, record bool) {
 	thisJob.mu.Lock()
 	thisJob.leaving = true
 	job, ledger, lease, leaseID := thisJob.job, thisJob.ledger, thisJob.lease, thisJob.leaseID
-	key, admitted, cpuThen := thisJob.key, thisJob.admitted, thisJob.cpuThen
+	key, started, cpuThen := thisJob.key, thisJob.started, thisJob.cpuThen
+	held := thisJob.heldFor
+	if lease != nil {
+		held += time.Since(thisJob.admitted)
+	}
 	thisJob.mu.Unlock()
-	if ledger == nil || leaseID == 0 {
+	if ledger == nil {
 		return
 	}
-	if lease == nil {
+	if lease == nil && leaseID != 0 {
 		_ = ledger.End(leaseID) // still queued: it leaves the queue
-		return
 	}
-	if cpu, ok := childCPUTime(); ok && record {
-		_ = ledger.recordJobCost(&jobCost{
-			JobID:    job.ID,
-			Key:      key,
-			Run:      time.Since(admitted),
-			CPU:      cpu - cpuThen,
-			ExitCode: exitCode,
-		})
+	if started && record {
+		if cpu, ok := childCPUTime(); ok {
+			_ = ledger.recordJobCost(&jobCost{
+				JobID:    job.ID,
+				Key:      key,
+				Run:      held,
+				CPU:      cpu - cpuThen,
+				ExitCode: exitCode,
+			})
+		}
 	}
-	_ = lease.Release()
+	if lease != nil {
+		_ = lease.Release()
+	}
 }
 
 // WatchJobQueue reports, until stop is called, on job id's wait for
