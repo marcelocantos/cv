@@ -1384,6 +1384,7 @@ type LeaseSnapshot struct {
 	AdmittedAt        string `json:"admitted_at,omitempty"`
 	ExpiresInMS       int64  `json:"expires_in_ms"`
 	WaitedMS          int64  `json:"waited_ms"`
+	HeldMS            int64  `json:"held_ms,omitempty"`   // for holders: how long the slot has been held
 	QueuePos          int    `json:"queue_pos,omitempty"` // 1-based for waiters
 }
 
@@ -1394,6 +1395,9 @@ type PoolSnapshot struct {
 	Size    int             `json:"size"`
 	Holders []LeaseSnapshot `json:"holders"`
 	Waiters []LeaseSnapshot `json:"waiters"`
+	// PossibleDeadlock, set by cv -pools while the implicit-pool setting is
+	// on, says why the pool may be deadlocked (deadlock.go).
+	PossibleDeadlock string `json:"possible_deadlock,omitempty"`
 }
 
 // PoolSnapshots returns every configured or active user pool (excluding
@@ -1434,6 +1438,9 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 				return err
 			}
 			s.WaitedMS = max(0, now-queuedUp)
+			if admitted, err := time.Parse(time.RFC3339Nano, s.AdmittedAt); err == nil {
+				s.HeldMS = max(0, l.clock.Wall().Sub(admitted).Milliseconds())
+			}
 			s.ExpiresInMS = max(0, expiresUp-now)
 			s.EffectivePriority = int64(s.Priority) + s.WaitedMS/agingInterval.Milliseconds()
 

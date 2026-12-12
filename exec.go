@@ -297,7 +297,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		}
 
 		var lease *Lease
-		if rule.pool != "" && !e.dryRun {
+		if rule.pool != "" && !e.dryRun && !e.holdsOwnSlot(rule.pool) {
 			var err error
 			if lease, err = e.acquirePool(rule, leaseToken); err != nil {
 				if capLease != nil {
@@ -419,6 +419,15 @@ func (e *Executor) Close() error {
 	return nil
 }
 
+// holdsOwnSlot reports whether this run is inside a command that already
+// holds a slot in pool, in which case the rule uses that slot (reentrant.go).
+func (e *Executor) holdsOwnSlot(pool string) bool {
+	if e.ensureLedger() != nil {
+		return false
+	}
+	return e.ledger.HoldsOwnSlot(pool)
+}
+
 // acquirePool takes a slot in the rule's pool, waiting for one if need be.
 func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error) {
 	if err := e.ensureLedger(); err != nil {
@@ -481,6 +490,7 @@ func runLeasedRecipe(recipeText string, stdout, stderr io.Writer, env []string, 
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = append(append([]string{}, env...), "CV_LEASE_TOKEN="+token)
+
 	cmd.SysProcAttr = recipeProcAttr()
 	if err := cmd.Start(); err != nil {
 		return err

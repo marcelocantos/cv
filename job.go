@@ -88,6 +88,7 @@ type JobStatus struct {
 	ExitCode int             `json:"exit_code"`          // meaningful for JobDone and JobFailed
 	Finished time.Time       `json:"finished,omitempty"` // zero unless the job wrote a result
 	Leases   []LeaseSnapshot `json:"leases,omitempty"`   // active user-pool leases held/waited by this job
+	Note     string          `json:"note,omitempty"`     // something cv did to the job that its exit code does not say
 }
 
 var currentJobID string
@@ -450,6 +451,11 @@ func EnterJob() (finish func(exitCode int)) {
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID
+	inheritedJobID = os.Getenv(JobIDEnv) // the submitter's job, if any (admission.go)
+	// A supervisor holds no slot of its own tree and passes none down, and a
+	// resumed attempt starts without the last one's implicit-pool marker.
+	os.Unsetenv(heldLeasesEnv)
+	_ = os.Remove(filepath.Join(dir, implicitMarker))
 	warnIfThrottled()
 	// Recipes see which job they run in, and a job one of them submits
 	// records it as its parent (JobOrigin.ParentJob).
@@ -534,7 +540,14 @@ func jobStatusOf(id string, sweep bool) (*JobStatus, error) {
 	if sweep {
 		ledger.SweepJobNotices()
 	}
-	return readJobStatusWithLedger(ledger, dir)
+	st, err := readJobStatusWithLedger(ledger, dir)
+	if err == nil && st.State == JobRunning {
+		if flagged := ledger.possibleDeadlocks(); len(flagged) > 0 {
+			leases, _ := ledger.JobLeases()
+			st.Note = deadlockNote(leases[st.ID], flagged)
+		}
+	}
+	return st, err
 }
 
 func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
@@ -665,6 +678,7 @@ func listJobs(sweep bool) ([]*JobStatus, error) {
 		ledger.SweepJobNotices()
 	}
 	leasesByJob, _ := ledger.JobLeases()
+	flagged := ledger.possibleDeadlocks()
 
 	var jobs []*JobStatus
 	for _, n := range ids {
@@ -674,6 +688,7 @@ func listJobs(sweep bool) ([]*JobStatus, error) {
 		}
 		if st.State == JobRunning {
 			st.Leases = leasesByJob[st.ID]
+			st.Note = deadlockNote(st.Leases, flagged)
 		}
 		jobs = append(jobs, st)
 	}

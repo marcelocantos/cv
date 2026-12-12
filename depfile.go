@@ -19,8 +19,8 @@ import (
 //   - "gcc", "makefile": Makefile-style depfile as emitted by gcc/clang
 //     -MMD/-MD/-M. The file looks like:
 //
-//         target1 target2: prereq1 prereq2 \
-//           prereq3 prereq4
+//     target1 target2: prereq1 prereq2 \
+//     prereq3 prereq4
 //
 //     Multiple target groups (gcc -MP) are tolerated; their phony empty
 //     rules contribute nothing. Backslash-newline continues a line. A

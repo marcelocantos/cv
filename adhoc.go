@@ -29,6 +29,9 @@ type AdhocCommandArgs struct {
 	Needs    CapacityNeeds
 	Priority int
 	Argv     []string
+	// Implicit is set when the pool was not asked for but taken from the
+	// implicit-pool setting (admission.go).
+	Implicit bool
 }
 
 // RunAdhocCommand runs argv directly, optionally gating on Needs and
@@ -60,6 +63,12 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 	dir, err := os.Getwd()
 	if err != nil {
 		return 1, err
+	}
+
+	// A command that runs inside a slot of this pool uses that slot.
+	pool := args.Pool
+	if pool != "" && ledger.HoldsOwnSlot(pool) {
+		pool = ""
 	}
 
 	var capLease *Lease
@@ -94,13 +103,16 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		}()
 	}
 
-	if args.Pool == "" {
+	if pool == "" {
 		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		err = cmd.Run()
-		relErr := capLease.Release()
+		var relErr error
+		if capLease != nil {
+			relErr = capLease.Release()
+		}
 		capLease = nil
 		if err != nil {
 			return exitCodeOf(err), errors.Join(err, relErr)
@@ -138,7 +150,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		return 1, err
 	}
 
-	err = runLeasedCommand(args.Argv, lease, token)
+	err = runLeasedCommand(args.Argv, lease, token, args.Implicit)
 	select {
 	case <-lease.Lost():
 		err = errors.Join(fmt.Errorf("%q lost its lease on pool %q while running", args.Argv[0], args.Pool), err)
@@ -162,7 +174,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 // using `"$@"` so argument boundaries are preserved verbatim, the UUID
 // stays visible in the shell's cmdline and env, and losing the lease stops
 // the process group immediately.
-func runLeasedCommand(argv []string, lease *Lease, token string) error {
+func runLeasedCommand(argv []string, lease *Lease, token string, implicit bool) error {
 	select {
 	case <-lease.Lost():
 		return fmt.Errorf("lease lost before command started")
@@ -177,7 +189,11 @@ func runLeasedCommand(argv []string, lease *Lease, token string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), "CV_LEASE_TOKEN="+token)
+	env := os.Environ()
+	if implicit {
+		env = withHeldLease(env, token) // the command's own cv work in default reuses this slot
+	}
+	cmd.Env = append(env, "CV_LEASE_TOKEN="+token)
 	cmd.SysProcAttr = recipeProcAttr()
 	if err := cmd.Start(); err != nil {
 		return err
