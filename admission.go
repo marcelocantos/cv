@@ -45,12 +45,12 @@ import (
 )
 
 const (
-	coresPoolName     = "sys:cores"
+	coresPoolName = "sys:cores"
 	// What a cv that admits its jobs writes on each job's liveness lease.
 	// A running job without it was started by a cv from before admission
 	// and reserves nothing; one with it that holds no reservation is
 	// waiting for something else first, such as a pool, and costs nothing.
-	jobAdmitsMarker = `{"admits":true}`
+	jobAdmitsMarker   = `{"admits":true}`
 	admissionFileName = "admission.yaml"
 
 	// What a job with no declaration and no history is taken to cost: a
