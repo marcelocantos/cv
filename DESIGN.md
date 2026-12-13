@@ -1321,7 +1321,7 @@ $ cv                     # build + run tests
 $ cv test:asan           # ASan + UBSan
 $ cv test:debug+asan     # debug + ASan
 $ cv test:dist           # test distribution build
-$ cv bench:release -j0   # release benchmarks, all cores
+$ cv bench:release -j0   # release benchmarks, no limit on parallel recipes
 $ cv clean               # remove everything
 $ cv --why build/src/csp.o # explain why it's stale
 ```

@@ -186,7 +186,8 @@ for the rationale and prior art.
 | Flag | Meaning |
 |------|---------|
 | `-f FILE` | Read FILE instead of `cvfile` |
-| `-j N` | Parallel jobs (`-1`=auto, `0`=all cores) |
+| `-C DIR` | Change to DIR before parsing the cvfile or running a job |
+| `-j N` | Parallel jobs (`-1`=number of CPUs, `0`=no limit) |
 | `-v` | Verbose |
 | `-n` | Dry run |
 | `-B` | Unconditional rebuild |

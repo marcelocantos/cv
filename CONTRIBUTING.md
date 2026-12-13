@@ -9,7 +9,10 @@ go build ./...
 go test ./...
 ```
 
-Requires Go 1.25+. cv has zero external dependencies.
+Requires Go 1.25+. Runtime dependencies include SQLite (cgo),
+`golang.org/x/sys`, and the MCP Go SDK; see `go.mod`.
+
+User-facing docs use `--foo` where the flag package also accepts `-foo`.
 
 ## Running tests
 

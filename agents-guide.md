@@ -483,7 +483,7 @@ cv [flags] [target...] [var=value...]
 | Flag | Effect |
 |------|--------|
 | `-f FILE` | Read FILE instead of `cvfile` |
-| `-j N` | Parallel jobs (`-1`=auto, `0`=all cores) |
+| `-j N` | Parallel jobs (`-1`=number of CPUs, `0`=no limit) |
 | `-v` | Verbose |
 | `-n` | Dry run |
 | `-B` | Unconditional rebuild |
@@ -498,7 +498,9 @@ intermixed.
 ## Detached jobs
 
 For a run that must outlive the shell or agent session that started it.
-There is no daemon: the job is a cv process in its own session.
+No daemon is *required*: a detached job is a cv process in its own session.
+An optional `cv -daemon` (cvd) on `cvd.sock` coordinates submits and MCP; cv
+falls back to the ledger when cvd is down (see DESIGN.md detached jobs).
 
 ```
 id=$(cv -d test)                 # start; prints the job id and returns

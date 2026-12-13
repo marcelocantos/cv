@@ -9,7 +9,7 @@ product). The pre-1.0 period exists to get these right.
 
 ## Interaction surface catalogue
 
-Snapshot as of v0.20.0.
+Snapshot as of last STABILITY refresh (see docs/audit-log.md).
 
 ### CLI flags
 
@@ -38,7 +38,7 @@ job, pool and notice flags are still settling):
 |------|------|---------|-------|
 | `-d` | bool | `false` | shorthand for `--detach` |
 | `--detach` | bool | `false` | run as a detached job; print a job id and return |
-| `--wait` | bool | `false` | `cv -wait ID` waits for a job and exits with its status; with `-d`, starts, waits and exits with its status |
+| `--wait` | bool or job id | `false` | `cv -wait ID` or `-wait=ID`; with `-d`, boolean only (`cv -d -wait target`) |
 | `--status` | bool | `false` | list detached jobs |
 | `--log` | job id | `""` | print a job's log |
 | `--follow` | job id | `""` | stream a job's log until it ends |
