@@ -738,8 +738,27 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 	if cv.ImplicitPoolOn() {
 		go announcePoolWait(id, stopNotice)
 	}
+	// A thread in a turn gets the job's nudges only when the turn ends, so
+	// the cv it is waiting in shows them as they come.
+	nudges := &nudgeAnnouncer{id: id}
+	stopNudges := make(chan struct{})
+	nudgesDone := make(chan struct{})
+	go func() {
+		defer close(nudgesDone)
+		for {
+			nudges.announce()
+			select {
+			case <-stopNudges:
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
 	st, err := cv.WaitJob(exe, id)
 	close(stopNotice)
+	close(stopNudges)
+	<-nudgesDone
+	nudges.announce()
 	if err != nil {
 		hold.Release()
 		return 1, err
@@ -756,6 +775,20 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 	default:
 		return 1, nil
 	}
+}
+
+// nudgeAnnouncer prints each nudge job id records, once.
+type nudgeAnnouncer struct {
+	id   string
+	seen int
+}
+
+func (a *nudgeAnnouncer) announce() {
+	all := cv.JobNudges(a.id)
+	for _, n := range all[min(a.seen, len(all)):] {
+		fmt.Fprintf(os.Stderr, "%s\n", n.Text)
+	}
+	a.seen = max(a.seen, len(all))
 }
 
 // announcePoolWait prints the pool-wait notice for job id the first time

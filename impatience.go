@@ -277,6 +277,18 @@ const usualSuspects = "Usual suspects: wall-clock waits (sleeps, timeouts, polli
 
 const nudgeFooter = "cv has not stopped or slowed anything, and will not repeat this."
 
+// JobNudges returns the nudges job id has recorded so far.
+func JobNudges(id string) []JobNudge {
+	dir, err := jobDir(id)
+	if err != nil {
+		return nil
+	}
+	if ji := readJobImpatience(dir); ji != nil {
+		return ji.Nudges
+	}
+	return nil
+}
+
 // readJobImpatience reads a job's record, or nil.
 func readJobImpatience(dir string) *JobImpatience {
 	var ji JobImpatience

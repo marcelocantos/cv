@@ -618,6 +618,8 @@ successful runs in the same directory (at least 3).
 | loop | The third run within 3 hours of one command in one directory, whichever threads ran them, when a run costs more than a fix-and-check turn should (10 minutes). Each thread is told once per burst of repeats. |
 | step | An inner step has run a quarter past its own `[expect:]`. |
 
+A thread in a turn gets a message only when the turn ends, so a `cv -wait`
+or `cv -d -wait` on the job also prints each nudge as it is recorded.
 A job with no T3 thread records its nudges, and while it runs `cv_jobs`
 with `attention` lists it. `cv -status ID` and `cv_job` show the job's
 expectation and its nudges. Thresholds live in `impatience.yaml` beside
