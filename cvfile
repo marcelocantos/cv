@@ -1,5 +1,11 @@
 include std/go.cv
 
+# Recipes inherit cvfile variables, so this one assignment covers every
+# recipe that runs go. A parent go.work that does not list this module
+# makes go refuse to build (cv job 4343). scripts/hooks/pre-push sets
+# the same value.
+GOWORK = off
+
 !fmt:
     $go fmt ./...
 
