@@ -6,6 +6,19 @@
       "volume": {
         "measure": "test function",
         "command": "grep -rh '^func Test' --include='*_test.go' . | wc -l"
+      },
+      "best": {
+        "time": "1m03s",
+        "at": "2026-12-06",
+        "machine": "darwin/arm64, 16 cores"
+      },
+      "typical": {
+        "time": "1m56s",
+        "volume": 332,
+        "runs": 5,
+        "commit": "2f7de5ac46",
+        "at": "2026-12-16",
+        "machine": "darwin/arm64, 16 cores"
       }
     }
   }
