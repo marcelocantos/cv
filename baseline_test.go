@@ -90,34 +90,114 @@ func TestBaselineChecksPendingHistoryAndAmendments(t *testing.T) {
 }
 
 func TestRewrittenAttestationAcceptsExactStepwiseChanges(t *testing.T) {
-	dir := t.TempDir()
-	cvfile := filepath.Join(dir, "cvfile")
-	gitRepo(t, dir, map[string]string{
-		"cvfile":               "!gate:\n    true\n",
-		"cvfile.baseline.json": `{"rules":{"gate":{"floor":"30s","reason":"three fixtures"}}}`,
-	})
-	tree := gitIn(t, dir, "rev-parse", "HEAD^{tree}")
-	writeFile(t, filepath.Join(dir, ".git", "gate-attestation"), "tree="+tree+"\ndirty=0\n")
-	b, err := LoadBaseline(cvfile)
-	if err != nil {
-		t.Fatal(err)
+	for _, scenario := range []string{"amend then commit", "two amends"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			cvfile := filepath.Join(dir, "cvfile")
+			gitRepo(t, dir, map[string]string{
+				"cvfile":               "!gate:\n    true\n",
+				"cvfile.baseline.json": `{"rules":{"gate":{"floor":"30s","reason":"three fixtures"}}}`,
+			})
+			tree := gitIn(t, dir, "rev-parse", "HEAD^{tree}")
+			writeFile(t, filepath.Join(dir, ".git", "gate-attestation"), "tree="+tree+"\ndirty=0\n")
+			b, err := LoadBaseline(cvfile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := b.rule("gate")
+			for i, floor := range []string{"1m", "5m"} {
+				r.Changes = append(r.Changes, BaselineChange{Field: "floor", From: r.Floor, To: floor, Reason: "more fixtures"})
+				r.Floor = floor
+				if err := writeBaseline(cvfile+BaselineSuffix, b); err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 || scenario == "two amends" {
+					gitIn(t, dir, "commit", "-qa", "--amend", "--no-edit")
+				} else {
+					gitIn(t, dir, "commit", "-qam", "second reviewed step")
+				}
+			}
+			found, err := CheckBaseline(cvfile)
+			if err != nil || len(found) != 0 {
+				t.Fatalf("rejected exact stepwise logs after rewriting the attested tree: %q, %v", found, err)
+			}
+		})
 	}
-	r := b.rule("gate")
-	for i, floor := range []string{"1m", "5m"} {
-		r.Changes = append(r.Changes, BaselineChange{Field: "floor", From: r.Floor, To: floor, Reason: "more fixtures"})
-		r.Floor = floor
-		if err := writeBaseline(cvfile+BaselineSuffix, b); err != nil {
-			t.Fatal(err)
-		}
-		if i == 0 {
-			gitIn(t, dir, "commit", "-qa", "--amend", "--no-edit")
-		} else {
-			gitIn(t, dir, "commit", "-qam", "second reviewed step")
-		}
-	}
-	found, err := CheckBaseline(cvfile)
-	if err != nil || len(found) != 0 {
-		t.Fatalf("rejected exact stepwise logs after rewriting the attested tree: %q, %v", found, err)
+}
+
+func TestBaselineRejectsChangesWithoutCommittedSnapshots(t *testing.T) {
+	for _, scenario := range []string{
+		"word hop", "fictional second amend", "raise then revert on paper",
+		"attested root rewrite", "rule removal", "unattested ref rewrite",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			cvfile := filepath.Join(dir, "cvfile")
+			gitRepo(t, dir, map[string]string{
+				"cvfile":               "!gate:\n    true\n",
+				"cvfile.baseline.json": `{"rules":{"gate":{"floor":"30s","reason":"three fixtures"}}}`,
+			})
+			b, err := LoadBaseline(cvfile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := b.rule("gate")
+			change := func(field, from, to string) BaselineChange {
+				return BaselineChange{Field: field, From: from, To: to, Reason: "reviewed the claim"}
+			}
+			write := func() {
+				t.Helper()
+				if err := writeBaseline(cvfile+BaselineSuffix, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "attested root rewrite" {
+				tree := gitIn(t, dir, "rev-parse", "HEAD^{tree}")
+				writeFile(t, filepath.Join(dir, ".git", "gate-attestation"), "tree="+tree+"\ndirty=0\n")
+			}
+			r.Floor = "5m"
+			switch scenario {
+			case "word hop", "attested root rewrite":
+				r.Changes = []BaselineChange{change("floor", "30s", "nope"), change("floor", "nope", "5m")}
+			case "fictional second amend":
+				r.Floor, r.Changes = "1m", []BaselineChange{change("floor", "30s", "1m")}
+				write()
+				gitIn(t, dir, "commit", "-qa", "--amend", "--no-edit")
+				r.Floor = "10m"
+				r.Changes = append(r.Changes, change("floor", "1m", "2m"), change("floor", "2m", "10m"))
+			case "raise then revert on paper":
+				r.Changes = []BaselineChange{change("floor", "30s", "10m"), change("floor", "10m", "5m")}
+			case "rule removal":
+				r.Floor = "30s"
+				prior, err := json.Marshal(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				delete(b.Rules, "gate")
+				b.Changes = []BaselineChange{change("rule:gate", string(prior), "nope"), change("rule:gate", "nope", "none")}
+			}
+			write()
+			switch scenario {
+			case "attested root rewrite", "unattested ref rewrite":
+				gitIn(t, dir, "add", "cvfile.baseline.json")
+				tree := gitIn(t, dir, "write-tree")
+				replacement := gitIn(t, dir, "commit-tree", tree, "-m", "replace the introducing commit")
+				gitIn(t, dir, "update-ref", "HEAD", replacement)
+				if scenario == "attested root rewrite" {
+					gitIn(t, dir, "reflog", "expire", "--expire=all", "--all")
+				}
+			default:
+				gitIn(t, dir, "commit", "-qa", "--amend", "--no-edit")
+			}
+			found, err := CheckBaseline(cvfile)
+			want := "without a matching change"
+			if scenario == "rule removal" {
+				want = "was removed"
+			}
+			if err != nil || len(found) != 1 || !strings.Contains(found[0], want) {
+				t.Fatalf("want one undocumented transition, got %q, %v", found, err)
+			}
+		})
 	}
 }
 

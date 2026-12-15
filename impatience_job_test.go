@@ -207,7 +207,7 @@ func TestGapAcceptanceMatchesTheMeasuredTargetAndTime(t *testing.T) {
 	}
 }
 
-func TestAcceptanceOfRunningMeasurementSurvivesJobCompletion(t *testing.T) {
+func TestAcceptanceOfRunningMeasurementReopensOnSlowerCompletion(t *testing.T) {
 	t.Setenv("CV_STATE_HOME", t.TempDir())
 	home, err := JobsHome()
 	if err != nil {
@@ -248,9 +248,60 @@ func TestAcceptanceOfRunningMeasurementSurvivesJobCompletion(t *testing.T) {
 	final := run
 	final.Actual = 12 * time.Second
 	second.State, second.Finished = JobDone, now.Add(-10*time.Second)
-	second.Impatience.FloorRuns = []floorRun{final}
+	if open := activeGaps(jobs); len(open) != 1 || !open[run.scope()].measuredAt.IsZero() {
+		t.Fatalf("a completed job without an elapsed measurement should still need attention: %+v", open)
+	}
+	second.Impatience.FloorRuns = []floorRun{run}
 	if open := activeGaps(jobs); len(open) != 0 {
-		t.Fatalf("finishing reopened the accepted episode: %+v", open)
+		t.Fatalf("the exact accepted measurement should still count: %+v", open)
+	}
+	second.Impatience.FloorRuns = []floorRun{final}
+	if open := activeGaps(jobs); len(open) != 1 || open[run.scope()].run.Actual != final.Actual {
+		t.Fatalf("finishing at %s should reopen the episode: %+v", final.Actual, open)
+	}
+}
+
+func TestGapSurvivesBaselineRemovalThroughASymlink(t *testing.T) {
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	home, err := JobsHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	gitRepo(t, repo, map[string]string{
+		"cvfile":               "!gate:\n    true\n",
+		"cvfile.baseline.json": `{"rules":{"gate":{"floor":"1s","reason":"one local check"}}}`,
+	})
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(repo, alias); err != nil {
+		t.Fatal(err)
+	}
+	run := floorRun{
+		Floor:  Floor{File: filepath.Join(alias, "cvfile.baseline.json"), Rule: "gate", Min: time.Second},
+		Target: "gate", Actual: 4 * time.Second, Limit: 3 * time.Second,
+	}
+	now := time.Now()
+	firstDir := filepath.Join(home, "1")
+	if err := os.MkdirAll(firstDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key := run.scope()
+	if err := writeJSONFile(key.answerPath(firstDir), &gapAnswer{At: now.Add(-time.Minute), Run: run, Note: "Checked waits"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := []*JobStatus{
+		{Job: Job{ID: "1", Created: now.Add(-2 * time.Minute)}, State: JobDone,
+			Impatience: &JobImpatience{Nudges: []JobNudge{{Run: &run}}}},
+		{Job: Job{ID: "2", Created: now.Add(-40 * time.Second)}, State: JobDone, Finished: now.Add(-30 * time.Second),
+			Impatience: &JobImpatience{FloorRuns: []floorRun{run}}},
+	}
+	if open := activeGaps(jobs); open[key].job != "2" {
+		t.Fatalf("missing gap before deleting the baseline: %+v", open)
+	}
+	gitIn(t, repo, "rm", "cvfile.baseline.json")
+	gitIn(t, repo, "commit", "-qm", "remove baseline")
+	if open := activeGaps(jobs); open[key].job != "2" {
+		t.Fatalf("deleting the baseline lost the recorded gap: %+v", open)
 	}
 }
 

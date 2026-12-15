@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -41,8 +42,10 @@ func (r floorRun) scope() floorScope {
 
 func baselineIdentity(path string) string {
 	path = absPath(path)
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		return real
+	if path != "" {
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+			return filepath.Join(dir, filepath.Base(path))
+		}
 	}
 	return path
 }
@@ -153,7 +156,7 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 					baselines[key.File] = b
 				}
 				changes, field := key.acceptances(b)
-				if gap.accepted(changes, field, now) {
+				if !at.IsZero() && gap.accepted(changes, field, now) {
 					delete(open, key)
 				} else {
 					open[key] = gap
@@ -164,17 +167,34 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 		}
 		ended := st.State == JobDone || st.State == JobFailed
 		if st.State == JobRunning || ended {
-			// The owner may have accepted the nudge while the job was
-			// running. Replay that measurement before the final one.
 			for _, n := range st.Impatience.Nudges {
-				if n.Run != nil {
+				if n.Run == nil {
+					continue
+				}
+				if !ended {
 					observe(*n.Run, n.At)
+				} else if !slices.ContainsFunc(st.Impatience.FloorRuns, func(run floorRun) bool {
+					return run.scope() == n.Run.scope()
+				}) {
+					// The nudge proves an overrun. Without the final
+					// measurement it cannot close the finished case.
+					observe(*n.Run, time.Time{})
 				}
 			}
 		}
 		if ended {
 			for _, run := range st.Impatience.FloorRuns {
-				observe(run, st.Finished)
+				key := run.scope()
+				at := st.Finished
+				for _, n := range st.Impatience.Nudges {
+					// An earlier acceptance still counts if the final
+					// measurement exactly repeats what the owner saw.
+					if n.Run != nil && n.Run.Floor.Min == run.Floor.Min && n.Run.Actual == run.Actual &&
+						n.Run.scope() == key && !n.At.IsZero() && n.At.Before(at) {
+						at = n.At
+					}
+				}
+				observe(run, at)
 			}
 		}
 		for _, n := range st.Impatience.Nudges {
@@ -273,6 +293,9 @@ func AcceptGap(cvfile, rule, reason string) error {
 	var forRule, aggregate []BaselineChange
 	for _, gap := range gaps {
 		run := gap.run
+		if gap.measuredAt.IsZero() {
+			return fmt.Errorf("job %s has no final measurement to accept", gap.job)
+		}
 		prior, field := run.scope().acceptances(b)
 		if gap.accepted(prior, field, now) {
 			continue

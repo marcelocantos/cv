@@ -279,12 +279,6 @@ func (b *Baseline) rule(name string) *BaselineRule {
 // loosenings checks every old expectation and requires a matching new
 // entry for each relaxation. Prior entries are an append-only audit log.
 func loosenings(old, cur *Baseline) []string {
-	return baselineLoosenings(old, cur, false)
-}
-
-// A rewritten checkpoint can span several individually logged changes.
-// Use a chain only at that boundary. Ordinary commits log their exact diff.
-func baselineLoosenings(old, cur *Baseline, allowChain bool) []string {
 	var out []string
 	if old == nil {
 		return nil
@@ -300,7 +294,7 @@ func baselineLoosenings(old, cur *Baseline, allowChain bool) []string {
 		label := fmt.Sprintf("rule %q", name)
 		if n == nil {
 			prior, _ := json.Marshal(o)
-			if !hasChange(top, BaselineChange{Field: "rule:" + name, From: string(prior), To: "none"}, allowChain) {
+			if !hasChange(top, BaselineChange{Field: "rule:" + name, From: string(prior), To: "none"}) {
 				out = append(out, fmt.Sprintf("%s was removed. Log %q from %q to %q in the baseline changes", label, "rule:"+name, string(prior), "none"))
 			}
 			continue
@@ -330,7 +324,7 @@ func baselineLoosenings(old, cur *Baseline, allowChain bool) []string {
 		changes = append(changes, timingLoosenings("best", o.Best, n.Best)...)
 		changes = append(changes, timingLoosenings("typical", o.Typical, n.Typical)...)
 		for _, change := range changes {
-			if !hasChange(entries, change, allowChain) {
+			if !hasChange(entries, change) {
 				out = append(out, fmt.Sprintf("%s: %s %q → %q without a matching change", label, change.Field, change.From, change.To))
 			}
 		}
@@ -346,20 +340,10 @@ func newChanges(old, cur []BaselineChange, label string, problems *[]string) []B
 	return cur[len(old):]
 }
 
-func hasChange(entries []BaselineChange, want BaselineChange, allowChain bool) bool {
-	reached := map[string]bool{want.From: true}
-	for _, c := range entries {
-		if c.Field != want.Field || !reached[c.From] || strings.TrimSpace(c.Reason) == "" {
-			continue
-		}
-		if c.To == want.To {
-			return true
-		}
-		if allowChain {
-			reached[c.To] = true
-		}
-	}
-	return false
+func hasChange(entries []BaselineChange, want BaselineChange) bool {
+	return slices.ContainsFunc(entries, func(c BaselineChange) bool {
+		return c.Field == want.Field && c.From == want.From && c.To == want.To && strings.TrimSpace(c.Reason) != ""
+	})
 }
 
 func timingValue(t *Timing) string {
