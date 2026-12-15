@@ -24,16 +24,16 @@
 // is no command-line floor. A floor that earlier runs beat is not a floor,
 // and cv says so.
 //
-// History never says what is acceptable. It only spots a run slower than
-// its own usual, and a nudge about that still says the usual is no
-// standard.
+// History never says what is acceptable. It spots a run slower than its
+// own usual, and a nudge about that still says the usual is no standard;
+// and it watches the trend against the earliest and best runs (trend.go).
 //
 // No floor is final on its say-so. Every rechallenge_runs runs or
 // rechallenge_days days a standing floor is challenged again, briefly:
 // can the work itself shrink? It stops only when cv's own measurement
 // proves the floor: recent runs within 1.5× it with most cores busy.
 //
-// Seven conditions nudge, each once:
+// Eight conditions nudge, each once:
 //
 //   - waste: the job has run more than waste_ratio × its floor;
 //   - step: an inner cvfile step has run more than waste_ratio × its floor;
@@ -43,6 +43,8 @@
 //   - floorhigh: earlier runs of the command finished below its floor;
 //   - review: a floor has stood for rechallenge_runs runs or
 //     rechallenge_days days without a measurement proving it;
+//   - trend: the newest runs take several times the earliest, with where
+//     the time jumped;
 //   - loop: the same long command is run again and again in one
 //     directory, when one turn of a fix should cost minutes. The runs
 //     count whichever thread started them, because successive workers on
@@ -164,6 +166,11 @@ type impatienceConfig struct {
 	ProofRuns       int
 	ProofRatio      float64
 	ProofBusy       float64
+	// A trend is the newest TrendRuns successful runs taking TrendRatio
+	// times, and TrendMargin more than, the first TrendRuns.
+	TrendRuns   int
+	TrendRatio  float64
+	TrendMargin time.Duration
 	// CheckEvery is how often a running job looks at itself.
 	CheckEvery time.Duration
 }
@@ -178,7 +185,7 @@ func defaultImpatienceConfig() impatienceConfig {
 		NoFloorAfter:  10 * time.Minute,
 		MinHistory:    3,
 		HistoryRuns:   20,
-		HistoryWindow: 14 * 24 * time.Hour,
+		HistoryWindow: 60 * 24 * time.Hour,
 		SlowerMargin:  2 * time.Minute,
 		LoopRuns:      3,
 		LoopWindow:    3 * time.Hour,
@@ -189,6 +196,10 @@ func defaultImpatienceConfig() impatienceConfig {
 		ProofRuns:       3,
 		ProofRatio:      1.5,
 		ProofBusy:       0.75,
+
+		TrendRuns:   5,
+		TrendRatio:  3,
+		TrendMargin: time.Minute,
 
 		CheckEvery: 15 * time.Second,
 	}
@@ -279,6 +290,16 @@ func loadImpatienceConfig() (impatienceConfig, error) {
 			err = dur(&read.LoopIteration)
 		case key == "check_every":
 			err = dur(&read.CheckEvery)
+		case key == "trend_runs":
+			err = count(&read.TrendRuns)
+		case key == "trend_ratio":
+			if v, perr := strconv.ParseFloat(value, 64); perr != nil || v <= 1 {
+				err = bad("a number above 1")
+			} else {
+				read.TrendRatio = v
+			}
+		case key == "trend_margin":
+			err = dur(&read.TrendMargin)
 		case key == "rechallenge_runs":
 			err = count(&read.RechallengeRuns)
 		case key == "rechallenge_days":
@@ -327,7 +348,9 @@ func (u *RunUse) describe() string {
 
 // JobImpatience is what a job's impatience left on its record.
 type JobImpatience struct {
-	Floor *Floor `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
+	// Commit is the commit the job's directory was at when it started.
+	Commit string `json:"commit,omitempty" jsonschema:"the git commit the job's directory was at when it started"`
+	Floor  *Floor `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
 	// Proven says how cv's own measurement proves the floor, when it does.
 	Proven string  `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
 	Use    *RunUse `json:"use,omitempty" jsonschema:"what the run used of the machine, recorded when it ends"`
@@ -339,7 +362,7 @@ type JobImpatience struct {
 
 // JobNudge is one nudge.
 type JobNudge struct {
-	Kind      string    `json:"kind" jsonschema:"waste, step, nofloor, slower, floorhigh, review or loop"`
+	Kind      string    `json:"kind" jsonschema:"waste, step, nofloor, slower, floorhigh, review, trend or loop"`
 	At        time.Time `json:"at"`
 	Thread    string    `json:"thread,omitempty" jsonschema:"the T3 thread it was sent to"`
 	Delivered bool      `json:"delivered"`
@@ -368,6 +391,7 @@ const (
 	nudgeSlower    = "slower"
 	nudgeFloorHigh = "floorhigh"
 	nudgeReview    = "review"
+	nudgeTrend     = "trend"
 	nudgeLoop      = "loop"
 
 	impatienceRecord = "impatience.json"
@@ -768,6 +792,7 @@ type jobWatch struct {
 
 	mu         sync.Mutex
 	looked     bool          // the first look has been taken
+	trend      *trendFinding // found at the first look
 	hist       *watchHistory // read once, at the first look
 	floor      *Floor        // the job's committed floor, from the first look
 	goals      []string      // the targets a cvfile job builds; nil for a command
@@ -811,6 +836,13 @@ func startJobWatch(id, dir string) func() {
 	}
 	if prev := readJobImpatience(dir); prev != nil {
 		w.record = *prev
+	}
+	// Read from the repository's files before the job's work starts, so a
+	// later trend can say which commits a jump came between.
+	if w.record.Commit == "" {
+		if w.record.Commit = gitHead(j.Dir); w.record.Commit != "" {
+			w.save()
+		}
 	}
 	w.send = func(cliPath, thread, text string) error {
 		_, err := sendT3Text(cliPath, thread, text)
@@ -1054,6 +1086,12 @@ func (w *jobWatch) firstLook() {
 	owner := jobOwner(w.job.Origin)
 	if f := findLoop(w.cfg, owner, w.job.Created, h.runs, h.usual); f != nil {
 		w.nudge(nudgeLoop+"-"+shortHash(owner), f.anchor.dir, w.loopText(f))
+	}
+	if t := findTrend(w.cfg, h.runs); t != nil {
+		w.mu.Lock()
+		w.trend = t
+		w.mu.Unlock()
+		w.nudge(fmt.Sprintf("%s-%s-%d", nudgeTrend, shortHash(owner), t.level(w.cfg)), t.anchor.dir, w.trendText(t, floor))
 	}
 	if floor != nil {
 		if oldest, fastest := beatenBy(h.runs, floor.Min); oldest != nil {
@@ -1400,6 +1438,12 @@ func (w *jobWatch) reviewText(floor *Floor, r *floorReview) string {
 	if r.ratio > 0 {
 		ran = fmt.Sprintf(", and its runs take %s it", times(r.ratio))
 	}
+	w.mu.Lock()
+	if t := w.trend; t != nil {
+		ran += fmt.Sprintf("; it was ~%s in its first runs and is ~%s now, and a step that was once fast is strong evidence its floor can come down",
+			FormatDuration(t.early), FormatDuration(t.recent))
+	}
+	w.mu.Unlock()
 	return fmt.Sprintf("cv: job %s (%s): %s has stood for %d runs over %s%s.%s I think it can come down. "+
 		"Can the work itself shrink: split a model into disjoint machines, give each test its own data so they run at once, cache what has not changed? "+
 		"Lower the floor and commit it, or let a measurement prove it: cv accepts a floor once %d runs in a row sit within %s it with %.0f%% of the cores busy.\n%s",

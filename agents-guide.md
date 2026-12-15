@@ -632,7 +632,16 @@ with 75% of the cores busy. The proof shows on the job.
 
 History never says what is acceptable. cv learns a command's usual time
 from its earlier successful runs in the same directory (at least 3) only
-to spot a run slower than usual, and to catch a floor that runs beat.
+to spot a run slower than usual, and to catch a floor that runs beat. It
+also watches the trend against the earliest and fastest runs, which a
+slow creep cannot redefine: when the last 5 successful runs take 3× the
+first 5 (and a minute more), the nudge says so with the numbers ("~15s in
+its first 5 runs, ~5m in its last 5"). Each job records the commit its
+directory was at when it started, so the nudge names the two runs, and
+the commits, the biggest step came between, for `git log a..b`; the same
+commit on both sides means the code did not change. A trend also tells a
+floor's challenge that the step was once fast. `cv -clean-jobs` erases the
+history trends are read from.
 
 | Nudge | When |
 |---|---|
@@ -642,6 +651,7 @@ to spot a run slower than usual, and to catch a floor that runs beat.
 | slower | The job has run past the top of its usual range. |
 | floorhigh | An earlier run of the command finished below its floor: a floor a run beats is not a floor. |
 | review | The floor has stood for 20 runs or 7 days without a measurement proving it. |
+| trend | The last 5 successful runs take at least 3× the first 5, and a minute more. Told again only if it triples again. |
 | loop | The third run within 3 hours of one command in one directory, whichever threads ran them, when a run costs more than a fix-and-check turn should (10 minutes). Each thread is told once per burst of repeats. |
 
 A thread in a turn gets a message only when the turn ends, so a `cv -wait`
@@ -649,9 +659,10 @@ or `cv -d -wait` on the job also prints each nudge as it is recorded.
 A job with no T3 thread records its nudges, and while it runs `cv_jobs`
 with `attention` lists it. `cv -status ID` and `cv_job` show the job's
 floor, its waste ratio and CPU use once it has ended, any proof of its
-floor, its usual time and its nudges. Thresholds live in `impatience.yaml`
+floor, its commit, its usual time and its nudges. Thresholds live in `impatience.yaml`
 beside `pools.yaml` (`waste_ratio`, `no_floor_after`, `loop_runs`,
 `loop_window`, `loop_iteration`, `rechallenge_runs`, `rechallenge_days`,
+`trend_runs`, `trend_ratio`, `trend_margin`,
 `min_history`, `history_runs`, `history_window`, `slower_margin`,
 `first_look`; `enabled: false` turns nudges off). A job is first judged
 after a minute, or at its floor if that comes sooner.

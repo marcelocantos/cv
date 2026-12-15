@@ -91,6 +91,7 @@ type mcpJob struct {
 	NoFloor    string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
 	WasteRatio float64    `json:"waste_ratio,omitempty" jsonschema:"an ended job's time over its floor"`
 	Proven     string     `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
+	Commit     string     `json:"commit,omitempty" jsonschema:"the git commit the job's directory was at when it started"`
 	Use        *RunUse    `json:"use,omitempty" jsonschema:"CPU used against the machine's cores, recorded when the job ended"`
 	Usual      *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
 	Nudges     []JobNudge `json:"nudges,omitempty" jsonschema:"nudges cv sent the job's thread: far over its floor, no floor, slower than usual, a floor runs beat, or a slow inner loop"`
@@ -492,6 +493,7 @@ func toMCPJob(st *JobStatus, recoveredBy string) mcpJob {
 		st.State == JobRunning && st.Impatience.Undelivered()
 	if ji := st.Impatience; ji != nil {
 		j.Floor, j.NoFloor, j.Usual, j.Nudges, j.Proven, j.Use = ji.Floor, ji.NoFloor, ji.Usual, ji.Nudges, ji.Proven, ji.Use
+		j.Commit = ji.Commit
 		j.WasteRatio = JobWasteRatio(st)
 	}
 	if id := jobThread(st); id != "" {

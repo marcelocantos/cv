@@ -174,6 +174,9 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	if r := toMCPJob(st, "").WasteRatio; r < 5 {
 		t.Fatalf("waste ratio %v; want the six-second run over a one-second floor", r)
 	}
+	if head := gitIn(t, repo, "rev-parse", "HEAD"); st.Impatience.Commit != head {
+		t.Fatalf("the job recorded commit %q; its directory was at %s", st.Impatience.Commit, head)
+	}
 	if u := st.Impatience.Use; u == nil || u.Wall < 5*time.Second || u.Cores < 1 || u.Busy() > 0.25 {
 		t.Fatalf("the sleeping job's recorded use: %+v; want its wall time and almost no CPU", u)
 	}

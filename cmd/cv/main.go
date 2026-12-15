@@ -1035,9 +1035,10 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 				floor += fmt.Sprintf("; this run took %.1f× it", r)
 			}
 			field("floor", floor)
-		} else {
+		} else if ji.NoFloor != "" {
 			field("floor", "none: "+ji.NoFloor)
 		}
+		field("commit", ji.Commit)
 		if ji.Proven != "" {
 			field("proven", ji.Proven)
 		}
