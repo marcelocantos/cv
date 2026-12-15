@@ -78,6 +78,9 @@ func realMain() int {
 		baseline      = flag.Bool("baseline", false, "write this machine's measurements of the cvfile's rules (or the rules given as arguments) into <cvfile>.baseline.json: faster times go in, slower ones only with -reason, which is logged")
 		baselineCheck = flag.Bool("baseline-check", false, "fail if <cvfile>.baseline.json loosens a floor or a time, in the last commit or the working copy, without a logged reason")
 		reason        = flag.String("reason", "", "with -baseline, why slower times are accepted; logged in the baseline")
+		noCause       = flag.String("no-cause", "", "answer a floor nudge from job `ID` with -note, and the target if several were nudged")
+		note          = flag.String("note", "", "with -no-cause, what was checked without finding a cause")
+		acceptGap     = flag.String("accept-gap", "", "with -baseline and -reason, accept the escalated time for `RULE` in the baseline change log")
 		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
@@ -260,6 +263,39 @@ func realMain() int {
 	if *reason != "" && !*baseline {
 		fmt.Fprintln(os.Stderr, "cv: -reason goes with -baseline")
 		return 1
+	}
+	if *note != "" && *noCause == "" {
+		fmt.Fprintln(os.Stderr, "cv: -note goes with -no-cause")
+		return 2
+	}
+	if *noCause != "" {
+		if len(args) > 1 || *baseline || *baselineCheck || *acceptGap != "" || *detach || hasCmd {
+			fmt.Fprintln(os.Stderr, "cv: usage: cv -no-cause ID -note \"what you checked\" [TARGET]")
+			return 2
+		}
+		target := ""
+		if len(args) == 1 {
+			target = args[0]
+		}
+		answer, err := cv.RecordNoCause(*noCause, target, *note)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: -no-cause: %s\n", err)
+			return 1
+		}
+		fmt.Println(answer)
+		return 0
+	}
+	if *acceptGap != "" {
+		if !*baseline || len(args) != 0 || *baselineCheck || *detach || hasCmd {
+			fmt.Fprintln(os.Stderr, "cv: usage: cv -baseline -accept-gap RULE -reason \"why\"")
+			return 2
+		}
+		if err := cv.AcceptGap(*file, *acceptGap, *reason); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: -accept-gap: %s\n", err)
+			return 1
+		}
+		fmt.Printf("accepted the gap for %s in %s%s; review the diff and commit it\n", *acceptGap, *file, cv.BaselineSuffix)
+		return 0
 	}
 	if *baseline {
 		var out bytes.Buffer
@@ -982,7 +1018,6 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		fmt.Fprintf(os.Stderr, "cv: %s; building without its floors\n", err)
 	}
 	g.ApplyBaseline(baseline, file+cv.BaselineSuffix)
-	cv.DeclareJobGoals(g, buildTargets, baseline, file+cv.BaselineSuffix)
 
 	// --why: explain why targets are stale, then exit
 	if why {
@@ -1009,6 +1044,9 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 	}
 
 	// Normal build
+	if !dryRun {
+		cv.DeclareJobGoals(g, buildTargets, baseline, file+cv.BaselineSuffix)
+	}
 	exec := cv.NewExecutor(g, state, vars, &cv.ExecutorArgs{
 		Verbose:      verbose,
 		Force:        force,

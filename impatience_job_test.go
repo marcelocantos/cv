@@ -6,12 +6,144 @@ package cv
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAnInvestigatedFloorGapEscalatesAndClears(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs two rounds of detached jobs past their floor")
+	}
+	cv := buildCV(t)
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	config := t.TempDir()
+	t.Setenv("CV_CONFIG_HOME", config)
+	writeFile(t, filepath.Join(config, impatienceFileName), "first_look: 100ms\ncheck_every: 50ms\n")
+	t3, sent := recordingT3(t)
+	t.Setenv("T3CODE_CLI_PATH", t3)
+	repo := t.TempDir()
+	const baseline = `{"rules":{"gate":{"floor":"1s","reason":"one local check"},"inner":{"floor":"1s","reason":"one local lookup"}}}`
+	gitRepo(t, repo, map[string]string{
+		"cvfile":               "!gate:\n    if test -f slow; then sleep 4; fi\n\n!outer: inner\n    true\n\n!inner:\n    sleep 4\n",
+		"cvfile.baseline.json": baseline,
+	})
+	slow := filepath.Join(repo, "slow")
+	writeFile(t, slow, "")
+	cs := mcpSession(t)
+	attention := func() []mcpJob {
+		t.Helper()
+		var out jobsOutput
+		callTool(t, cs, "cv_jobs", map[string]any{"attention": true}, &out)
+		return out.Jobs
+	}
+	command := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(cv, args...)
+		cmd.Dir = repo
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cv %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	first := startImpatientJob(t, cv, repo, t3, "gate")
+	firstInner := startImpatientJob(t, cv, repo, t3, "outer")
+	for _, j := range []impatientJob{first, firstInner} {
+		if st := j.wait(t, cv); st.State != JobDone {
+			t.Fatalf("job %s ended as %s", j.id, st.State)
+		}
+		onlyNudge(t, nudgesSent(t, sent, j.id), "floor gap", "its floor of 1s", "cv -no-cause "+j.id)
+	}
+	if jobs := attention(); len(jobs) != 0 {
+		t.Fatalf("unanswered overruns went to attention: %+v", jobs)
+	}
+	const note = "Checked CPU and lock waits; no cause found"
+	for _, j := range []impatientJob{first, firstInner} {
+		answer := command("-no-cause", j.id, "-note", note)
+		if !strings.Contains(answer, note) || !strings.Contains(answer, "1s floor") {
+			t.Fatalf("answer lacks the note or measured floor: %s", answer)
+		}
+		t.Log(answer)
+	}
+	if jobs := attention(); len(jobs) != 0 {
+		t.Fatalf("answers escalated before a repeat: %+v", jobs)
+	}
+	second := startImpatientJob(t, cv, repo, t3, "gate")
+	secondInner := startImpatientJob(t, cv, repo, t3, "outer")
+	for _, j := range []impatientJob{second, secondInner} {
+		if st := j.wait(t, cv); st.State != JobDone {
+			t.Fatalf("job %s ended as %s", j.id, st.State)
+		}
+	}
+	cases := map[string]struct {
+		rule, answered string
+		step           bool
+	}{
+		second.id:      {"gate", first.id, false},
+		secondInner.id: {"inner", firstInner.id, true},
+	}
+	jobs := attention()
+	if len(jobs) != len(cases) {
+		t.Fatalf("attention = %+v; want the two recurrent gaps", jobs)
+	}
+	for _, j := range jobs {
+		want := cases[j.ID]
+		if len(j.Gaps) != 1 || !j.NeedsAttention {
+			t.Fatalf("job %s: want one gap needing attention, got %+v", j.ID, j)
+		}
+		g := j.Gaps[0]
+		d, err := time.ParseDuration(g.Actual)
+		if g.Rule != want.rule || g.Step != want.step || g.AnsweredJob != want.answered || g.Note != note ||
+			g.Floor != "1s" || g.Ratio < 4 || err != nil || d < 4*time.Second {
+			t.Fatalf("job %s: unexpected gap %+v", j.ID, g)
+		}
+		t.Logf("attention: job %s, %s took %s over %s (%s), answer from job %s: %s",
+			j.ID, g.Rule, g.Actual, g.Floor, times(g.Ratio), g.AnsweredJob, g.Note)
+		var detail jobOutput
+		callTool(t, cs, "cv_job", map[string]any{"id": j.ID}, &detail)
+		if !detail.Job.NeedsAttention || len(detail.Job.Gaps) != 1 || detail.Job.Gaps[0] != g {
+			t.Fatalf("cv_job %s disagrees with cv_jobs: %+v", j.ID, detail.Job)
+		}
+	}
+	if err := os.Remove(slow); err != nil {
+		t.Fatal(err)
+	}
+	dryRun := startImpatientJob(t, cv, repo, t3, "-n", "gate")
+	if st := dryRun.wait(t, cv); st.State != JobDone {
+		t.Fatalf("dry run ended as %s", st.State)
+	}
+	if jobs := attention(); len(jobs) != 2 {
+		t.Fatalf("dry run changed attention: %+v", jobs)
+	}
+	fast := startImpatientJob(t, cv, repo, t3, "gate")
+	if st := fast.wait(t, cv); st.State != JobDone {
+		t.Fatalf("fast gate ended as %s", st.State)
+	}
+	if jobs := attention(); len(jobs) != 1 || jobs[0].ID != secondInner.id {
+		t.Fatalf("only the inner step should need attention after a fast gate: %+v", jobs)
+	}
+	t.Logf("job %s finished within the limit; gate cleared", fast.id)
+	const reason = "The owner accepts the lookup time"
+	t.Log(command("-baseline", "-accept-gap", "inner", "-reason", reason))
+	b, err := LoadBaseline(filepath.Join(repo, "cvfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := b.rule("inner")
+	if r.Floor != "1s" || len(r.Changes) != 1 || r.Changes[0].Field != acceptedGap ||
+		r.Changes[0].Reason != reason || r.Changes[0].From != "1s" || r.Changes[0].To == "" {
+		t.Fatalf("baseline must record the accepted time and reason: %+v", r)
+	}
+	command("-baseline-check")
+	if jobs := attention(); len(jobs) != 0 {
+		t.Fatalf("attention after acceptance: %+v", jobs)
+	}
+	t.Log("attention: empty after acceptance")
+}
 
 // recordingT3 writes a t3 client that keeps each message it is sent, by
 // thread, in its own file.
@@ -122,8 +254,10 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 		"cvfile.baseline.json": baseline,
 	})
 	// The agent raises one floor to quiet the nudge, without committing.
-	writeFile(t, filepath.Join(repo, "cvfile.baseline.json"), strings.Replace(baseline,
-		`"padded": {"floor": "1s", "reason": "a probe that should be instant"}`, `"padded": {"floor": "1m", "reason": "it always takes this long"}`, 1))
+	raised := strings.Replace(baseline,
+		`"padded": {"floor": "1s", "reason": "a probe that should be instant"}`, `"padded": {"floor": "1m", "reason": "it always takes this long"}`, 1)
+	raised = strings.Replace(raised, `"inner": {"floor": "1s"`, `"inner": {"floor": "1m"`, 1)
+	writeFile(t, filepath.Join(repo, "cvfile.baseline.json"), raised)
 
 	waste := startImpatientJob(t, cv, repo, t3, "gate")
 	padded := startImpatientJob(t, cv, repo, t3, "padded")
@@ -158,7 +292,8 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	onlyNudge(t, nudgesSent(t, sent, waste.id), "waste", "`cv gate` in", "× its floor of 1s (on `gate`: \"a probe that should be instant\")",
 		"So far it has kept 0.0 of", "points at waiting or serial work", "Find where the time goes before running it again", "fake clock", "their own customer id, tenant or database")
 	onlyNudge(t, nudgesSent(t, sent, padded.id), "uncommitted raise", "its floor of 1s", "the working baseline raises it to 1m, which counts once committed")
-	onlyNudge(t, nudgesSent(t, sent, step.id), "step", "`cv all` in", "step `inner`", "\"a lookup that should be instant\"")
+	onlyNudge(t, nudgesSent(t, sent, step.id), "step", "`cv all` in", "step `inner`", "\"a lookup that should be instant\"",
+		"the working baseline raises it to 1m, which counts once committed")
 	onlyNudge(t, nudgesSent(t, sent, command.id), "no floor", "`sleep 6` in", "no floor to measure it against", "a command has no floor",
 		"What is the least this work needs", "<cvfile>.baseline.json", "A floor is not a forecast")
 	if msgs := nudgesSent(t, sent, unheard.id); len(msgs) != 0 {

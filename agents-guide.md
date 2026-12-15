@@ -595,6 +595,17 @@ measured, what it was measured against, and the usual causes of slowness.
 Stop and find where the time goes before running it again. A nudge never
 stops or slows the job.
 
+If you investigated a single-rule job or inner-step floor nudge and found no cause, run
+`cv -no-cause ID -note "what you checked" [TARGET]` using the nudge's job
+ID. Supply the target if the job raised several floor nudges. cv records
+the floor, elapsed time and ratio with your note.
+
+If a later run of the same work is still over the limit, `cv_jobs` with
+`attention: true` shows the new measurement and your note. A successful
+run within the limit clears it. To dig further, leave it open. To accept
+the measured time, run `cv -baseline -accept-gap RULE -reason "why"`
+against that cvfile. Review and commit the change log entry.
+
 A run is measured against a floor, never a forecast: the least the work
 needs, from the data it moves, the CPU work, the states it explores and
 the waits it makes on purpose, laid out across the machine's cores. The

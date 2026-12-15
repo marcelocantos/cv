@@ -83,7 +83,7 @@ type mcpJob struct {
 	// A failed, interrupted or cancelled job whose command a later job
 	// ran in the same directory to success.
 	RecoveredBy    string       `json:"recovered_by,omitempty" jsonschema:"id of a later job that ran the same command in the same directory and succeeded"`
-	NeedsAttention bool         `json:"needs_attention" jsonschema:"failed or interrupted and not recovered by a later job, or running with a nudge that reached no thread"`
+	NeedsAttention bool         `json:"needs_attention" jsonschema:"an unrecovered failure or interruption, an undelivered nudge on a running job, or a recurring floor gap after a no-cause answer"`
 	T3Thread       *mcpT3Thread `json:"t3_thread,omitempty" jsonschema:"the T3 Code thread that started the job"`
 	// What the job is measured against, and what cv told its thread when
 	// it took far longer (impatience.go). Set once the job has run a minute.
@@ -95,6 +95,34 @@ type mcpJob struct {
 	Use        *RunUse    `json:"use,omitempty" jsonschema:"CPU used against the machine's cores, recorded when the job ended"`
 	Usual      *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
 	Nudges     []JobNudge `json:"nudges,omitempty" jsonschema:"nudges cv sent the job's thread: far over its floor, no floor, slower than usual, a floor runs beat, or a slow inner loop"`
+	Gaps       []mcpGap   `json:"gaps,omitempty" jsonschema:"recurring floor gaps awaiting a decision"`
+}
+
+type mcpGap struct {
+	Rule        string  `json:"rule"`
+	Target      string  `json:"target"`
+	Step        bool    `json:"step,omitempty"`
+	Baseline    string  `json:"baseline"`
+	Floor       string  `json:"floor"`
+	Actual      string  `json:"actual"`
+	Ratio       float64 `json:"ratio"`
+	Note        string  `json:"note"`
+	AnsweredJob string  `json:"answered_job"`
+}
+
+func mcpGaps(jobs []*JobStatus) map[string][]mcpGap {
+	out := map[string][]mcpGap{}
+	for key, gap := range activeGaps(jobs) {
+		out[gap.job] = append(out[gap.job], mcpGap{
+			Rule: key.Rule, Target: key.Target, Step: key.Step, Baseline: key.File,
+			Floor: FormatDuration(gap.run.Floor.Min), Actual: FormatDuration(gap.run.Actual),
+			Ratio: gap.run.ratio(), Note: gap.answer.Note, AnsweredJob: gap.answeredJob,
+		})
+	}
+	for _, gaps := range out {
+		slices.SortFunc(gaps, func(a, b mcpGap) int { return strings.Compare(a.Target, b.Target) })
+	}
+	return out
 }
 
 type mcpPoolLease struct {
@@ -127,7 +155,7 @@ type mcpLog struct {
 }
 
 type jobsInput struct {
-	Attention bool              `json:"attention,omitempty" jsonschema:"only jobs that need attention: failed or interrupted, and not since recovered by a later job that ran the same command in the same directory to success; or running with a nudge (took longer than it should) that reached no thread"`
+	Attention bool              `json:"attention,omitempty" jsonschema:"only jobs that need attention: unrecovered failures or interruptions, running jobs with an undelivered nudge, or floor gaps that recurred after a no-cause answer"`
 	States    []string          `json:"states,omitempty" jsonschema:"only jobs in these states: running, done, failed, cancelled, interrupted"`
 	Label     string            `json:"label,omitempty" jsonschema:"only jobs whose label contains this text"`
 	Pool      string            `json:"pool,omitempty" jsonschema:"only jobs started with -pool of this name"`
@@ -222,7 +250,7 @@ func NewMCPHandler(args *MCPArgs) http.Handler {
 		OutputSchema: schemaFor[jobsOutput](),
 		Title:        "Which jobs need attention?",
 		Description: "List cv's detached jobs on this machine, newest first, filtered. " +
-			"With attention set, only failed or interrupted jobs that no later run of the same command in the same directory has recovered, and running jobs whose nudge (took longer than it should) reached no thread. " +
+			"With attention set, shows unrecovered failures or interruptions, running jobs with an undelivered nudge, and floor gaps that recurred after a no-cause answer. " +
 			"Each job carries its id, label, state, exit status once known, pool, attempts and the T3 Code thread that started it.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jobsInput) (*mcp.CallToolResult, jobsOutput, error) {
@@ -362,11 +390,14 @@ func listMCPJobs(ctx context.Context, in *jobsInput, t3 *t3Resolver) (jobsOutput
 		return jobsOutput{}, err
 	}
 	recoveredBy := recoveries(all)
+	gaps := mcpGaps(all)
 
 	out := jobsOutput{Jobs: []mcpJob{}}
 	for i := len(all) - 1; i >= 0; i-- { // newest first
 		st := all[i]
 		j := toMCPJob(st, recoveredBy[st.ID])
+		j.Gaps = gaps[st.ID]
+		j.NeedsAttention = j.NeedsAttention || len(j.Gaps) > 0
 		switch {
 		case in.Attention && !j.NeedsAttention:
 		case len(in.States) > 0 && !slices.Contains(in.States, j.State):
@@ -412,6 +443,8 @@ func inspectMCPJob(ctx context.Context, in *jobInput, t3 *t3Resolver) (jobOutput
 	st := all[i]
 	recoveredBy := recoveries(all)
 	out := jobOutput{Job: toMCPJob(st, recoveredBy[st.ID]), History: []mcpAttempt{}, Priority: JobPriority(st)}
+	out.Job.Gaps = mcpGaps(all)[st.ID]
+	out.Job.NeedsAttention = out.Job.NeedsAttention || len(out.Job.Gaps) > 0
 	for _, other := range all {
 		if recoveredBy[other.ID] == st.ID {
 			out.Recovers = append(out.Recovers, other.ID)

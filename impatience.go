@@ -365,9 +365,10 @@ type JobImpatience struct {
 	Proven string  `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
 	Use    *RunUse `json:"use,omitempty" jsonschema:"what the run used of the machine, recorded when it ends"`
 	// NoFloor says why the job has none.
-	NoFloor string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
-	Usual   *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
-	Nudges  []JobNudge `json:"nudges,omitempty" jsonschema:"what cv told the job's thread, or could not"`
+	NoFloor   string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
+	Usual     *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
+	Nudges    []JobNudge `json:"nudges,omitempty" jsonschema:"what cv told the job's thread, or could not"`
+	FloorRuns []floorRun `json:"floor_runs,omitempty"`
 }
 
 // JobNudge is one nudge.
@@ -378,6 +379,7 @@ type JobNudge struct {
 	Delivered bool      `json:"delivered"`
 	Error     string    `json:"error,omitempty" jsonschema:"why it was not delivered"`
 	Text      string    `json:"text"`
+	Run       *floorRun `json:"run,omitempty"`
 }
 
 // Undelivered reports whether a nudge reached no thread.
@@ -777,6 +779,7 @@ type jobWatch struct {
 	baseline   *BaselineRule // the committed-to-be baseline of a job's one goal
 	baseFile   string        // the baseline's path
 	steps      map[string]*runningStep
+	stepRuns   []floorRun // completed inner recipes with a floor
 	record     JobImpatience
 	stop       chan struct{}
 	// goalsKnown is closed once a cvfile job has declared its goals; a
@@ -869,9 +872,10 @@ const nudgeSendGrace = 5 * time.Second
 
 // finish stops the watch and records what the run used of the machine.
 // Every process the job started has been reaped by now, so the job's own
-// CPU reading counts them all. A job that ended before it was first looked
-// at was never judged, and leaves nothing.
+// CPU reading counts them all. A fast run with a floor still records
+// timing so it can resolve a reported gap.
 func (w *jobWatch) finish() {
+	finished := w.now()
 	close(w.stop)
 	sent := make(chan struct{})
 	go func() { w.sending.Wait(); close(sent) }()
@@ -880,16 +884,50 @@ func (w *jobWatch) finish() {
 	case <-time.After(nudgeSendGrace):
 	}
 	w.mu.Lock()
-	looked := w.looked
+	looked, raw, root, steps := w.looked, w.singleGoalFloor(), "", slices.Clone(w.stepRuns)
+	if raw != nil {
+		root = w.goals[0]
+	}
 	w.mu.Unlock()
-	if !looked {
+	if !looked && raw == nil && len(steps) == 0 {
 		return
 	}
-	use := w.use(0)
+
+	// A fast run can resolve a gap even if it ended before the first look.
+	// Use a local cache because the watcher may still be sending a nudge.
+	var commits committedFloors
+	var runs []floorRun
+	for _, run := range steps {
+		if floor, _ := commits.effective(&run.Floor); floor != nil {
+			runs = append(runs, w.floorRun(run.Target, true, run.Actual, floor))
+		}
+	}
+	if raw != nil {
+		if floor, _ := commits.effective(raw); floor != nil {
+			queued, _ := w.queued()
+			run := w.floorRun(root, false, finished.Sub(w.start)-queued, floor)
+			runs = append(runs, run)
+		}
+	}
+	var use *RunUse
+	if looked {
+		use = w.use(0)
+	}
 	w.mu.Lock()
-	w.record.Use = use
+	w.record.FloorRuns = runs
+	if looked {
+		w.record.Use = use
+	}
 	w.mu.Unlock()
 	w.save()
+}
+
+// singleGoalFloor returns the rule behind a job's own floor. Hold w.mu.
+func (w *jobWatch) singleGoalFloor() *Floor {
+	if len(w.goalFloors) == 1 {
+		return w.goalFloors[0]
+	}
+	return nil
 }
 
 // use measures what the run has used of the machine so far, not counting
@@ -966,10 +1004,14 @@ func trackJobStep(target string, floor *Floor) func() {
 		return func() {}
 	}
 	w.mu.Lock()
-	w.steps[target] = &runningStep{started: w.now(), floor: floor}
+	step := &runningStep{started: w.now(), floor: floor}
+	w.steps[target] = step
 	w.mu.Unlock()
 	return func() {
 		w.mu.Lock()
+		if floor != nil && !slices.Contains(w.goals, target) {
+			w.stepRuns = append(w.stepRuns, w.floorRun(target, true, w.now().Sub(step.started), floor))
+		}
 		delete(w.steps, target)
 		w.mu.Unlock()
 	}
@@ -1102,7 +1144,7 @@ func (w *jobWatch) firstLook() {
 
 	owner := jobOwner(w.job.Origin)
 	if f := findLoop(w.cfg, owner, w.job.Created, h.runs, h.usual); f != nil {
-		w.nudge(nudgeLoop+"-"+shortHash(owner), f.anchor.dir, w.loopText(f))
+		w.nudge(nudgeLoop+"-"+shortHash(owner), f.anchor.dir, w.loopText(f), nil)
 	}
 	w.mu.Lock()
 	base, baseFile, volume := w.baseline, w.baseFile, w.record.Volume
@@ -1112,19 +1154,19 @@ func (w *jobWatch) firstLook() {
 		if len(h.runs) > 0 {
 			anchor = h.runs[len(h.runs)-1].dir
 		}
-		w.nudge(fmt.Sprintf("%s-%s-%d", nudgeBaseline, shortHash(owner+"\x00"+d.base.Time+"\x00"+d.base.At), d.level(w.cfg)), anchor, w.baselineText(d))
+		w.nudge(fmt.Sprintf("%s-%s-%d", nudgeBaseline, shortHash(owner+"\x00"+d.base.Time+"\x00"+d.base.At), d.level(w.cfg)), anchor, w.baselineText(d), nil)
 	}
 	if t := findTrend(w.cfg, h.runs); t != nil {
 		w.mu.Lock()
 		w.trend = t
 		w.mu.Unlock()
-		w.nudge(fmt.Sprintf("%s-%s-%d", nudgeTrend, shortHash(owner), t.level(w.cfg)), t.anchor.dir, w.trendText(t, floor))
+		w.nudge(fmt.Sprintf("%s-%s-%d", nudgeTrend, shortHash(owner), t.level(w.cfg)), t.anchor.dir, w.trendText(t, floor), nil)
 	}
 	if floor != nil {
 		if oldest, fastest := beatenBy(h.runs, floor.Min); oldest != nil {
-			w.nudge(nudgeFloorHigh+"-"+shortHash(owner+"\x00"+floor.Min.String()), oldest.dir, w.floorHighText(floor, fastest))
+			w.nudge(nudgeFloorHigh+"-"+shortHash(owner+"\x00"+floor.Min.String()), oldest.dir, w.floorHighText(floor, fastest), nil)
 		} else if r := w.reviewFloor(floor, h.runs); r != nil {
-			w.nudge(fmt.Sprintf("%s-%s-%d", nudgeReview, shortHash(floor.Rule+"\x00"+floor.Min.String()), r.cycle), r.anchor.dir, w.reviewText(floor, r))
+			w.nudge(fmt.Sprintf("%s-%s-%d", nudgeReview, shortHash(floor.Rule+"\x00"+floor.Min.String()), r.cycle), r.anchor.dir, w.reviewText(floor, r), nil)
 		}
 	}
 }
@@ -1212,6 +1254,10 @@ func (w *jobWatch) check() {
 	ratio := w.cfg.WasteRatio
 	w.mu.Lock()
 	floor := w.floor
+	var root string
+	if w.singleGoalFloor() != nil {
+		root = w.goals[0]
+	}
 	var usual *Usual
 	if w.hist != nil {
 		usual = w.hist.usual
@@ -1223,7 +1269,7 @@ func (w *jobWatch) check() {
 	}
 	var stepped []stepRun
 	for t, s := range w.steps {
-		if s.floor != nil && !slices.Contains(w.goals, t) && now.Sub(s.started) > time.Duration(float64(s.floor.Min)*ratio) {
+		if s.floor != nil && !slices.Contains(w.goals, t) {
 			stepped = append(stepped, stepRun{t, now.Sub(s.started), s.floor})
 		}
 	}
@@ -1235,7 +1281,8 @@ func (w *jobWatch) check() {
 			continue
 		}
 		if eff, _ := w.commits.effective(s.floor); eff != nil && s.ran > time.Duration(float64(eff.Min)*ratio) {
-			w.nudge(condition, w.dir, w.stepText(s.target, s.ran, eff, w.use(0)))
+			run := w.floorRun(s.target, true, s.ran, eff)
+			w.nudge(condition, w.dir, w.stepText(s.target, s.ran, eff, w.use(0)), &run)
 		}
 	}
 
@@ -1259,12 +1306,17 @@ func (w *jobWatch) check() {
 	ran := elapsed - queued
 	use := w.use(queued)
 	if dueWaste && ran > wasteAt {
-		w.nudge(nudgeWaste, w.dir, w.wasteText(ran, queued, floor, usual, use))
+		var run *floorRun
+		if root != "" {
+			r := w.floorRun(root, false, ran, floor)
+			run = &r
+		}
+		w.nudge(nudgeWaste, w.dir, w.wasteText(ran, queued, floor, usual, use), run)
 	} else if dueSlower && ran > usual.SlowAt {
-		w.nudge(nudgeSlower, w.dir, w.slowerText(ran, floor, usual, use))
+		w.nudge(nudgeSlower, w.dir, w.slowerText(ran, floor, usual, use), nil)
 	}
 	if dueNoFloor && ran > w.cfg.NoFloorAfter {
-		w.nudge(nudgeNoFloor, noFloorAnchor, w.noFloorText(ran, usual, use))
+		w.nudge(nudgeNoFloor, noFloorAnchor, w.noFloorText(ran, usual, use), nil)
 	}
 }
 
@@ -1298,7 +1350,7 @@ func (w *jobWatch) claimed(anchorDir, condition string) bool {
 // nudge sends text once for condition, anchored in anchorDir, and records
 // it on the job. A condition is a kind, then an optional "-" and what
 // tells one instance from another.
-func (w *jobWatch) nudge(condition, anchorDir, text string) {
+func (w *jobWatch) nudge(condition, anchorDir, text string, run *floorRun) {
 	f, err := os.OpenFile(filepath.Join(anchorDir, nudgeClaimPrefix+condition), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return // claimed already, or the anchor is gone
@@ -1309,7 +1361,10 @@ func (w *jobWatch) nudge(condition, anchorDir, text string) {
 	w.sending.Add(1)
 	defer w.sending.Done()
 	kind, _, _ := strings.Cut(condition, "-")
-	n := JobNudge{Kind: kind, At: w.now(), Text: text}
+	if run != nil {
+		text += fmt.Sprintf("\nInvestigated and found no cause? Run cv -no-cause %s -note \"what you checked\" (add the target as an argument if several were nudged).", w.id)
+	}
+	n := JobNudge{Kind: kind, At: w.now(), Text: text, Run: run}
 	cliPath, thread := w.target()
 	switch {
 	case thread == "":
@@ -1332,9 +1387,8 @@ func (w *jobWatch) nudge(condition, anchorDir, text string) {
 
 func (w *jobWatch) save() {
 	w.mu.Lock()
-	rec := w.record
-	w.mu.Unlock()
-	_ = writeJSONFile(filepath.Join(w.dir, impatienceRecord), &rec)
+	defer w.mu.Unlock()
+	_ = writeJSONFile(filepath.Join(w.dir, impatienceRecord), &w.record)
 }
 
 func (w *jobWatch) what() string {

@@ -199,6 +199,8 @@ for the rationale and prior art.
 | `--pool NAME`, `--needs SPEC` | Pool slot and machine-capacity gate for an ad-hoc command after `--` |
 | `-label NAME`, `-about TEXT`, `-meta KEY=VALUE` | With `-d`: name the job, say what it is for, and attach metadata (repeatable). cv also records the T3 thread, Claude or Codex session, or parent job that started it. `cv -status ID` shows it all; `cv -status -meta K=V` filters |
 | `-baseline [-reason WHY]`, `-baseline-check` | Write this machine's measured times for the cvfile's rules into the committed `<cvfile>.baseline.json` (faster freely, slower only with a logged reason), and fail a commit that loosens it without one. A detached job far over its floor there, or drifting from it per unit of work or in total, nudges its T3 thread |
+| `-no-cause ID -note TEXT [TARGET]` | Answer a floor nudge after investigating it. If the same work still exceeds its limit on a later run, MCP `cv_jobs` with `attention: true` shows the gap and the note. A successful run within the limit clears it. |
+| `-baseline -accept-gap RULE -reason WHY` | Accept an escalated time and clear the mark. Review and commit the reason and measured time in the baseline's change log. |
 | `--webhook URL`, `--webhook-token TOK` | POST JSON completion notice when a detached job ends (or `CV_WEBHOOK_URL`/`CV_WEBHOOK_TOKEN`) |
 | `--status`, `--pools`, `--json` | Inspect detached jobs, machine-wide pools, and queued waiters |
 | `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Read logs, wait for completion, or stop a detached job |

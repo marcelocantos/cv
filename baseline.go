@@ -151,7 +151,11 @@ func ParseBaseline(data []byte) (*Baseline, error) {
 // LoadBaseline reads the baseline beside cvfile, or nil when there is
 // none.
 func LoadBaseline(cvfile string) (*Baseline, error) {
-	data, err := os.ReadFile(cvfile + BaselineSuffix)
+	return loadBaselineFile(cvfile + BaselineSuffix)
+}
+
+func loadBaselineFile(path string) (*Baseline, error) {
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -160,7 +164,7 @@ func LoadBaseline(cvfile string) (*Baseline, error) {
 	}
 	b, err := ParseBaseline(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(cvfile+BaselineSuffix), err)
+		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
 	}
 	return b, nil
 }
@@ -481,15 +485,19 @@ func UpdateBaseline(args *BaselineUpdateArgs) error {
 		say("%s: nothing to change", filepath.Base(path))
 		return nil
 	}
-	data, err := json.MarshalIndent(b, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := writeBaseline(path, b); err != nil {
 		return err
 	}
 	say("wrote %s; review the diff and commit it", filepath.Base(path))
 	return nil
+}
+
+func writeBaseline(path string, b *Baseline) error {
+	data, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
 }
 
 // baselineDrift is recent runs measured against the committed baseline.
