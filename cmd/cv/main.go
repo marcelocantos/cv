@@ -58,7 +58,6 @@ func realMain() int {
 		webhookToken  = flag.String("webhook-token", "", "bearer `TOKEN` for -webhook (prefer CV_WEBHOOK_TOKEN to keep it off argv)")
 		noNotify      = flag.Bool("no-notify", false, "disable automatic end-of-job notifications for a detached job")
 		label         = flag.String("label", "", "with -d, name the job `NAME` in -status")
-		expect        = flag.String("expect", "", "with -d, how long the job should take and why, as `'DUR REASON'` (e.g. '6m TLC liveness over 240k states'); it overrides the cvfile's [expect:] and history, and the job's thread is nudged once if it runs past it")
 		about         = flag.String("about", "", "with -d, say what the job is for and why, in `TEXT` that other agents and tools read (cv -status ID, MCP cv_job, the job page)")
 		openPage      = flag.Bool("open", false, "open a detached job's live page in the browser: with -d, the new job's; otherwise the job id given as an argument")
 		status        = flag.Bool("status", false, "list detached jobs")
@@ -213,16 +212,7 @@ func realMain() int {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 		return 1
 	}
-	if *expect != "" {
-		if _, err := cv.ParseExpectation(*expect); err != nil {
-			fmt.Fprintf(os.Stderr, "cv: -expect: %s\n", err)
-			return 1
-		}
-		if !*detach {
-			fmt.Fprintln(os.Stderr, "cv: -expect applies only to detached jobs (-d)")
-			return 1
-		}
-	}
+
 	if *poolFlag != "" && !hasCmd {
 		fmt.Fprintln(os.Stderr, "cv: -pool applies only to ad-hoc commands after -- (in a cvfile, declare [pool: name] on the rule)")
 		return 1
@@ -301,7 +291,7 @@ func realMain() int {
 			Exe:    exe,
 			Dir:    startDir,
 			Args:   withoutDetach(os.Args[1:]),
-			Env:    cv.WithJobExpectation(cv.WithSubmitGroup(withoutNotifySecrets(os.Environ())), *expect),
+			Env:    cv.WithSubmitGroup(withoutNotifySecrets(os.Environ())),
 			Notify: notify,
 			Label:  *label,
 			About:  *about,
@@ -468,7 +458,7 @@ func withoutDetach(args []string) []string {
 		if name == "d" || name == "detach" || name == "no-notify" || name == "open" || name == "wait" {
 			continue
 		}
-		if name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta" || name == "expect" {
+		if name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta" {
 			if !hasValue && i+1 < len(args) {
 				i++
 			}
@@ -937,6 +927,7 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 	if err != nil {
 		return err
 	}
+	ast.Path = file
 
 	state := cv.LoadState(configSuffix)
 
@@ -1035,10 +1026,21 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 	field("priority", cv.JobPriority(j))
 	field("note", j.Note)
 	if ji := j.Impatience; ji != nil {
-		if e := ji.Expectation; e != nil {
-			field("expect", cv.DescribeExpectation(e)+", overdue past "+cv.FormatDuration(e.OverdueAt))
+		if f := ji.Floor; f != nil {
+			floor := fmt.Sprintf("%s on `%s`: %q", cv.FormatDuration(f.Min), f.Rule, f.Reason)
+			if f.Note != "" {
+				floor += " (" + f.Note + ")"
+			}
+			if r := cv.JobWasteRatio(j); r > 0 {
+				floor += fmt.Sprintf("; this run took %.1f× it", r)
+			}
+			field("floor", floor)
 		} else {
-			field("expect", ji.NoExpectation)
+			field("floor", "none: "+ji.NoFloor)
+		}
+		if u := ji.Usual; u != nil {
+			field("usual", fmt.Sprintf("%s over %d runs (%s–%s); slower past %s", cv.FormatDuration(u.Median), u.Runs,
+				cv.FormatDuration(u.Fastest), cv.FormatDuration(u.Slowest), cv.FormatDuration(u.SlowAt)))
 		}
 		for _, n := range ji.Nudges {
 			to := "to thread " + n.Thread

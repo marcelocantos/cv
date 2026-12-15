@@ -58,10 +58,6 @@ func startImpatientJob(t *testing.T, cv, dir, t3 string, args ...string) impatie
 		notify = &NotifySpec{Kind: NotifyT3, Target: "thread-worker", CLIPath: t3}
 	}
 	env := append(os.Environ(), "T3CODE_THREAD_ID=thread-worker")
-	// What cv -d does with -expect.
-	if len(args) > 1 && args[0] == "-expect" {
-		env, args = WithJobExpectation(env, args[1]), args[2:]
-	}
 	job, cmd, _, err := startJobProcess(&StartJobArgs{Exe: cv, Dir: dir, Args: args, Env: env, Notify: notify, Submission: NewSubmissionKey()})
 	if err != nil {
 		t.Fatal(err)
@@ -94,9 +90,10 @@ func onlyNudge(t *testing.T, msgs []string, what string, want ...string) {
 	}
 }
 
-// 🎯T43: real detached jobs, judged by their own cv against their own
-// expectations, nudge their thread once each, and say why.
-func TestASlowJobNudgesItsThreadOnceWithItsExpectation(t *testing.T) {
+// 🎯T43: real detached jobs, judged by their own cv against committed
+// floors, nudge their thread once each, and say why. An agent that raises
+// its floor without committing it is still measured against the old one.
+func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts real jobs that run for several seconds")
 	}
@@ -105,24 +102,34 @@ func TestASlowJobNudgesItsThreadOnceWithItsExpectation(t *testing.T) {
 	config := t.TempDir()
 	t.Setenv("CV_CONFIG_HOME", config)
 	if err := os.WriteFile(filepath.Join(config, impatienceFileName), []byte(
-		"first_look: 1s\ncheck_every: 100ms\nunstated_after: 2s\nloop_iteration: 1s\nloop_window: 1h\nmin_history: 3\n"), 0o644); err != nil {
+		"first_look: 1s\ncheck_every: 100ms\nwaste_ratio: 3\nno_floor_after: 2s\nloop_iteration: 1s\nloop_window: 1h\nmin_history: 3\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t3, sent := recordingT3(t)
 
-	// Declared, and run past it: overdue, quoting the reason.
-	declared := startImpatientJob(t, cv, t.TempDir(), t3, "-expect", "1s a probe that should be instant", "--", "sleep", "6")
-	// Nothing declared and no history: asked what it should take.
-	unstatedDir := t.TempDir()
-	unstated := startImpatientJob(t, cv, unstatedDir, t3, "--", "sleep", "6")
-	// An inner step past its own [expect:]; the goal's is the job's own.
-	stepDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(stepDir, "cvfile"), []byte(
-		"!inner [expect: 1s \"a lookup that should be instant\"]:\n    sleep 6\n\n!all [expect: 1m \"the whole check\"]: inner\n    true\n"), 0o644); err != nil {
+	repo := t.TempDir()
+	gitRepo(t, repo, map[string]string{"cvfile": "" +
+		"!gate [floor: 1s \"a probe that should be instant\"]:\n    sleep 6\n\n" +
+		"!padded [floor: 1s \"a probe that should be instant\"]:\n    sleep 6\n\n" +
+		"!inner [floor: 1s \"a lookup that should be instant\"]:\n    sleep 6\n\n" +
+		"!all [floor: 1m \"the whole check\"]: inner\n    true\n\n" +
+		"!turn [floor: 2s \"a stand-in for a slow gate\"]:\n    sleep 2.5\n\n" +
+		"!generous [floor: 5s \"padded on purpose\"]:\n    sleep 2\n"})
+	// The agent raises one floor to quiet the nudge, without committing.
+	working, err := os.ReadFile(filepath.Join(repo, "cvfile"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	step := startImpatientJob(t, cv, stepDir, t3, "all")
-	// No thread to tell: recorded, and the running job needs attention.
+	raised := strings.Replace(string(working), "!padded [floor: 1s \"a probe that should be instant\"]", "!padded [floor: 1m \"it always takes this long\"]", 1)
+	if err := os.WriteFile(filepath.Join(repo, "cvfile"), []byte(raised), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	waste := startImpatientJob(t, cv, repo, t3, "gate")
+	padded := startImpatientJob(t, cv, repo, t3, "padded")
+	step := startImpatientJob(t, cv, repo, t3, "all")
+	commandDir := t.TempDir()
+	command := startImpatientJob(t, cv, commandDir, t3, "--", "sleep", "6")
 	unheard := startImpatientJob(t, cv, t.TempDir(), "", "--", "sleep", "8")
 
 	deadline := time.Now().Add(time.Minute)
@@ -143,41 +150,56 @@ func TestASlowJobNudgesItsThreadOnceWithItsExpectation(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	for _, j := range []impatientJob{declared, unstated, step, unheard} {
+	for _, j := range []impatientJob{waste, padded, step, command, unheard} {
 		if st := j.wait(t, cv); st.State != JobDone {
 			t.Fatalf("job %s ended %s; a nudge must not stop or fail a job", j.id, st.State)
 		}
 	}
-	onlyNudge(t, nudgesSent(t, sent, declared.id), "declared", "`sleep 6` in", "It should take 1s (declared by -expect: \"a probe that should be instant\"); cv calls it overdue past 1s",
-		"Find the cause before running it again", "fake clock")
-	onlyNudge(t, nudgesSent(t, sent, unstated.id), "unstated", "no expectation is stated", "What should it take?", "[expect: 6m \"why\"]")
+	onlyNudge(t, nudgesSent(t, sent, waste.id), "waste", "`cv gate` in", "× its floor of 1s (on `gate`: \"a probe that should be instant\")",
+		"Find where the time goes before running it again", "fake clock")
+	onlyNudge(t, nudgesSent(t, sent, padded.id), "uncommitted raise", "its floor of 1s", "the working cvfile raises it to 1m, which counts once committed")
 	onlyNudge(t, nudgesSent(t, sent, step.id), "step", "`cv all` in", "step `inner`", "\"a lookup that should be instant\"")
+	onlyNudge(t, nudgesSent(t, sent, command.id), "no floor", "`sleep 6` in", "no floor to measure it against", "a command has no floor",
+		"What is the least this work needs", "[floor: 30s \"why\"]", "A floor is not a forecast")
 	if msgs := nudgesSent(t, sent, unheard.id); len(msgs) != 0 {
 		t.Fatalf("a job with no thread sent %q", msgs)
 	}
-	st, err := JobStatusOf(declared.id)
+	st, err := JobStatusOf(waste.id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ji := st.Impatience; ji == nil || ji.Expectation == nil || !ji.Expectation.Declared || len(ji.Nudges) != 1 || !ji.Nudges[0].Delivered || ji.Nudges[0].Thread != "thread-worker" {
-		t.Fatalf("declared job's record: %+v", st.Impatience)
+	if ji := st.Impatience; ji == nil || ji.Floor == nil || ji.Floor.Min != time.Second || len(ji.Nudges) != 1 || !ji.Nudges[0].Delivered || ji.Nudges[0].Thread != "thread-worker" {
+		t.Fatalf("waste job's record: %+v", st.Impatience)
+	}
+	if r := toMCPJob(st, "").WasteRatio; r < 5 {
+		t.Fatalf("waste ratio %v; want the six-second run over a one-second floor", r)
 	}
 
-	// The same command, from the same thread, is asked once, not every run.
-	again := startImpatientJob(t, cv, unstatedDir, t3, "--", "sleep", "6")
+	// The missing floor is asked about once per command, not every run.
+	again := startImpatientJob(t, cv, commandDir, t3, "--", "sleep", "6")
 	again.wait(t, cv)
 	if msgs := nudgesSent(t, sent, again.id); len(msgs) != 0 {
-		t.Fatalf("the unstated question was asked again: %q", msgs)
+		t.Fatalf("the missing floor was asked about again: %q", msgs)
 	}
 
-	// The third long run of one command from one thread is a loop; the
-	// fourth, in the same burst, says nothing more. The declared time keeps
-	// the other nudges out of the way.
-	loopDir := t.TempDir()
-	loopArgs := []string{"-expect", "1m a stand-in for a slow gate", "--", "sleep", "2.5"}
+	// A floor an earlier run beat is not a floor.
+	for i := 0; i < 2; i++ {
+		j := startImpatientJob(t, cv, repo, t3, "generous")
+		j.wait(t, cv)
+		msgs := nudgesSent(t, sent, j.id)
+		if i == 0 && len(msgs) != 0 {
+			t.Fatalf("first run of a padded floor nudged: %q", msgs)
+		}
+		if i == 1 {
+			onlyNudge(t, msgs, "floor beaten", "its floor of 5s", "A floor a run beats is not a floor")
+		}
+	}
+
+	// The third long run of one command is a loop; the fourth, in the same
+	// burst, says nothing more to the same thread.
 	var loops []impatientJob
 	for i := 0; i < 4; i++ {
-		j := startImpatientJob(t, cv, loopDir, t3, loopArgs...)
+		j := startImpatientJob(t, cv, repo, t3, "turn")
 		if st := j.wait(t, cv); st.State != JobDone {
 			t.Fatalf("loop run %d ended %s", i+1, st.State)
 		}
@@ -188,7 +210,7 @@ func TestASlowJobNudgesItsThreadOnceWithItsExpectation(t *testing.T) {
 		switch i {
 		case 2:
 			onlyNudge(t, msgs, "third run", "is run 3 of", "one turn of a fix-and-check loop should cost about 1s",
-				"Stated expectation for one run: 1m", "run the full gate once, at the end")
+				"× its floor of 2s", "run the full gate once, at the end")
 		default:
 			if len(msgs) != 0 {
 				t.Fatalf("loop run %d nudged: %q", i+1, msgs)
@@ -206,7 +228,7 @@ func TestASlowJobNudgesItsThreadOnceWithItsExpectation(t *testing.T) {
 				n++
 			}
 		}
-		if n == 8 || time.Now().After(deadline) {
+		if n == 11 || time.Now().After(deadline) {
 			break
 		}
 	}

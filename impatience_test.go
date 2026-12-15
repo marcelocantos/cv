@@ -5,61 +5,129 @@ package cv
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestADeclaredExpectationCarriesItsReason(t *testing.T) {
-	e, err := ParseExpectation(`6m "TLC liveness: fairness tableau over 240k states"`)
-	if err != nil || e.Expected != 6*time.Minute || e.OverdueAt != 7*time.Minute+30*time.Second || !e.Declared || e.Reason != "TLC liveness: fairness tableau over 240k states" {
-		t.Fatalf("ParseExpectation = %+v, %v", e, err)
-	}
-	if e, err := ParseExpectation("90s unquoted reason from -expect"); err != nil || e.Reason != "unquoted reason from -expect" {
-		t.Fatalf("unquoted: %+v, %v", e, err)
+func TestAFloorCarriesItsReason(t *testing.T) {
+	f, err := ParseFloor(`6m "TLC liveness: fairness tableau over 240k states"`)
+	if err != nil || f.Min != 6*time.Minute || f.Reason != "TLC liveness: fairness tableau over 240k states" {
+		t.Fatalf("ParseFloor = %+v, %v", f, err)
 	}
 	for _, bad := range []string{"6m", `6m ""`, "soon \"why\"", "-1m \"why\"", ""} {
-		if _, err := ParseExpectation(bad); err == nil {
-			t.Errorf("ParseExpectation(%q) accepted", bad)
+		if _, err := ParseFloor(bad); err == nil {
+			t.Errorf("ParseFloor(%q) accepted", bad)
 		}
 	}
 }
 
-func TestExpectAnnotationReachesTheResolvedRule(t *testing.T) {
-	src := "!gate [expect: 6m \"TLC [liveness]: 240k states\"] [pool: lab]: build\n    run-gate\n\n" +
-		"build/{name}.o [expect: 2s \"one small file\"]: src/{name}.c\n    cc\n"
-	f, err := Parse(strings.NewReader(src))
+func buildTestGraph(t *testing.T, path string) *Graph {
+	t.Helper()
+	src, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	f, err := Parse(strings.NewReader(string(src)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Path = path
 	g, err := BuildGraph(f, NewVars(), &BuildState{Targets: map[string]*TargetState{}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate, err := g.Resolve("gate")
+	return g
+}
+
+func floorOf(t *testing.T, g *Graph, target string) *Floor {
+	t.Helper()
+	r, err := g.Resolve(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gate.expect == nil || gate.expect.Expected != 6*time.Minute || gate.expect.Reason != "TLC [liveness]: 240k states" || gate.pool != "lab" {
-		t.Fatalf("gate rule: expect %+v, pool %q", gate.expect, gate.pool)
-	}
-	obj, err := g.Resolve("build/x.o")
-	if err != nil || obj.expect == nil || obj.expect.Expected != 2*time.Second {
-		t.Fatalf("pattern rule: %+v, %v", obj, err)
-	}
+	return r.floor
+}
 
-	for _, bad := range []string{"!gate [expect: 6m]:\n    x\n", "!gate [expect: 6m \"a\"] [expect: 1m \"b\"]:\n    x\n"} {
+func TestFloorAnnotationReachesTheResolvedRule(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cvfile")
+	src := "!gate [floor: 6m \"TLC [liveness]: 240k states\"] [pool: lab]: build\n    run-gate\n\n" +
+		"build/{name}.o [floor: 2s \"one small file\"]: src/{name}.c\n    cc\n"
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := buildTestGraph(t, path)
+	gate := floorOf(t, g, "gate")
+	if gate == nil || gate.Min != 6*time.Minute || gate.Reason != "TLC [liveness]: 240k states" || gate.Rule != "gate" || gate.File != path {
+		t.Fatalf("gate floor %+v", gate)
+	}
+	if obj := floorOf(t, g, "build/x.o"); obj == nil || obj.Min != 2*time.Second || obj.Rule != "build/{name}.o" {
+		t.Fatalf("pattern rule floor %+v", obj)
+	}
+	for _, bad := range []string{"!gate [floor: 6m]:\n    x\n", "!gate [floor: 6m \"a\"] [floor: 1m \"b\"]:\n    x\n", "!gate [expect: 6m \"a\"]:\n    x\n"} {
 		if _, err := Parse(strings.NewReader(bad)); err == nil {
 			t.Errorf("Parse(%q) accepted", bad)
 		}
 	}
 }
 
+// gitRepo makes a repository in dir holding files, committed.
+func gitRepo(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"commit", "-q", "-m", "floors"}} {
+		cmd := exec.Command("git", append([]string{"-c", "user.name=cv test", "-c", "user.email=cv@test", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+// The measured agent cannot raise its own floor: a raise counts only once
+// committed, a cut counts at once, and a floor never committed does not
+// count at all.
+func TestAFloorRisesOnlyByCommit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cvfile")
+	gitRepo(t, dir, map[string]string{"cvfile": "!gate [floor: 30s \"replays 3 fixtures\"]:\n    x\n\n!lint [floor: 5s \"one pass over 40 files\"]:\n    x\n"})
+	if err := os.WriteFile(path, []byte("!gate [floor: 40m \"it always takes this long\"]:\n    x\n\n!lint [floor: 2s \"one pass over 40 files, cached\"]:\n    x\n\n!new [floor: 1h \"brand new\"]:\n    x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := buildTestGraph(t, path)
+	var c committedFloors
+
+	gate, why := c.effective(floorOf(t, g, "gate"))
+	if gate == nil || gate.Min != 30*time.Second || gate.Reason != "replays 3 fixtures" || !strings.Contains(gate.Note, "raises it to 40m, which counts once committed") {
+		t.Fatalf("raised floor: %+v (%s); want the committed 30s, saying the raise does not count yet", gate, why)
+	}
+	if lint, _ := c.effective(floorOf(t, g, "lint")); lint == nil || lint.Min != 2*time.Second || !strings.Contains(lint.Note, "lowered from 5s") {
+		t.Fatalf("lowered floor: %+v; want 2s at once", lint)
+	}
+	if f, why := c.effective(floorOf(t, g, "new")); f != nil || !strings.Contains(why, "not committed") {
+		t.Fatalf("uncommitted floor: %+v (%s); want none, saying it is not committed", f, why)
+	}
+
+	untracked := filepath.Join(dir, "other.cvfile")
+	if err := os.WriteFile(untracked, []byte("!x [floor: 1h \"mine\"]:\n    x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f, why := c.effective(floorOf(t, buildTestGraph(t, untracked), "x")); f != nil || !strings.Contains(why, "not in git at HEAD") {
+		t.Fatalf("untracked cvfile: %+v (%s); want no floor", f, why)
+	}
+}
+
 // The `cv gate` runs in /Volumes/Storage/worktrees/sqlpipe-replica-faults
-// on 2026-12-15, from one delegated thread: job id, start (local time),
-// minutes taken, and exit status.
-// Fix round 7 ran in one worker thread, rounds 8 to 10 in another.
+// on 2026-12-15: job id, start (local time), minutes taken, exit status,
+// and the worker thread. Fix round 7 ran in one thread, rounds 8 to 10 in
+// another.
 var sqlpipeGateRuns = []struct {
 	id      string
 	start   string
@@ -102,11 +170,11 @@ func sqlpipeHistory(t *testing.T, id string) (created time.Time, runs []*pastRun
 func TestTodaysSqlpipeGateLoopIsFoundAtTheThirdRun(t *testing.T) {
 	cfg := defaultImpatienceConfig()
 	created, runs := sqlpipeHistory(t, "4116")
-	learned, _ := learnedExpectation(cfg, runs)
-	if learned != nil {
-		t.Fatalf("two successful runs gave a learned expectation %+v; want none below %d", learned, cfg.MinHistory)
+	usual, _ := usualTime(cfg, runs)
+	if usual != nil {
+		t.Fatalf("two successful runs gave a usual time %+v; want none below %d", usual, cfg.MinHistory)
 	}
-	f := findLoop(cfg, "t3:worker", created, runs, learned)
+	f := findLoop(cfg, "t3:worker", created, runs, usual)
 	if f == nil {
 		t.Fatal("no loop found at job 4116")
 	}
@@ -125,33 +193,32 @@ func TestTodaysSqlpipeGateLoopIsFoundAtTheThirdRun(t *testing.T) {
 	}
 }
 
-// A 40-minute gate that always takes 40 minutes is not late; the same gate
-// at 70 minutes is.
-func TestALearnedExpectationIsTheUsualRangeNotAFixedTime(t *testing.T) {
+// History spots a slower run; it says nothing about what is acceptable.
+func TestTheUsualTimeSpotsASlowerRun(t *testing.T) {
 	cfg := defaultImpatienceConfig()
 	_, runs := sqlpipeHistory(t, "4147") // successful: 31.8, 43.6, 36.8
 	runs = append([]*pastRun{{id: "x", ended: true, attempts: 1, created: time.Unix(0, 0), finished: time.Unix(0, 0).Add(47*time.Minute + 54*time.Second)}}, runs...)
-	e, why := learnedExpectation(cfg, runs)
-	if e == nil {
-		t.Fatalf("no expectation: %s", why)
+	u, why := usualTime(cfg, runs)
+	if u == nil {
+		t.Fatalf("no usual time: %s", why)
 	}
-	if e.Declared || e.Expected < 40*time.Minute || e.Expected > 41*time.Minute {
-		t.Fatalf("learned %+v; want a median near 40m", e)
+	if u.Median < 40*time.Minute || u.Median > 41*time.Minute || u.Runs != 4 || !(u.SlowAt > 45*time.Minute && u.SlowAt < 70*time.Minute) {
+		t.Fatalf("usual %+v; want a median near 40m, slower past a usual 45m run and before 70m", u)
 	}
-	if !(e.OverdueAt > 45*time.Minute && e.OverdueAt < 70*time.Minute) {
-		t.Fatalf("overdue at %s; want past a usual 45m run and before 70m", e.OverdueAt)
+	if !strings.Contains(u.describe(), "median of 4 successful runs here, 32m–48m") {
+		t.Fatalf("describe: %s", u.describe())
 	}
-	if !strings.Contains(e.Source, "learned from 4 successful runs") || !strings.Contains(e.Source, "32m–48m") {
-		t.Fatalf("source %q", e.Source)
-	}
+}
 
-	// A command that takes seconds is not overdue after seconds more.
-	var quick []*pastRun
-	for i := 0; i < 5; i++ {
-		quick = append(quick, &pastRun{ended: true, attempts: 1, created: time.Unix(0, 0), finished: time.Unix(5, 0)})
+// A floor that an earlier run finished under is not a floor.
+func TestAFloorThatRunsBeatIsFound(t *testing.T) {
+	_, runs := sqlpipeHistory(t, "4147")
+	oldest, fastest := beatenBy(runs, 35*time.Minute)
+	if oldest == nil || oldest.id != "4053" || fastest.id != "4053" {
+		t.Fatalf("beaten by %+v, fastest %+v; want 4053 (31.8m, successful)", oldest, fastest)
 	}
-	if e, _ := learnedExpectation(cfg, quick); e == nil || e.OverdueAt < e.Expected+cfg.OverdueMargin {
-		t.Fatalf("quick command: %+v; want overdue no sooner than the margin", e)
+	if oldest, _ := beatenBy(runs, 30*time.Minute); oldest != nil {
+		t.Fatalf("a 30m floor was beaten by %s; only failed runs were faster", oldest.id)
 	}
 }
 
@@ -163,12 +230,12 @@ func TestImpatienceSettingsAreReadAndABadLineFallsBack(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("# tuned\nloop_iteration: 5m\nloop_runs: 4\nunstated_after: 20m  # long builds\nenabled: true\n")
+	write("# tuned\nwaste_ratio: 5\nloop_iteration: 5m\nloop_runs: 4\nno_floor_after: 20m  # long builds\nenabled: true\n")
 	cfg, err := loadImpatienceConfig()
-	if err != nil || cfg.LoopIteration != 5*time.Minute || cfg.LoopRuns != 4 || cfg.Unstated != 20*time.Minute {
+	if err != nil || cfg.WasteRatio != 5 || cfg.LoopIteration != 5*time.Minute || cfg.LoopRuns != 4 || cfg.NoFloorAfter != 20*time.Minute {
 		t.Fatalf("config %+v, %v", cfg, err)
 	}
-	write("loop_iteration: 5m\nloop_runs: lots\n")
+	write("loop_iteration: 5m\nwaste_ratio: 1\n")
 	cfg, err = loadImpatienceConfig()
 	if err == nil || !strings.Contains(err.Error(), ":2:") || cfg != defaultImpatienceConfig() {
 		t.Fatalf("bad line: %+v, %v; want the defaults and an error naming line 2", cfg, err)

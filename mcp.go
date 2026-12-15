@@ -85,11 +85,13 @@ type mcpJob struct {
 	RecoveredBy    string       `json:"recovered_by,omitempty" jsonschema:"id of a later job that ran the same command in the same directory and succeeded"`
 	NeedsAttention bool         `json:"needs_attention" jsonschema:"failed or interrupted and not recovered by a later job, or running with a nudge that reached no thread"`
 	T3Thread       *mcpT3Thread `json:"t3_thread,omitempty" jsonschema:"the T3 Code thread that started the job"`
-	// What the job should take, and what cv told its thread when it took
-	// longer (impatience.go).
-	Expectation   *Expectation `json:"expectation,omitempty" jsonschema:"how long the job should take and where that comes from (declared with its reason, or learned from earlier runs); set once the job has run a minute"`
-	NoExpectation string       `json:"no_expectation,omitempty" jsonschema:"why the job has no expectation"`
-	Nudges        []JobNudge   `json:"nudges,omitempty" jsonschema:"nudges cv sent the job's thread because the job took longer than it should, or was run as a slow inner loop"`
+	// What the job is measured against, and what cv told its thread when
+	// it took far longer (impatience.go). Set once the job has run a minute.
+	Floor      *Floor     `json:"floor,omitempty" jsonschema:"the least the job's work needs, committed in its cvfile with the reason"`
+	NoFloor    string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
+	WasteRatio float64    `json:"waste_ratio,omitempty" jsonschema:"an ended job's time over its floor"`
+	Usual      *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
+	Nudges     []JobNudge `json:"nudges,omitempty" jsonschema:"nudges cv sent the job's thread: far over its floor, no floor, slower than usual, a floor runs beat, or a slow inner loop"`
 }
 
 type mcpPoolLease struct {
@@ -487,7 +489,8 @@ func toMCPJob(st *JobStatus, recoveredBy string) mcpJob {
 	j.NeedsAttention = (st.State == JobFailed || st.State == JobInterrupted) && recoveredBy == "" ||
 		st.State == JobRunning && st.Impatience.Undelivered()
 	if ji := st.Impatience; ji != nil {
-		j.Expectation, j.NoExpectation, j.Nudges = ji.Expectation, ji.NoExpectation, ji.Nudges
+		j.Floor, j.NoFloor, j.Usual, j.Nudges = ji.Floor, ji.NoFloor, ji.Usual, ji.Nudges
+		j.WasteRatio = JobWasteRatio(st)
 	}
 	if id := jobThread(st); id != "" {
 		j.T3Thread = &mcpT3Thread{ID: id}
@@ -511,7 +514,7 @@ func describeArgs(args []string) (pool, needs string, command []string) {
 		name, value, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		// Flags that take a value. A boolean flag stands alone.
 		takesValue := name == "pool" || name == "needs" || name == "priority" ||
-			name == "C" || name == "f" || name == "j" || name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta" || name == "expect"
+			name == "C" || name == "f" || name == "j" || name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta"
 		if takesValue && !hasValue && i+1 < len(args) {
 			i++
 			value = args[i]

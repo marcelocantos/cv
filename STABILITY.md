@@ -50,7 +50,6 @@ job, pool and notice flags are still settling):
 | `--json` | bool | `false` | JSON output for `--status` and `--pools` |
 | `--label` | string | `""` | with `-d`, name the job |
 | `--about` | string | `""` | with `-d`, describe what the job is for |
-| `--expect` | `'DUR REASON'` | `""` | with `-d`, how long the job should take and why; the job's thread is nudged once if it runs past it (🎯T43) |
 | `--meta` | `KEY=VALUE` (repeatable) | none | with `-d`, attach metadata; with `--status`, filter on it |
 | `--pool` | string | `""` | hold a slot in a pool when running an ad-hoc command after `--` |
 | `--pools` | bool | `false` | show pools, holders and waiters |
@@ -125,7 +124,7 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
 | `[gate: "prompt"]` annotation | human gate: the rule waits for an owner decision (DESIGN.md §12) | **Needs review** — added since v0.10 |
 | `[until: <cmd>]` annotation | check command that satisfies a gate; requires `[gate:]` | **Needs review** — added since v0.10 |
 | `[gate-timeout: <dur>]` annotation | bounds how long a gate waits; requires `[gate:]` | **Needs review** — added since v0.10 |
-| `[expect: <dur> "<reason>"]` annotation | how long the recipe should take, and why; the reason is required. A job past it nudges its T3 thread once (🎯T43) | **Needs review** — new |
+| `[floor: <dur> "<reason>"]` annotation | the least the recipe's work needs, and why; the reason is required, and a floor counts only as committed at git HEAD (the lower of HEAD's and the working cvfile's). A job far over it nudges its T3 thread once (🎯T43) | **Needs review** — new |
 | Unknown bracketed annotation | `target [bogus]: ...` is a parse error naming the known annotations | **Needs review** — new in v0.21; previously became a target name |
 | Recipe prefix `@` (silent) | **Stable** |
 | Recipe prefix `-` (ignore errors) | **Stable** |

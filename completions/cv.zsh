@@ -14,7 +14,6 @@ _cv() {
         '(-d --detach)'{-d,--detach}'[run as a detached job and print its id]'
         '--label[with -d, name the job in --status]:name:'
         '--about[with -d, say what the job is for and why]:text:'
-        '--expect[with -d, how long the job should take and why]:duration and reason:'
         '*--meta[with -d, attach KEY=VALUE metadata; with --status, filter by it]:key=value:'
         '--pool[hold a pool slot for an ad-hoc command after --]:pool:'
         '--needs[machine capacity required for an ad-hoc command after --]:spec:'

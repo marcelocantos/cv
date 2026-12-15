@@ -1,30 +1,42 @@
 // Copyright 2026 The cv Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Impatience (🎯T43): a detached job that takes longer than it should, or a
-// long job used as the inner loop of a fix, tells the agent that started it
-// while it is still running, so the agent looks for the cause instead of
-// climbing a slow hill without noticing the time.
+// Impatience (🎯T43): a detached job that takes far longer than its work
+// needs, or a long job used as the inner loop of a fix, tells the agent that
+// started it while it is still running, so the agent looks for the cause
+// instead of climbing a slow hill without noticing the time.
 //
-// Impatience is relative to an expectation, never to a fixed time. A job's
-// expectation is, in order:
+// What a run is measured against is a floor, never a forecast. A floor,
+// `[floor: 30s "why"]` on a cvfile rule, is the least the work needs: the
+// data it moves, the CPU work, the states it explores, the waits it makes
+// on purpose. A nudge reports the waste ratio, the run's time over its
+// floor, so a step that reliably runs at 40× its floor is nudged however
+// predictable it is. Checking a run against its owner's prediction would
+// only test the prediction.
 //
-//   - declared: `[expect: 6m "why"]` on the rule the job builds, or
-//     `cv -d -expect '6m why'`. It carries its reason, and it always wins,
-//     because history alone blesses a step that has always been slow;
-//   - learned: the median and spread of the same command's earlier
-//     successful runs in the same directory, once there are enough of them.
+// The agent whose run is measured cannot move its own floor to quiet a
+// nudge. A floor counts only as committed: cv uses the lower of the working
+// cvfile's floor and the one at git HEAD, so a floor moves down freely and
+// up only by a deliberate commit, visible as a diff with its reason. There
+// is no command-line floor. A floor that earlier runs beat is not a floor,
+// and cv says so.
 //
-// Four conditions nudge, each once:
+// History never says what is acceptable. It only spots a run slower than
+// its own usual, and a nudge about that still says the usual is no
+// standard.
 //
-//   - overdue: the job has run past its expectation's overdue point;
-//   - unstated: the job has run long with no declared expectation, so cv
-//     asks what it should take (once per command, directory and thread);
+// Six conditions nudge, each once:
+//
+//   - waste: the job has run more than waste_ratio × its floor;
+//   - step: an inner cvfile step has run more than waste_ratio × its floor;
+//   - nofloor: the job has run long with no committed floor (once per
+//     command, directory and thread);
+//   - slower: the job has run past the top of its usual range;
+//   - floorhigh: earlier runs of the command finished below its floor;
 //   - loop: the same long command is run again and again in one
 //     directory, when one turn of a fix should cost minutes. The runs
 //     count whichever thread started them, because successive workers on
-//     one fix inherit its loop; each thread is told once per burst;
-//   - step: an inner cvfile step has run past its own [expect:].
+//     one fix inherit its loop; each thread is told once per burst.
 //
 // The job's own cv process watches itself: it knows which steps are
 // running, and needs no daemon. A nudge goes to the T3 thread its end-of-job
@@ -45,6 +57,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -54,38 +67,55 @@ import (
 	"time"
 )
 
-// Expectation is how long something should take, and where that comes from.
-type Expectation struct {
-	Expected time.Duration `json:"expected" jsonschema:"how long it should take, in nanoseconds"`
-	// OverdueAt is the run time past which cv calls it overdue: a quarter
-	// over when declared, the top of the usual range when learned.
-	OverdueAt time.Duration `json:"overdue_at" jsonschema:"run time past which cv calls it overdue, in nanoseconds"`
-	Declared  bool          `json:"declared" jsonschema:"true when declared ([expect:] or -expect), false when learned from history"`
-	Reason    string        `json:"reason,omitempty" jsonschema:"the declarer's reason for the time"`
-	Source    string        `json:"source" jsonschema:"where the expectation comes from, in words"`
+// Floor is the least a step needs, declared on its cvfile rule with why.
+type Floor struct {
+	Min    time.Duration `json:"min" jsonschema:"the least the work needs, in nanoseconds"`
+	Reason string        `json:"reason" jsonschema:"why the work needs that long: data moved, CPU work, states, deliberate waits"`
+	Rule   string        `json:"rule" jsonschema:"the rule it is declared on, as written"`
+	File   string        `json:"file,omitempty" jsonschema:"the cvfile it is declared in"`
+	// Note says how the floor that counts differs from the working
+	// cvfile's.
+	Note     string `json:"note,omitempty" jsonschema:"how the committed floor differs from the working cvfile's"`
+	Embedded bool   `json:"-"` // declared in cv's own standard library
 }
 
-// ParseExpectation reads `<duration> "<reason>"` (the value of [expect:])
-// or `<duration> <reason>` (cv -d -expect). The reason is required: a time
-// with no reason cannot be judged by whoever reads it later.
-func ParseExpectation(value string) (*Expectation, error) {
+// ParseFloor reads `<duration> "<reason>"`, the value of [floor:]. The
+// reason is required: a floor is an argument about the work, and whoever
+// reviews it needs the argument.
+func ParseFloor(value string) (*Floor, error) {
 	value = strings.TrimSpace(value)
 	durText, reason, _ := strings.Cut(value, " ")
 	d, err := time.ParseDuration(durText)
 	if err != nil || d <= 0 {
-		return nil, fmt.Errorf("want a duration and a reason, such as 6m \"TLC liveness over 240k states\"")
+		return nil, fmt.Errorf("want the least the work needs and why, such as 30s \"replays 3 fixtures, no network\"")
 	}
 	reason = unquote(strings.TrimSpace(reason))
 	if reason == "" {
-		return nil, fmt.Errorf("needs a reason after the duration: %s \"why it takes this long\"", durText)
+		return nil, fmt.Errorf("needs a reason after the duration: %s \"what makes the work need this long\"", durText)
 	}
-	return declaredExpectation(d, reason, ""), nil
+	return &Floor{Min: d, Reason: reason}, nil
 }
 
-// declaredExpectation is overdue a quarter past its time: someone who
-// expects six minutes is not yet impatient at six minutes and a second.
-func declaredExpectation(d time.Duration, reason, source string) *Expectation {
-	return &Expectation{Expected: d, OverdueAt: d + d/4, Declared: true, Reason: reason, Source: source}
+func (f *Floor) describe() string {
+	s := fmt.Sprintf("its floor of %s (on `%s`: %q", FormatDuration(f.Min), f.Rule, f.Reason)
+	if f.Note != "" {
+		s += "; " + f.Note
+	}
+	return s + ")"
+}
+
+// Usual is what history says a command usually takes here. It spots a
+// run slower than usual; it never says what is acceptable.
+type Usual struct {
+	Median  time.Duration `json:"median" jsonschema:"median of the earlier successful runs, in nanoseconds"`
+	SlowAt  time.Duration `json:"slow_at" jsonschema:"run time past which a run is slower than usual, in nanoseconds"`
+	Runs    int           `json:"runs"`
+	Fastest time.Duration `json:"fastest"`
+	Slowest time.Duration `json:"slowest"`
+}
+
+func (u *Usual) describe() string {
+	return fmt.Sprintf("about %s (median of %d successful runs here, %s–%s)", FormatDuration(u.Median), u.Runs, FormatDuration(u.Fastest), FormatDuration(u.Slowest))
 }
 
 // impatienceConfig is impatience.yaml, beside pools.yaml.
@@ -93,19 +123,21 @@ type impatienceConfig struct {
 	Enabled bool
 	// FirstLook: a job that ends sooner is never judged, and costs nothing.
 	FirstLook time.Duration
-	// Unstated: how long a job with no declared expectation runs before
-	// cv asks what it should take.
-	Unstated time.Duration
-	// MinHistory successful runs make a learned expectation, from at most
+	// WasteRatio: a run longer than this many times its floor is nudged.
+	WasteRatio float64
+	// NoFloorAfter: how long a job with no committed floor runs before cv
+	// asks for one.
+	NoFloorAfter time.Duration
+	// MinHistory successful runs make a usual time, from at most
 	// HistoryRuns of the newest within HistoryWindow.
 	MinHistory    int
 	HistoryRuns   int
 	HistoryWindow time.Duration
-	// OverdueMargin is the least a learned overdue point lies above the
-	// median, so a short command is not called overdue for seconds.
-	OverdueMargin time.Duration
-	// LoopRuns runs of one command from one thread within LoopWindow,
-	// each costing more than LoopIteration, make a loop.
+	// SlowerMargin is the least the slower-than-usual point lies above
+	// the median, so a short command is not called slower for seconds.
+	SlowerMargin time.Duration
+	// LoopRuns runs of one command within LoopWindow, each costing more
+	// than LoopIteration, make a loop.
 	LoopRuns      int
 	LoopWindow    time.Duration
 	LoopIteration time.Duration
@@ -115,30 +147,16 @@ type impatienceConfig struct {
 
 const impatienceFileName = "impatience.yaml"
 
-// jobExpectEnv carries cv -d -expect to the job in its environment, not its
-// arguments, so a job that an older cvd runs ignores it instead of failing
-// on an unknown flag.
-const jobExpectEnv = "CV_JOB_EXPECT"
-
-// WithJobExpectation returns env carrying the job's declared expectation
-// (cv -d -expect), replacing any it inherited.
-func WithJobExpectation(env []string, expect string) []string {
-	out := slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, jobExpectEnv+"=") })
-	if expect != "" {
-		out = append(out, jobExpectEnv+"="+expect)
-	}
-	return out
-}
-
 func defaultImpatienceConfig() impatienceConfig {
 	return impatienceConfig{
 		Enabled:       true,
 		FirstLook:     time.Minute,
-		Unstated:      10 * time.Minute,
+		WasteRatio:    3,
+		NoFloorAfter:  10 * time.Minute,
 		MinHistory:    3,
 		HistoryRuns:   20,
 		HistoryWindow: 14 * 24 * time.Hour,
-		OverdueMargin: 2 * time.Minute,
+		SlowerMargin:  2 * time.Minute,
 		LoopRuns:      3,
 		LoopWindow:    3 * time.Hour,
 		LoopIteration: 10 * time.Minute,
@@ -205,18 +223,24 @@ func loadImpatienceConfig() (impatienceConfig, error) {
 			default:
 				err = bad("true or false")
 			}
+		case key == "waste_ratio":
+			if v, perr := strconv.ParseFloat(value, 64); perr != nil || v <= 1 {
+				err = bad("a number above 1")
+			} else {
+				read.WasteRatio = v
+			}
 		case key == "first_look":
 			err = dur(&read.FirstLook)
-		case key == "unstated_after":
-			err = dur(&read.Unstated)
+		case key == "no_floor_after":
+			err = dur(&read.NoFloorAfter)
 		case key == "min_history":
 			err = count(&read.MinHistory)
 		case key == "history_runs":
 			err = count(&read.HistoryRuns)
 		case key == "history_window":
 			err = dur(&read.HistoryWindow)
-		case key == "overdue_margin":
-			err = dur(&read.OverdueMargin)
+		case key == "slower_margin":
+			err = dur(&read.SlowerMargin)
 		case key == "loop_runs":
 			err = count(&read.LoopRuns)
 		case key == "loop_window":
@@ -237,15 +261,16 @@ func loadImpatienceConfig() (impatienceConfig, error) {
 
 // JobImpatience is what a job's impatience left on its record.
 type JobImpatience struct {
-	Expectation *Expectation `json:"expectation,omitempty" jsonschema:"the job's expectation, once it has run long enough to be judged"`
-	// NoExpectation says why the job has none.
-	NoExpectation string     `json:"no_expectation,omitempty" jsonschema:"why the job has no expectation"`
-	Nudges        []JobNudge `json:"nudges,omitempty" jsonschema:"what cv told the job's thread, or could not"`
+	Floor *Floor `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
+	// NoFloor says why the job has none.
+	NoFloor string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
+	Usual   *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
+	Nudges  []JobNudge `json:"nudges,omitempty" jsonschema:"what cv told the job's thread, or could not"`
 }
 
 // JobNudge is one nudge.
 type JobNudge struct {
-	Kind      string    `json:"kind" jsonschema:"overdue, unstated, loop or step"`
+	Kind      string    `json:"kind" jsonschema:"waste, step, nofloor, slower, floorhigh or loop"`
 	At        time.Time `json:"at"`
 	Thread    string    `json:"thread,omitempty" jsonschema:"the T3 thread it was sent to"`
 	Delivered bool      `json:"delivered"`
@@ -258,11 +283,22 @@ func (ji *JobImpatience) Undelivered() bool {
 	return ji != nil && slices.ContainsFunc(ji.Nudges, func(n JobNudge) bool { return !n.Delivered })
 }
 
+// JobWasteRatio is an ended job's time over its floor, or 0 when it has no
+// floor or no end.
+func JobWasteRatio(st *JobStatus) float64 {
+	if st.Impatience == nil || st.Impatience.Floor == nil || st.Finished.IsZero() {
+		return 0
+	}
+	return float64(st.Finished.Sub(st.Created)) / float64(st.Impatience.Floor.Min)
+}
+
 const (
-	nudgeOverdue  = "overdue"
-	nudgeUnstated = "unstated"
-	nudgeLoop     = "loop"
-	nudgeStep     = "step"
+	nudgeWaste     = "waste"
+	nudgeStep      = "step"
+	nudgeNoFloor   = "nofloor"
+	nudgeSlower    = "slower"
+	nudgeFloorHigh = "floorhigh"
+	nudgeLoop      = "loop"
 
 	impatienceRecord = "impatience.json"
 	// A claim is a file in the job directory that anchors the condition:
@@ -298,12 +334,92 @@ func readJobImpatience(dir string) *JobImpatience {
 	return &ji
 }
 
+// committedFloors finds the floor that counts for a rule: the lower of
+// the working cvfile's and the one at git HEAD. It reads each file at HEAD
+// once.
+type committedFloors struct {
+	files map[string]*headFile
+}
+
+type headFile struct {
+	floors map[string]string // rule as written → [floor:] value
+	err    error
+}
+
+// effective returns the floor that counts, or nil and why none does.
+func (c *committedFloors) effective(f *Floor) (*Floor, string) {
+	if f.Embedded {
+		return f, ""
+	}
+	if f.File == "" {
+		return nil, fmt.Sprintf("the floor on `%s` cannot be checked against git: its cvfile is unknown", f.Rule)
+	}
+	if c.files == nil {
+		c.files = map[string]*headFile{}
+	}
+	hf := c.files[f.File]
+	if hf == nil {
+		hf = readHeadFloors(f.File)
+		c.files[f.File] = hf
+	}
+	if hf.err != nil {
+		return nil, fmt.Sprintf("the floor on `%s` (%s) is not committed: %v; a floor counts once committed", f.Rule, FormatDuration(f.Min), hf.err)
+	}
+	raw, ok := hf.floors[f.Rule]
+	if !ok {
+		return nil, fmt.Sprintf("the floor on `%s` (%s) is not committed in %s; a floor counts once committed", f.Rule, FormatDuration(f.Min), filepath.Base(f.File))
+	}
+	head, err := ParseFloor(raw)
+	if err != nil {
+		return nil, fmt.Sprintf("the committed floor on `%s` does not parse: %v", f.Rule, err)
+	}
+	out := *f
+	switch {
+	case head.Min < f.Min:
+		out.Min, out.Reason = head.Min, head.Reason
+		out.Note = fmt.Sprintf("the working cvfile raises it to %s, which counts once committed", FormatDuration(f.Min))
+	case head.Min > f.Min:
+		out.Note = fmt.Sprintf("lowered from %s at HEAD", FormatDuration(head.Min))
+	}
+	return &out, ""
+}
+
+// readHeadFloors reads the [floor:] values in path as committed at HEAD.
+func readHeadFloors(path string) *headFile {
+	out, err := exec.Command("git", "-C", filepath.Dir(path), "show", "HEAD:./"+filepath.Base(path)).Output()
+	if err != nil {
+		return &headFile{err: fmt.Errorf("%s is not in git at HEAD", filepath.Base(path))}
+	}
+	ast, err := Parse(bytes.NewReader(out))
+	if err != nil {
+		return &headFile{err: fmt.Errorf("%s at HEAD does not parse: %w", filepath.Base(path), err)}
+	}
+	hf := &headFile{floors: map[string]string{}}
+	var walk func([]Node)
+	walk = func(nodes []Node) {
+		for _, n := range nodes {
+			switch n := n.(type) {
+			case Rule:
+				if n.Floor != "" {
+					hf.floors[strings.Join(n.Targets, " ")] = n.Floor
+				}
+			case Conditional:
+				for _, b := range n.Branches {
+					walk(b.Body)
+				}
+			case Loop:
+				walk(n.Body)
+			}
+		}
+	}
+	walk(ast.Stmts)
+	return hf
+}
+
 // pastRun is one earlier job, as history needs it.
 type pastRun struct {
 	id       string
 	dir      string // the job's directory under JobsHome
-	workDir  string
-	command  []string
 	owner    string
 	created  time.Time
 	finished time.Time
@@ -314,6 +430,10 @@ type pastRun struct {
 }
 
 func (r *pastRun) took() time.Duration { return r.finished.Sub(r.created) - r.queued }
+
+func (r *pastRun) succeeded() bool {
+	return r.ended && r.exitCode == 0 && r.attempts == 1 && r.took() > 0
+}
 
 // jobOwner names who started a job, for "the same thread".
 func jobOwner(o *JobOrigin) string {
@@ -371,7 +491,7 @@ func readHistory(home, id, workDir string, command []string, since time.Time) []
 		if j.Origin == nil {
 			j.Origin = jobOriginFromEnv(j.Env)
 		}
-		r := &pastRun{id: j.ID, dir: dir, workDir: j.Dir, command: command, owner: jobOwner(j.Origin), created: j.Created, attempts: j.Attempts}
+		r := &pastRun{id: j.ID, dir: dir, owner: jobOwner(j.Origin), created: j.Created, attempts: j.Attempts}
 		var res jobResult
 		if !fileExists(filepath.Join(dir, "cancelled")) && readJSONFile(filepath.Join(dir, "result"), &res) == nil {
 			r.ended, r.exitCode, r.finished = true, res.ExitCode, res.Finished
@@ -437,13 +557,14 @@ func (l *Ledger) queuedFor(ids []string, now time.Time) map[string]time.Duration
 	return out
 }
 
-// learnedExpectation is the expectation history gives: the median of the
-// newest successful single-attempt runs, overdue past the top of their
-// usual range. It is nil, with the reason, when there are too few.
-func learnedExpectation(cfg impatienceConfig, runs []*pastRun) (*Expectation, string) {
+// usualTime is what history says the command takes: the median of the
+// newest successful single-attempt runs, slower than usual past the top
+// of their usual range. It is nil, with the reason, when there are too
+// few.
+func usualTime(cfg impatienceConfig, runs []*pastRun) (*Usual, string) {
 	var took []time.Duration
 	for _, r := range runs {
-		if r.ended && r.exitCode == 0 && r.attempts == 1 && r.took() > 0 {
+		if r.succeeded() {
 			took = append(took, r.took())
 			if len(took) == cfg.HistoryRuns {
 				break
@@ -451,7 +572,7 @@ func learnedExpectation(cfg impatienceConfig, runs []*pastRun) (*Expectation, st
 		}
 	}
 	if len(took) < cfg.MinHistory {
-		return nil, fmt.Sprintf("%d earlier successful run(s) of this command here; cv learns an expectation from %d", len(took), cfg.MinHistory)
+		return nil, fmt.Sprintf("%d earlier successful run(s) of this command here; cv needs %d to know its usual time", len(took), cfg.MinHistory)
 	}
 	med := medianDuration(took)
 	var dev []time.Duration
@@ -461,12 +582,12 @@ func learnedExpectation(cfg impatienceConfig, runs []*pastRun) (*Expectation, st
 	// 1.4826 × the median absolute deviation estimates the spread of a
 	// normal distribution while ignoring outliers.
 	spread := time.Duration(1.4826 * float64(medianDuration(dev)))
-	margin := max(3*spread, med/2, cfg.OverdueMargin)
-	lo, hi := slices.Min(took), slices.Max(took)
-	return &Expectation{
-		Expected:  med,
-		OverdueAt: med + margin,
-		Source:    fmt.Sprintf("learned from %d successful runs of this command here, %s–%s", len(took), FormatDuration(lo), FormatDuration(hi)),
+	return &Usual{
+		Median:  med,
+		SlowAt:  med + max(3*spread, med/2, cfg.SlowerMargin),
+		Runs:    len(took),
+		Fastest: slices.Min(took),
+		Slowest: slices.Max(took),
 	}, ""
 }
 
@@ -496,7 +617,7 @@ type loopFinding struct {
 // than one iteration should. Cancelled runs do not count. The anchor is the
 // first run of the burst: runs back from this one while each gap is within
 // the window.
-func findLoop(cfg impatienceConfig, owner string, created time.Time, runs []*pastRun, learned *Expectation) *loopFinding {
+func findLoop(cfg impatienceConfig, owner string, created time.Time, runs []*pastRun, usual *Usual) *loopFinding {
 	var ended []*pastRun
 	for _, r := range runs {
 		if r.ended {
@@ -518,8 +639,8 @@ func findLoop(cfg impatienceConfig, owner string, created time.Time, runs []*pas
 			f.others++
 		}
 	}
-	if learned != nil {
-		f.cost, f.costOf = learned.Expected, "its usual time, "+learned.Source
+	if usual != nil {
+		f.cost, f.costOf = usual.Median, "its usual time, "+usual.describe()
 	} else {
 		var took []time.Duration
 		for _, r := range in {
@@ -542,6 +663,20 @@ func findLoop(cfg impatienceConfig, owner string, created time.Time, runs []*pas
 	return f
 }
 
+// beatenBy returns the earlier successful runs that finished below floor:
+// the oldest, which anchors the nudge, and the fastest.
+func beatenBy(runs []*pastRun, floor time.Duration) (oldest, fastest *pastRun) {
+	for _, r := range runs {
+		if r.succeeded() && r.took() < floor {
+			oldest = r
+			if fastest == nil || r.took() < fastest.took() {
+				fastest = r
+			}
+		}
+	}
+	return oldest, fastest
+}
+
 // jobWatch is a running job watching itself.
 type jobWatch struct {
 	id, dir string
@@ -556,18 +691,21 @@ type jobWatch struct {
 	queued func() (time.Duration, bool)
 	target func() (cliPath, thread string)
 
-	mu       sync.Mutex
-	hist     *watchHistory // read once, at the first look
-	declared *Expectation
-	goals    map[string]bool
-	steps    map[string]*runningStep
-	record   JobImpatience
-	stop     chan struct{}
+	commits committedFloors // used by the watching goroutine only
+
+	mu         sync.Mutex
+	hist       *watchHistory // read once, at the first look
+	floor      *Floor        // the job's committed floor, from the first look
+	goals      []string      // the targets a cvfile job builds; nil for a command
+	goalFloors []*Floor      // their floors in the working cvfile
+	steps      map[string]*runningStep
+	record     JobImpatience
+	stop       chan struct{}
 }
 
 type runningStep struct {
 	started time.Time
-	expect  *Expectation
+	floor   *Floor
 }
 
 var (
@@ -578,10 +716,6 @@ var (
 // startJobWatch starts the watch of the detached job in dir and returns the
 // function that stops it.
 func startJobWatch(id, dir string) func() {
-	// Read before anything runs, and not passed on: a job a recipe starts
-	// declares its own.
-	expect := os.Getenv(jobExpectEnv)
-	os.Unsetenv(jobExpectEnv)
 	cfg, cfgErr := loadImpatienceConfig()
 	if cfgErr != nil {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", cfgErr)
@@ -600,10 +734,6 @@ func startJobWatch(id, dir string) func() {
 		steps: map[string]*runningStep{}, stop: make(chan struct{})}
 	if j.Attempts > 1 {
 		w.start = time.Now()
-	}
-	if e, err := ParseExpectation(expect); err == nil {
-		e.Source = "declared by -expect"
-		w.declared = e
 	}
 	if prev := readJobImpatience(dir); prev != nil {
 		w.record = *prev
@@ -648,10 +778,9 @@ func (l *Ledger) jobT3Target(jobID string) (cliPath, thread string) {
 	return cliPath, thread
 }
 
-// DeclareJobGoals records the targets the job builds. Their steps are the
-// job itself, so they are judged as the job, and when every goal declares
-// an [expect:], together they are the job's declared expectation, unless
-// cv -d -expect declared one.
+// DeclareJobGoals records the targets a cvfile job builds. Their steps are
+// the job itself, so they are judged as the job, and their floors together
+// are the job's.
 func DeclareJobGoals(g *Graph, goals []string) {
 	watchMu.Lock()
 	w := currentWatch
@@ -659,33 +788,20 @@ func DeclareJobGoals(g *Graph, goals []string) {
 	if w == nil {
 		return
 	}
-	var sum time.Duration
-	var reasons, sources []string
-	all := len(goals) > 0
-	for _, t := range goals {
-		r, err := g.Resolve(t)
-		if err != nil || r.expect == nil {
-			all = false
-			continue
+	floors := make([]*Floor, len(goals))
+	for i, t := range goals {
+		if r, err := g.Resolve(t); err == nil {
+			floors[i] = r.floor
 		}
-		sum += r.expect.Expected
-		reasons = append(reasons, r.expect.Reason)
-		sources = append(sources, r.expect.Source)
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.goals = map[string]bool{}
-	for _, t := range goals {
-		w.goals[t] = true
-	}
-	if w.declared == nil && all {
-		w.declared = declaredExpectation(sum, strings.Join(reasons, "; "), strings.Join(sources, "; "))
-	}
+	w.goals, w.goalFloors = slices.Clone(goals), floors
+	w.mu.Unlock()
 }
 
 // trackJobStep records that the recipe for target has started, and returns
 // the function that records its end.
-func trackJobStep(target string, expect *Expectation) func() {
+func trackJobStep(target string, floor *Floor) func() {
 	watchMu.Lock()
 	w := currentWatch
 	watchMu.Unlock()
@@ -693,7 +809,7 @@ func trackJobStep(target string, expect *Expectation) func() {
 		return func() {}
 	}
 	w.mu.Lock()
-	w.steps[target] = &runningStep{started: w.now(), expect: expect}
+	w.steps[target] = &runningStep{started: w.now(), floor: floor}
 	w.mu.Unlock()
 	return func() {
 		w.mu.Lock()
@@ -729,11 +845,11 @@ func (w *jobWatch) run() {
 	}
 }
 
-// history and the conditions it settles, read once at the first look.
+// watchHistory is history and what it settles, read once.
 type watchHistory struct {
-	runs    []*pastRun
-	learned *Expectation
-	why     string // why there is no learned expectation
+	runs  []*pastRun
+	usual *Usual
+	why   string // why there is no usual time
 }
 
 func (w *jobWatch) readHistory() *watchHistory {
@@ -754,66 +870,102 @@ func (w *jobWatch) readHistory() *watchHistory {
 		}
 	}
 	h := &watchHistory{runs: runs}
-	h.learned, h.why = learnedExpectation(w.cfg, runs)
+	h.usual, h.why = usualTime(w.cfg, runs)
 	return h
+}
+
+// jobFloor is the job's committed floor: the sum of its goals' floors when
+// each has one that counts, else nil and why.
+func (w *jobWatch) jobFloor() (*Floor, string) {
+	w.mu.Lock()
+	goals, floors := w.goals, w.goalFloors
+	w.mu.Unlock()
+	if goals == nil {
+		return nil, "a command has no floor; run it from a cvfile rule with a committed [floor:]"
+	}
+	sum := &Floor{}
+	var reasons, rules, notes []string
+	for i, f := range floors {
+		if f == nil {
+			return nil, fmt.Sprintf("no floor is declared on `%s`", goals[i])
+		}
+		eff, why := w.commits.effective(f)
+		if eff == nil {
+			return nil, why
+		}
+		sum.Min += eff.Min
+		reasons, rules = append(reasons, eff.Reason), append(rules, eff.Rule)
+		if eff.Note != "" {
+			notes = append(notes, eff.Note)
+		}
+		sum.File = eff.File
+	}
+	sum.Reason, sum.Rule, sum.Note = strings.Join(reasons, "; "), strings.Join(rules, ", "), strings.Join(notes, "; ")
+	return sum, ""
 }
 
 func (w *jobWatch) firstLook() {
 	h := w.readHistory()
+	floor, why := w.jobFloor()
 	w.mu.Lock()
-	w.hist = h
-	exp := w.expectation()
-	w.record.Expectation = exp
-	if exp == nil {
-		w.record.NoExpectation = "none declared, and " + h.why
-	}
+	w.hist, w.floor = h, floor
+	w.record.Floor, w.record.Usual, w.record.NoFloor = floor, h.usual, why
 	w.mu.Unlock()
 	w.save()
 
 	owner := jobOwner(w.job.Origin)
-	if f := findLoop(w.cfg, owner, w.job.Created, h.runs, h.learned); f != nil {
+	if f := findLoop(w.cfg, owner, w.job.Created, h.runs, h.usual); f != nil {
 		w.nudge(nudgeLoop+"-"+shortHash(owner), f.anchor.dir, w.loopText(f))
 	}
-}
-
-// expectation is the job's: declared, else learned. Callers hold w.mu.
-func (w *jobWatch) expectation() *Expectation {
-	if w.declared != nil {
-		return w.declared
+	if floor != nil {
+		if oldest, fastest := beatenBy(h.runs, floor.Min); oldest != nil {
+			w.nudge(nudgeFloorHigh+"-"+shortHash(owner+"\x00"+floor.Min.String()), oldest.dir, w.floorHighText(floor, fastest))
+		}
 	}
-	if w.hist != nil {
-		return w.hist.learned
-	}
-	return nil
 }
 
 func (w *jobWatch) check() {
 	now := w.now()
+	ratio := w.cfg.WasteRatio
 	w.mu.Lock()
-	exp := w.expectation()
-	declared := w.declared != nil
-	type overStep struct {
+	floor := w.floor
+	var usual *Usual
+	if w.hist != nil {
+		usual = w.hist.usual
+	}
+	type stepRun struct {
 		target string
 		ran    time.Duration
-		expect *Expectation
+		floor  *Floor
 	}
-	var over []overStep
+	var stepped []stepRun
 	for t, s := range w.steps {
-		if s.expect != nil && !w.goals[t] && now.Sub(s.started) > s.expect.OverdueAt {
-			over = append(over, overStep{t, now.Sub(s.started), s.expect})
+		if s.floor != nil && !slices.Contains(w.goals, t) && now.Sub(s.started) > time.Duration(float64(s.floor.Min)*ratio) {
+			stepped = append(stepped, stepRun{t, now.Sub(s.started), s.floor})
 		}
 	}
 	w.mu.Unlock()
 
-	for _, s := range over {
-		w.nudge(nudgeStep+"-"+shortHash(s.target), w.dir, w.stepText(s.target, s.ran, s.expect))
+	for _, s := range stepped {
+		condition := nudgeStep + "-" + shortHash(s.target)
+		if w.claimed(w.dir, condition) {
+			continue
+		}
+		if eff, _ := w.commits.effective(s.floor); eff != nil && s.ran > time.Duration(float64(eff.Min)*ratio) {
+			w.nudge(condition, w.dir, w.stepText(s.target, s.ran, eff))
+		}
 	}
 
 	elapsed := now.Sub(w.start)
-	dueOverdue := exp != nil && elapsed > exp.OverdueAt && !w.claimed(w.dir, nudgeOverdue)
-	unstatedAnchor := w.unstatedAnchor()
-	dueUnstated := !declared && elapsed > w.cfg.Unstated && !w.claimed(unstatedAnchor, nudgeUnstated)
-	if !dueOverdue && !dueUnstated {
+	wasteAt := time.Duration(0)
+	if floor != nil {
+		wasteAt = time.Duration(float64(floor.Min) * ratio)
+	}
+	dueWaste := floor != nil && elapsed > wasteAt && !w.claimed(w.dir, nudgeWaste)
+	dueSlower := usual != nil && elapsed > usual.SlowAt && !w.claimed(w.dir, nudgeSlower) && !w.claimed(w.dir, nudgeWaste)
+	noFloorAnchor := w.noFloorAnchor()
+	dueNoFloor := floor == nil && elapsed > w.cfg.NoFloorAfter && !w.claimed(noFloorAnchor, nudgeNoFloor)
+	if !dueWaste && !dueSlower && !dueNoFloor {
 		return
 	}
 	// Time spent queued for a slot is not the job taking long.
@@ -822,18 +974,20 @@ func (w *jobWatch) check() {
 		return
 	}
 	ran := elapsed - queued
-	if dueOverdue && ran > exp.OverdueAt {
-		w.nudge(nudgeOverdue, w.dir, w.overdueText(ran, queued, exp))
+	if dueWaste && ran > wasteAt {
+		w.nudge(nudgeWaste, w.dir, w.wasteText(ran, queued, floor, usual))
+	} else if dueSlower && ran > usual.SlowAt {
+		w.nudge(nudgeSlower, w.dir, w.slowerText(ran, floor, usual))
 	}
-	if dueUnstated && ran > w.cfg.Unstated {
-		w.nudge(nudgeUnstated, unstatedAnchor, w.unstatedText(ran))
+	if dueNoFloor && ran > w.cfg.NoFloorAfter {
+		w.nudge(nudgeNoFloor, noFloorAnchor, w.noFloorText(ran, usual))
 	}
 }
 
-// unstatedAnchor is where the unstated nudge is claimed: it is asked once
-// per command, directory and thread, so it is anchored on the oldest such
-// run cv still has, or this job when there is none.
-func (w *jobWatch) unstatedAnchor() string {
+// noFloorAnchor is where the missing-floor nudge is claimed: it is asked
+// once per command, directory and thread, so it is anchored on the oldest
+// such run cv still has, or this job when there is none.
+func (w *jobWatch) noFloorAnchor() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	anchor := w.dir
@@ -921,68 +1075,88 @@ func (w *jobWatch) nowRunning() string {
 	return " Now running: " + strings.Join(parts, ", ") + "."
 }
 
-// DescribeExpectation says what an expectation is and where it comes from.
-func DescribeExpectation(e *Expectation) string {
-	if e.Declared {
-		return fmt.Sprintf("%s (%s: %q)", FormatDuration(e.Expected), e.Source, e.Reason)
+func times(ratio float64) string {
+	if ratio >= 10 {
+		return fmt.Sprintf("%.0f×", ratio)
 	}
-	return fmt.Sprintf("about %s (%s)", FormatDuration(e.Expected), e.Source)
+	return fmt.Sprintf("%.1f×", ratio)
 }
 
-func (w *jobWatch) overdueText(ran, queued time.Duration, e *Expectation) string {
+func (w *jobWatch) wasteText(ran, queued time.Duration, floor *Floor, usual *Usual) string {
 	q := ""
 	if queued >= time.Minute {
 		q = fmt.Sprintf(", not counting %s queued for a slot", FormatDuration(queued))
 	}
-	limit := fmt.Sprintf("; cv calls it overdue past %s", FormatDuration(e.OverdueAt))
-	return fmt.Sprintf("cv: job %s (%s) has run %s%s. It should take %s%s. Something doesn't feel right.%s\n"+
-		"Find the cause before running it again. %s\n%s",
-		w.id, w.what(), FormatDuration(ran), q, DescribeExpectation(e), limit, w.nowRunning(), usualSuspects, nudgeFooter)
+	predictable := ""
+	if usual != nil {
+		predictable = fmt.Sprintf(" It usually takes %s, %s its floor: predictable is not fast.", usual.describe(), times(float64(usual.Median)/float64(floor.Min)))
+	}
+	return fmt.Sprintf("cv: job %s (%s) has run %s%s, %s %s. Something doesn't feel right.%s%s\n"+
+		"Find where the time goes before running it again. %s\n%s",
+		w.id, w.what(), FormatDuration(ran), q, times(float64(ran)/float64(floor.Min)), floor.describe(), predictable, w.nowRunning(), usualSuspects, nudgeFooter)
 }
 
-func (w *jobWatch) unstatedText(ran time.Duration) string {
-	past := ""
-	w.mu.Lock()
-	if w.hist != nil && w.hist.learned != nil {
-		past = fmt.Sprintf(" Before, it took %s; history only says it has been slow, not that it should be.", DescribeExpectation(w.hist.learned))
+func (w *jobWatch) slowerText(ran time.Duration, floor *Floor, usual *Usual) string {
+	standard := " Its usual is no standard either: no floor is committed, so nothing says even that is acceptable."
+	if floor != nil {
+		standard = fmt.Sprintf(" Its usual is no standard either: it is %s %s.", times(float64(usual.Median)/float64(floor.Min)), floor.describe())
 	}
+	return fmt.Sprintf("cv: job %s (%s) has run %s, slower than its usual %s.%s Something doesn't feel right.%s\n"+
+		"Find the cause before running it again. %s\n%s",
+		w.id, w.what(), FormatDuration(ran), usual.describe(), standard, w.nowRunning(), usualSuspects, nudgeFooter)
+}
+
+func (w *jobWatch) noFloorText(ran time.Duration, usual *Usual) string {
+	w.mu.Lock()
+	why := w.record.NoFloor
 	w.mu.Unlock()
-	return fmt.Sprintf("cv: job %s (%s) has run %s, and no expectation is stated for it, so nobody can tell whether that is right.%s%s\n"+
-		"What should it take? If it needs this long, say why: `[expect: 6m \"why\"]` on the rule, or `cv -d -expect '6m why'`. If it should not, find the cause. %s\n%s",
-		w.id, w.what(), FormatDuration(ran), past, w.nowRunning(), usualSuspects, nudgeFooter)
+	past := ""
+	if usual != nil {
+		past = fmt.Sprintf(" It has usually taken %s; that only says it has been slow, not how fast it could be.", usual.describe())
+	}
+	return fmt.Sprintf("cv: job %s (%s) has run %s with no floor to measure it against (%s), so nobody can tell how much of that is waste.%s%s\n"+
+		"What is the least this work needs: the data it moves, the CPU work, the states it explores, the waits it makes on purpose? "+
+		"Declare that on its cvfile rule and commit it: `[floor: 30s \"why\"]`. A floor is not a forecast of this run. If it could take far less, find the cause. %s\n%s",
+		w.id, w.what(), FormatDuration(ran), why, past, w.nowRunning(), usualSuspects, nudgeFooter)
+}
+
+func (w *jobWatch) floorHighText(floor *Floor, fastest *pastRun) string {
+	return fmt.Sprintf("cv: job %s (%s) is measured against %s, but job %s ran the same command here in %s. "+
+		"A floor a run beats is not a floor. Lower it to the least the work needs, with the reason, and commit it.\n%s",
+		w.id, w.what(), floor.describe(), fastest.id, FormatDuration(fastest.took()), nudgeFooter)
 }
 
 func (w *jobWatch) loopText(f *loopFinding) string {
-	var times []string
+	var ts []string
 	for i := len(f.runs) - 1; i >= 0; i-- {
 		r := f.runs[i]
 		outcome := "ok"
 		if r.exitCode != 0 {
 			outcome = "failed"
 		}
-		times = append(times, fmt.Sprintf("%s %s", FormatDuration(r.took()), outcome))
+		ts = append(ts, fmt.Sprintf("%s %s", FormatDuration(r.took()), outcome))
 	}
-	declared := ""
-	w.mu.Lock()
-	if w.declared != nil {
-		declared = fmt.Sprintf(" Stated expectation for one run: %s.", DescribeExpectation(w.declared))
-	}
-	w.mu.Unlock()
 	who := ""
 	if f.others > 0 {
 		who = fmt.Sprintf("; %d of them from other threads", f.others)
 	}
+	floor := ""
+	w.mu.Lock()
+	if w.floor != nil {
+		floor = fmt.Sprintf(" That is %s %s.", times(float64(f.cost)/float64(w.floor.Min)), w.floor.describe())
+	}
+	w.mu.Unlock()
 	return fmt.Sprintf("cv: job %s is run %d of %s in %s (earlier: %s%s). Each run costs about %s (%s), "+
-		"but one turn of a fix-and-check loop should cost about %s (cv's loop expectation). Something doesn't feel right.%s\n"+
+		"but one turn of a fix-and-check loop should cost about %s.%s Something doesn't feel right.\n"+
 		"Find what makes each turn slow before running it again. %s Put a fast check that catches this fault first, and run the full gate once, at the end.\n%s",
-		w.id, len(f.runs)+1, w.what(), FormatDuration(f.span), strings.Join(times, ", "), who, FormatDuration(f.cost), f.costOf,
-		FormatDuration(w.cfg.LoopIteration), declared, usualSuspects, nudgeFooter)
+		w.id, len(f.runs)+1, w.what(), FormatDuration(f.span), strings.Join(ts, ", "), who, FormatDuration(f.cost), f.costOf,
+		FormatDuration(w.cfg.LoopIteration), floor, usualSuspects, nudgeFooter)
 }
 
-func (w *jobWatch) stepText(target string, ran time.Duration, e *Expectation) string {
-	return fmt.Sprintf("cv: job %s (%s): step `%s` has run %s, past its %s. Something doesn't feel right.\n"+
-		"Find the cause before running it again, or correct the [expect:] if it is wrong. %s\n%s",
-		w.id, w.what(), target, FormatDuration(ran), DescribeExpectation(e), usualSuspects, nudgeFooter)
+func (w *jobWatch) stepText(target string, ran time.Duration, floor *Floor) string {
+	return fmt.Sprintf("cv: job %s (%s): step `%s` has run %s, %s %s. Something doesn't feel right.\n"+
+		"Find where the time goes before running it again. %s\n%s",
+		w.id, w.what(), target, FormatDuration(ran), times(float64(ran)/float64(floor.Min)), floor.describe(), usualSuspects, nudgeFooter)
 }
 
 // FormatDuration writes a duration the way a person says it: 45s, 7m30s,
