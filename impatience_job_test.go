@@ -72,6 +72,14 @@ func TestAnInvestigatedFloorGapEscalatesAndClears(t *testing.T) {
 	if jobs := attention(); len(jobs) != 0 {
 		t.Fatalf("answers escalated before a repeat: %+v", jobs)
 	}
+	if err := os.Remove(slow); err != nil {
+		t.Fatal(err)
+	}
+	command("-resume", first.id)
+	if st := first.wait(t, cv); st.Attempts != 2 || st.State != JobDone {
+		t.Fatalf("resumed job has %d attempts and state %s", st.Attempts, st.State)
+	}
+	writeFile(t, slow, "")
 	second := startImpatientJob(t, cv, repo, t3, "gate")
 	secondInner := startImpatientJob(t, cv, repo, t3, "outer")
 	for _, j := range []impatientJob{second, secondInner} {

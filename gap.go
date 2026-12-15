@@ -75,7 +75,7 @@ func RecordNoCause(id, target, note string) (string, error) {
 			continue
 		}
 		if run != nil {
-			return "", fmt.Errorf("job %s has several floor nudges; give the target after -note", id)
+			return "", fmt.Errorf("job %s has several floor nudges. Give the target after -note", id)
 		}
 		run = n.Run
 	}
@@ -123,10 +123,15 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 	}
 	baselines := map[string]*Baseline{}
 	for _, st := range jobs {
-		if st.Impatience == nil || st.Attempts > 1 {
+		if st.Impatience == nil {
 			continue
 		}
 		observe := func(run floorRun) {
+			// A resumed job keeps its original nudge and answer. Its
+			// partial run cannot confirm or clear another job's gap.
+			if st.Attempts > 1 {
+				return
+			}
 			key := run.scope()
 			gap, found := open[key]
 			if !found || !st.Created.After(gap.answer.At) {

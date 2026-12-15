@@ -294,7 +294,7 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: -accept-gap: %s\n", err)
 			return 1
 		}
-		fmt.Printf("accepted the gap for %s in %s%s; review the diff and commit it\n", *acceptGap, *file, cv.BaselineSuffix)
+		fmt.Printf("accepted the gap for %s in %s%s. Review and commit the diff.\n", *acceptGap, *file, cv.BaselineSuffix)
 		return 0
 	}
 	if *baseline {
