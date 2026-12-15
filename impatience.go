@@ -358,9 +358,10 @@ type JobImpatience struct {
 	Commit string `json:"commit,omitempty" jsonschema:"the git commit the job's directory was at when it started"`
 	// Volume is the units of work the rule's baseline volume command
 	// counted when the job started.
-	Volume      int64  `json:"volume,omitempty" jsonschema:"units of work counted when the job started, by its baseline's volume command"`
-	VolumeError string `json:"volume_error,omitempty" jsonschema:"why the volume could not be counted"`
-	Floor       *Floor `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
+	Volume      int64          `json:"volume,omitempty" jsonschema:"units of work counted when the job started, by its baseline's volume command"`
+	VolumeError string         `json:"volume_error,omitempty" jsonschema:"why the volume could not be counted"`
+	Elapsed     *time.Duration `json:"elapsed,omitempty" jsonschema:"time worked by the final attempt, excluding queue time, in nanoseconds"`
+	Floor       *Floor         `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
 	// Proven says how cv's own measurement proves the floor, when it does.
 	Proven string  `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
 	Use    *RunUse `json:"use,omitempty" jsonschema:"what the run used of the machine, recorded when it ends"`
@@ -393,7 +394,18 @@ func JobWasteRatio(st *JobStatus) float64 {
 	if st.Impatience == nil || st.Impatience.Floor == nil || st.Finished.IsZero() {
 		return 0
 	}
-	return float64(st.Finished.Sub(st.Created)) / float64(st.Impatience.Floor.Min)
+	elapsed := st.Finished.Sub(st.Created)
+	if st.Impatience.Elapsed != nil {
+		elapsed = *st.Impatience.Elapsed
+	} else if st.ID != "" {
+		// Older cv records stored wall time including the queue. The
+		// ledger still has the waits for those jobs.
+		if l, err := OpenLedger(""); err == nil {
+			elapsed -= l.queuedFor([]string{st.ID}, st.Finished)[st.ID]
+			l.Close()
+		}
+	}
+	return float64(max(elapsed, 0)) / float64(st.Impatience.Floor.Min)
 }
 
 const (
@@ -440,54 +452,6 @@ func readJobImpatience(dir string) *JobImpatience {
 		return nil
 	}
 	return &ji
-}
-
-// committedFloors finds the floor that counts for a rule: the lower of
-// the working baseline's and the one at git HEAD. It reads each baseline at
-// HEAD once.
-type committedFloors struct {
-	files map[string]*headFile
-}
-
-type headFile struct {
-	floors map[string]*Floor
-	err    error
-}
-
-// effective returns the floor that counts, or nil and why none does.
-func (c *committedFloors) effective(f *Floor) (*Floor, string) {
-	if c.files == nil {
-		c.files = map[string]*headFile{}
-	}
-	hf := c.files[f.File]
-	if hf == nil {
-		hf = &headFile{}
-		switch b, err := baselineAt(f.File, "HEAD"); {
-		case err != nil:
-			hf.err = fmt.Errorf("%s at HEAD does not parse: %w", filepath.Base(f.File), err)
-		case b == nil:
-			hf.err = fmt.Errorf("%s is not in git at HEAD", filepath.Base(f.File))
-		default:
-			hf.floors = b.floors(f.File)
-		}
-		c.files[f.File] = hf
-	}
-	if hf.err != nil {
-		return nil, fmt.Sprintf("the floor on `%s` (%s) is not committed: %v; a floor counts once committed", f.Rule, FormatDuration(f.Min), hf.err)
-	}
-	head := hf.floors[f.Rule]
-	if head == nil {
-		return nil, fmt.Sprintf("the floor on `%s` (%s) is not committed in %s; a floor counts once committed", f.Rule, FormatDuration(f.Min), filepath.Base(f.File))
-	}
-	out := *f
-	switch {
-	case head.Min < f.Min:
-		out.Min, out.Reason = head.Min, head.Reason
-		out.Note = fmt.Sprintf("the working baseline raises it to %s, which counts once committed", FormatDuration(f.Min))
-	case head.Min > f.Min:
-		out.Note = fmt.Sprintf("lowered from %s at HEAD", FormatDuration(head.Min))
-	}
-	return &out, ""
 }
 
 // pastRun is one earlier job, as history needs it.
@@ -580,6 +544,10 @@ func readHistory(home, id, workDir string, command []string, since time.Time) []
 // capacity: the union of its leases' waits, so parallel waits count once.
 // A wait still open runs to now.
 func (l *Ledger) queuedFor(ids []string, now time.Time) map[string]time.Duration {
+	return l.queuedBetween(ids, time.Time{}, now)
+}
+
+func (l *Ledger) queuedBetween(ids []string, start, now time.Time) map[string]time.Duration {
 	out := map[string]time.Duration{}
 	if len(ids) == 0 {
 		return out
@@ -610,6 +578,12 @@ func (l *Ledger) queuedFor(ids []string, now time.Time) map[string]time.Duration
 			to = t
 		} else if t, err := time.Parse(time.RFC3339Nano, ended); err == nil {
 			to = t // gave up waiting
+		}
+		if from.Before(start) {
+			from = start
+		}
+		if to.After(now) {
+			to = now
 		}
 		if to.After(from) {
 			spans[id] = append(spans[id], span{from, to})
@@ -763,11 +737,10 @@ type jobWatch struct {
 	send func(cliPath, thread, text string) error
 	// queued returns how long the job has waited for slots so far, and
 	// whether it is waiting now with nothing running.
-	queued func() (time.Duration, bool)
+	queued func(time.Time) (time.Duration, bool)
 	target func() (cliPath, thread string)
 
-	commits committedFloors // used by the watching goroutine only
-	sending sync.WaitGroup  // nudges being sent, and the volume being counted
+	sending sync.WaitGroup // nudges being sent, and the volume being counted
 
 	mu         sync.Mutex
 	looked     bool          // the first look has been taken
@@ -775,8 +748,8 @@ type jobWatch struct {
 	hist       *watchHistory // read once, at the first look
 	floor      *Floor        // the job's committed floor, from the first look
 	goals      []string      // the targets a cvfile job builds; nil for a command
-	goalFloors []*Floor      // their floors in the working baseline
-	baseline   *BaselineRule // the committed-to-be baseline of a job's one goal
+	goalFloors []*Floor      // the floors that apply to their rules
+	baseline   *BaselineRule // the committed baseline of a job's one goal
 	baseFile   string        // the baseline's path
 	steps      map[string]*runningStep
 	stepRuns   []floorRun // completed inner recipes with a floor
@@ -826,6 +799,10 @@ func startJobWatch(id, dir string) func() {
 	if prev := readJobImpatience(dir); prev != nil {
 		w.record = *prev
 	}
+	if j.Attempts > 1 {
+		w.record = JobImpatience{Commit: w.record.Commit, Nudges: w.record.Nudges}
+		w.save()
+	}
 	// Read from the repository's files before the job's work starts, so a
 	// later trend can say which commits a jump came between.
 	if w.record.Commit == "" {
@@ -837,13 +814,13 @@ func startJobWatch(id, dir string) func() {
 		_, err := sendT3Text(cliPath, thread, text)
 		return err
 	}
-	w.queued = func() (time.Duration, bool) {
+	w.queued = func(at time.Time) (time.Duration, bool) {
 		l, err := OpenLedger("")
 		if err != nil {
 			return 0, false
 		}
 		defer l.Close()
-		q := l.queuedFor([]string{id}, w.now())[id]
+		q := l.queuedBetween([]string{id}, w.start, at)[id]
 		leases, _ := l.JobLeases()
 		waiting := false
 		for _, s := range leases[id] {
@@ -883,58 +860,37 @@ func (w *jobWatch) finish() {
 	case <-sent:
 	case <-time.After(nudgeSendGrace):
 	}
+	floor, _ := w.jobFloor()
 	w.mu.Lock()
-	looked, raw, root, steps := w.looked, w.singleGoalFloor(), "", slices.Clone(w.stepRuns)
-	if raw != nil {
-		root = w.goals[0]
-	}
+	looked, goals, runs := w.looked, w.goals, slices.Clone(w.stepRuns)
 	w.mu.Unlock()
-	if !looked && raw == nil && len(steps) == 0 {
+	if !looked && floor == nil && len(runs) == 0 {
 		return
 	}
-
-	// A fast run can resolve a gap even if it ended before the first look.
-	// Use a local cache because the watcher may still be sending a nudge.
-	var commits committedFloors
-	var runs []floorRun
-	for _, run := range steps {
-		if floor, _ := commits.effective(&run.Floor); floor != nil {
-			runs = append(runs, w.floorRun(run.Target, true, run.Actual, floor))
-		}
-	}
-	if raw != nil {
-		if floor, _ := commits.effective(raw); floor != nil {
-			queued, _ := w.queued()
-			run := w.floorRun(root, false, finished.Sub(w.start)-queued, floor)
-			runs = append(runs, run)
-		}
+	queued, _ := w.queued(finished)
+	elapsed := max(0, finished.Sub(w.start)-queued)
+	if floor != nil {
+		run := w.floorRun(strings.Join(goals, " "), false, elapsed, floor)
+		run.Aggregate = len(goals) > 1
+		runs = append(runs, run)
 	}
 	var use *RunUse
 	if looked {
-		use = w.use(0)
+		use = w.use(elapsed)
 	}
 	w.mu.Lock()
+	w.record.Elapsed = &elapsed
+	w.record.Floor = floor
 	w.record.FloorRuns = runs
-	if looked {
-		w.record.Use = use
-	}
+	w.record.Use = use
 	w.mu.Unlock()
 	w.save()
 }
 
-// singleGoalFloor returns the rule behind a job's own floor. Hold w.mu.
-func (w *jobWatch) singleGoalFloor() *Floor {
-	if len(w.goalFloors) == 1 {
-		return w.goalFloors[0]
-	}
-	return nil
-}
-
 // use measures what the run has used of the machine so far, not counting
 // queued time; nil when this platform cannot say.
-func (w *jobWatch) use(queued time.Duration) *RunUse {
+func (w *jobWatch) use(wall time.Duration) *RunUse {
 	cpu, err := treeCPU(os.Getpid())
-	wall := w.now().Sub(w.start) - queued
 	if err != nil || wall <= 0 {
 		return nil
 	}
@@ -953,24 +909,36 @@ func (l *Ledger) jobT3Target(jobID string) (cliPath, thread string) {
 // baseline b, at path. Their steps are the job itself, so they are judged
 // as the job, and their floors together are the job's. A job building one
 // rule with a volume in the baseline counts its units of work now.
-func DeclareJobGoals(g *Graph, goals []string, b *Baseline, path string) {
+func DeclareJobGoals(g *Graph, goals []string, cvfile string) {
 	watchMu.Lock()
 	w := currentWatch
 	watchMu.Unlock()
 	if w == nil {
 		return
 	}
+	path := absPath(cvfile + BaselineSuffix)
+	working, err := LoadBaseline(cvfile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cv: working baseline: %s\n", err)
+	}
+	head, err := CommittedBaseline(cvfile)
+	if err != nil && (working != nil || gitHead(filepath.Dir(path)) != "") {
+		fmt.Fprintf(os.Stderr, "cv: committed baseline: %s\n", err)
+	}
+	g.ApplyBaseline(working, head, path)
 	floors := make([]*Floor, len(goals))
+	var rule string
 	for i, t := range goals {
 		if r, err := g.Resolve(t); err == nil {
 			floors[i] = r.floor
+			rule = r.key
 		}
 	}
 	defer w.declare.Do(func() { close(w.goalsKnown) })
 	w.mu.Lock()
 	w.goals, w.goalFloors = slices.Clone(goals), floors
 	if len(goals) == 1 {
-		w.baseline, w.baseFile = b.rule(goals[0]), path
+		w.baseline, w.baseFile = head.rule(rule), path
 	}
 	spec := (*VolumeSpec)(nil)
 	if w.baseline != nil {
@@ -978,18 +946,28 @@ func DeclareJobGoals(g *Graph, goals []string, b *Baseline, path string) {
 	}
 	w.mu.Unlock()
 	if spec != nil {
+		workDir, cwdErr := os.Getwd()
 		w.sending.Add(1)
 		go func() {
 			defer w.sending.Done()
-			n, err := countVolume(w.job.Dir, spec.Command)
+			var n int64
+			err := cwdErr
+			if err == nil {
+				n, err = countVolume(workDir, spec.Command)
+			}
 			w.mu.Lock()
 			if err != nil {
+				w.record.Volume = 0
 				w.record.VolumeError = err.Error()
 			} else {
 				w.record.Volume = n
+				w.record.VolumeError = ""
 			}
 			w.mu.Unlock()
 			w.save()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "cv: could not measure %s volume for %q: %s\n", spec.Measure, rule, err)
+			}
 		}()
 	}
 }
@@ -1056,8 +1034,8 @@ func (w *jobWatch) run() {
 	}
 }
 
-// rawFloor is the sum of the job's goals' floors as written, before they
-// are checked against git, or FirstLook when a goal has none.
+// rawFloor is the sum of the job's goals' floors, or FirstLook if any
+// goal has no floor.
 func (w *jobWatch) rawFloor() time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1116,18 +1094,14 @@ func (w *jobWatch) jobFloor() (*Floor, string) {
 	var reasons, rules, notes []string
 	for i, f := range floors {
 		if f == nil {
-			return nil, fmt.Sprintf("no floor is declared on `%s`", goals[i])
+			return nil, fmt.Sprintf("no floor is committed on `%s`", goals[i])
 		}
-		eff, why := w.commits.effective(f)
-		if eff == nil {
-			return nil, why
+		sum.Min += f.Min
+		reasons, rules = append(reasons, f.Reason), append(rules, f.Rule)
+		if f.Note != "" {
+			notes = append(notes, f.Note)
 		}
-		sum.Min += eff.Min
-		reasons, rules = append(reasons, eff.Reason), append(rules, eff.Rule)
-		if eff.Note != "" {
-			notes = append(notes, eff.Note)
-		}
-		sum.File = eff.File
+		sum.File = f.File
 	}
 	sum.Reason, sum.Rule, sum.Note = strings.Join(reasons, "; "), strings.Join(rules, ", "), strings.Join(notes, "; ")
 	return sum, ""
@@ -1254,10 +1228,7 @@ func (w *jobWatch) check() {
 	ratio := w.cfg.WasteRatio
 	w.mu.Lock()
 	floor := w.floor
-	var root string
-	if w.singleGoalFloor() != nil {
-		root = w.goals[0]
-	}
+	goals := w.goals
 	var usual *Usual
 	if w.hist != nil {
 		usual = w.hist.usual
@@ -1280,9 +1251,10 @@ func (w *jobWatch) check() {
 		if w.claimed(w.dir, condition) {
 			continue
 		}
-		if eff, _ := w.commits.effective(s.floor); eff != nil && s.ran > time.Duration(float64(eff.Min)*ratio) {
-			run := w.floorRun(s.target, true, s.ran, eff)
-			w.nudge(condition, w.dir, w.stepText(s.target, s.ran, eff, w.use(0)), &run)
+		if s.ran > time.Duration(float64(s.floor.Min)*ratio) {
+			queued, _ := w.queued(now)
+			run := w.floorRun(s.target, true, s.ran, s.floor)
+			w.nudge(condition, w.dir, w.stepText(s.target, s.ran, s.floor, w.use(now.Sub(w.start)-queued)), &run)
 		}
 	}
 
@@ -1299,19 +1271,16 @@ func (w *jobWatch) check() {
 		return
 	}
 	// Time spent queued for a slot is not the job taking long.
-	queued, waiting := w.queued()
+	queued, waiting := w.queued(now)
 	if waiting {
 		return
 	}
 	ran := elapsed - queued
-	use := w.use(queued)
+	use := w.use(ran)
 	if dueWaste && ran > wasteAt {
-		var run *floorRun
-		if root != "" {
-			r := w.floorRun(root, false, ran, floor)
-			run = &r
-		}
-		w.nudge(nudgeWaste, w.dir, w.wasteText(ran, queued, floor, usual, use), run)
+		run := w.floorRun(strings.Join(goals, " "), false, ran, floor)
+		run.Aggregate = len(goals) > 1
+		w.nudge(nudgeWaste, w.dir, w.wasteText(ran, queued, floor, usual, use), &run)
 	} else if dueSlower && ran > usual.SlowAt {
 		w.nudge(nudgeSlower, w.dir, w.slowerText(ran, floor, usual, use), nil)
 	}
@@ -1535,6 +1504,9 @@ func (w *jobWatch) reviewText(floor *Floor, r *floorReview) string {
 // FormatDuration writes a duration the way a person says it: 45s, 7m30s,
 // 12m, 1h05m.
 func FormatDuration(d time.Duration) string {
+	if d > 0 && d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
 	if d < time.Minute {
 		return fmt.Sprintf("%ds", int(d.Round(time.Second)/time.Second))
 	}

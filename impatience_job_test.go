@@ -147,10 +147,182 @@ func TestAnInvestigatedFloorGapEscalatesAndClears(t *testing.T) {
 		t.Fatalf("baseline must record the accepted time and reason: %+v", r)
 	}
 	command("-baseline-check")
+	if jobs := attention(); len(jobs) != 1 || jobs[0].ID != secondInner.id {
+		t.Fatalf("draft acceptance cleared attention: %+v", jobs)
+	}
+	gitIn(t, repo, "commit", "-qam", "Accept the measured inner time")
+	command("-baseline-check")
 	if jobs := attention(); len(jobs) != 0 {
 		t.Fatalf("attention after acceptance: %+v", jobs)
 	}
 	t.Log("attention: empty after acceptance")
+}
+
+func TestCommittedFloorsSurviveWorkingDeletion(t *testing.T) {
+	cv := buildCV(t)
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	config := t.TempDir()
+	t.Setenv("CV_CONFIG_HOME", config)
+	writeFile(t, filepath.Join(config, impatienceFileName), "first_look: 50ms\ncheck_every: 50ms\n")
+	t3, sent := recordingT3(t)
+	repo := t.TempDir()
+	gitRepo(t, repo, map[string]string{
+		"cvfile":               "!gate:\n    sleep 2\n\n!outer: inner\n    true\n\n!inner:\n    sleep 2\n",
+		"cvfile.baseline.json": `{"rules":{"gate":{"floor":"300ms","reason":"local work"},"inner":{"floor":"300ms","reason":"local lookup"}}}`,
+	})
+	path := filepath.Join(repo, "cvfile.baseline.json")
+	writeFile(t, path, `{"rules":{"inner":{"floor":""}}}`)
+	gate := startImpatientJob(t, cv, repo, t3, "gate")
+	inner := startImpatientJob(t, cv, repo, t3, "outer")
+	for _, j := range []impatientJob{gate, inner} {
+		if st := j.wait(t, cv); st.State != JobDone {
+			t.Fatalf("job %s ended as %s", j.id, st.State)
+		}
+		onlyNudge(t, nudgesSent(t, sent, j.id), "working floor omitted", "floor of 300ms", "the committed floor applies")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	absent := startImpatientJob(t, cv, repo, t3, "gate")
+	if st := absent.wait(t, cv); st.State != JobDone || st.Impatience == nil ||
+		st.Impatience.Floor == nil || st.Impatience.Floor.Min != 300*time.Millisecond {
+		t.Fatalf("missing working file lost committed floor: %+v", st.Impatience)
+	}
+}
+
+func TestFailedVolumeMeasurementIsVisible(t *testing.T) {
+	cv := buildCV(t)
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	t.Setenv("CV_CONFIG_HOME", t.TempDir())
+	t3, _ := recordingT3(t)
+	t.Setenv("T3CODE_CLI_PATH", t3)
+	repo := t.TempDir()
+	gitRepo(t, repo, map[string]string{
+		"cvfile":               "!gate:\n    true\n",
+		"cvfile.baseline.json": `{"rules":{"gate":{"volume":{"measure":"test","command":"false"}}}}`,
+	})
+	writeFile(t, filepath.Join(repo, "cvfile.baseline.json"), `{"rules":{"gate":{"volume":{"measure":"test","command":"echo 100000"}}}}`)
+	job := startImpatientJob(t, cv, repo, "", "gate")
+	st := job.wait(t, cv)
+	if st.State != JobDone || st.Impatience == nil || st.Impatience.Volume != 0 || st.Impatience.VolumeError == "" {
+		t.Fatalf("job did not report its committed counter failure: %+v", st.Impatience)
+	}
+	cs := mcpSession(t)
+	var detail jobOutput
+	callTool(t, cs, "cv_job", map[string]any{"id": job.id}, &detail)
+	if detail.Job.VolumeError != st.Impatience.VolumeError || !strings.Contains(strings.Join(detail.Log.Lines, "\n"), "could not measure test volume") {
+		t.Fatalf("counter failure missing from MCP details: %+v", detail)
+	}
+}
+
+func TestEndedJobWasteAndCPUExcludeTheQueue(t *testing.T) {
+	cv := buildCV(t)
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	config := t.TempDir()
+	t.Setenv("CV_CONFIG_HOME", config)
+	writeFile(t, filepath.Join(config, impatienceFileName), "first_look: 50ms\ncheck_every: 50ms\n")
+	repo := t.TempDir()
+	const pool = "queue-test"
+	gitRepo(t, repo, map[string]string{
+		"cvfile":               "!gate [pool: " + pool + "]:\n    sleep 1\n",
+		"cvfile.baseline.json": `{"rules":{"gate":{"floor":"1s","reason":"one local second"}}}`,
+	})
+	l, err := OpenLedger("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	held, err := l.Acquire(&AcquireArgs{LeaseRequest: LeaseRequest{Pool: pool, Owner: "test"}, Size: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if held != nil {
+			held.Release()
+		}
+	}()
+	job := startImpatientJob(t, cv, repo, "", "gate")
+	const delay = 1200 * time.Millisecond
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		q := l.queuedFor([]string{job.id}, time.Now())[job.id]
+		if q >= delay {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %s never accumulated %s of queue time", job.id, delay)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+	held = nil
+	st := job.wait(t, cv)
+	q := l.queuedFor([]string{job.id}, st.Finished)[job.id]
+	wall := st.Finished.Sub(st.Created)
+	if st.State != JobDone || q < delay || st.Impatience == nil || st.Impatience.Use == nil {
+		t.Fatalf("missing final job timing (queue %s): %+v", q, st)
+	}
+	mcp := toMCPJob(st, "")
+	if mcp.Use.Wall < time.Second || wall-mcp.Use.Wall < delay ||
+		mcp.WasteRatio != float64(mcp.Use.Wall)/float64(time.Second) {
+		t.Fatalf("waste %.3f and CPU wall %s should exclude %s queued from %s total", mcp.WasteRatio, mcp.Use.Wall, q, wall)
+	}
+	st.Impatience.Elapsed = nil // existing job records have ledger waits but no saved elapsed time
+	if legacy := JobWasteRatio(st); legacy != float64(wall-q)/float64(time.Second) {
+		t.Fatalf("legacy waste %.3f includes queue time from %s total", legacy, wall)
+	}
+}
+
+func TestMultiGoalWasteNudgeCanBeAnswered(t *testing.T) {
+	cv := buildCV(t)
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	config := t.TempDir()
+	t.Setenv("CV_CONFIG_HOME", config)
+	writeFile(t, filepath.Join(config, impatienceFileName), "first_look: 50ms\ncheck_every: 50ms\n")
+	t3, sent := recordingT3(t)
+	t.Setenv("T3CODE_CLI_PATH", t3)
+	repo := t.TempDir()
+	gitRepo(t, repo, map[string]string{
+		"cvfile":               "!a:\n    sleep 0.6\n\n!b:\n    sleep 0.6\n",
+		"cvfile.baseline.json": `{"rules":{"a":{"floor":"100ms","reason":"first step"},"b":{"floor":"100ms","reason":"second step"}}}`,
+	})
+	command := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(cv, args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("cv %v: %v\n%s", args, err, out)
+		}
+	}
+	first := startImpatientJob(t, cv, repo, t3, "a", "b")
+	if st := first.wait(t, cv); st.State != JobDone {
+		t.Fatalf("first job ended as %s", st.State)
+	}
+	onlyNudge(t, nudgesSent(t, sent, first.id), "combined floor", "floor of 200ms", "cv -no-cause "+first.id)
+	command("-no-cause", first.id, "-note", "Checked both steps")
+	second := startImpatientJob(t, cv, repo, t3, "a", "b")
+	if st := second.wait(t, cv); st.State != JobDone {
+		t.Fatalf("second job ended as %s", st.State)
+	}
+	cs := mcpSession(t)
+	var out jobsOutput
+	callTool(t, cs, "cv_jobs", map[string]any{"attention": true}, &out)
+	if len(out.Jobs) != 1 || out.Jobs[0].ID != second.id || len(out.Jobs[0].Gaps) != 1 {
+		t.Fatalf("combined floor missing from attention: %+v", out)
+	}
+	gap := out.Jobs[0].Gaps[0]
+	if !gap.Aggregate || gap.Rule != "a, b" || gap.Floor != "200ms" || gap.AnsweredJob != first.id {
+		t.Fatalf("wrong combined gap: %+v", gap)
+	}
+	command("-baseline", "-accept-gap", gap.Rule, "-reason", "Accepted both steps")
+	gitIn(t, repo, "commit", "-qam", "Accept the combined time")
+	command("-baseline-check")
+	callTool(t, cs, "cv_jobs", map[string]any{"attention": true}, &out)
+	if len(out.Jobs) != 0 {
+		t.Fatalf("committed acceptance did not clear combined gap: %+v", out)
+	}
 }
 
 // recordingT3 writes a t3 client that keeps each message it is sent, by

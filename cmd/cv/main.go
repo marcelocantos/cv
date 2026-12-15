@@ -76,11 +76,11 @@ func realMain() int {
 		observeSince  = flag.Duration("observe-since", 0, "with -observe, also judge jobs that ended within this long before now, ahead of the observer's baseline (backfill)")
 		observeFollow = flag.Duration("observe-follow", 0, "with -observe, how long a thread has to answer a failure (default 1h)")
 		baseline      = flag.Bool("baseline", false, "write this machine's measurements of the cvfile's rules (or the rules given as arguments) into <cvfile>.baseline.json: faster times go in, slower ones only with -reason, which is logged")
-		baselineCheck = flag.Bool("baseline-check", false, "fail if <cvfile>.baseline.json loosens a floor or a time, in the last commit or the working copy, without a logged reason")
+		baselineCheck = flag.Bool("baseline-check", false, "check pending commits and the working copy for baseline loosenings without exact change log entries")
 		reason        = flag.String("reason", "", "with -baseline, why slower times are accepted; logged in the baseline")
 		noCause       = flag.String("no-cause", "", "answer a floor nudge from job `ID` with -note, and the target if several were nudged")
 		note          = flag.String("note", "", "with -no-cause, what was checked without finding a cause")
-		acceptGap     = flag.String("accept-gap", "", "with -baseline and -reason, accept the escalated time for `RULE` in the baseline change log")
+		acceptGap     = flag.String("accept-gap", "", "with -baseline and -reason, record the escalated time for `RULE` in the baseline change log. Commit it to clear attention")
 		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
@@ -294,7 +294,7 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: -accept-gap: %s\n", err)
 			return 1
 		}
-		fmt.Printf("accepted the gap for %s in %s%s. Review and commit the diff.\n", *acceptGap, *file, cv.BaselineSuffix)
+		fmt.Printf("recorded the acceptance for %s in %s%s. Review and commit the diff to clear attention.\n", *acceptGap, *file, cv.BaselineSuffix)
 		return 0
 	}
 	if *baseline {
@@ -317,7 +317,7 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: %s%s: %s\n", *file, cv.BaselineSuffix, f)
 		}
 		if len(found) > 0 {
-			fmt.Fprintln(os.Stderr, "cv: a baseline loosens only with a reason: cv -baseline -reason \"why\" logs one")
+			fmt.Fprintln(os.Stderr, "cv: a baseline loosens only with an exact change log entry. For measured times, cv -baseline -reason \"why\" writes the entry.")
 			return 1
 		}
 		return 0
@@ -1012,13 +1012,6 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		buildTargets = []string{def}
 	}
 
-	baseline, err := cv.LoadBaseline(file)
-	if err != nil {
-		// Expectations are not the build: say so, and build without them.
-		fmt.Fprintf(os.Stderr, "cv: %s; building without its floors\n", err)
-	}
-	g.ApplyBaseline(baseline, file+cv.BaselineSuffix)
-
 	// --why: explain why targets are stale, then exit
 	if why {
 		for _, t := range buildTargets {
@@ -1045,7 +1038,7 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 
 	// Normal build
 	if !dryRun {
-		cv.DeclareJobGoals(g, buildTargets, baseline, file+cv.BaselineSuffix)
+		cv.DeclareJobGoals(g, buildTargets, file)
 	}
 	exec := cv.NewExecutor(g, state, vars, &cv.ExecutorArgs{
 		Verbose:      verbose,
@@ -1115,6 +1108,7 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 			field("floor", "none: "+ji.NoFloor)
 		}
 		field("commit", ji.Commit)
+		field("volume error", ji.VolumeError)
 		if ji.Proven != "" {
 			field("proven", ji.Proven)
 		}

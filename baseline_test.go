@@ -5,6 +5,7 @@ package cv
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -45,15 +46,150 @@ func TestTheBaselineRatchets(t *testing.T) {
 	commit(`{"rules": {"gate": {"floor": "20s", "reason": "replays 3 fixtures, cached", "typical": {"time": "1m", "machine": "`+m+`"}}}}`, "tighter")
 	check()
 
-	commit(`{"rules": {"gate": {"floor": "5m", "reason": "it always takes this long", "typical": {"time": "1m", "machine": "`+m+`"}}}}`, "raise")
-	check("last commit: rule \"gate\": floor 20s → 5m with no change logged for it")
+	writeFile(t, cvfile+BaselineSuffix, `{"rules":{"gate":{"floor":"5m","reason":"it always takes this long","typical":{"time":"1m","machine":"`+m+`"}}}}`)
+	check(`working copy: rule "gate": floor "20s" → "5m" without a matching change`)
 
 	commit(`{"rules": {"gate": {"floor": "5m", "reason": "TLC liveness added", "typical": {"time": "6m", "machine": "`+m+`"},
-		"changes": [{"at": "2026-12-16", "field": "typical", "from": "1m", "to": "6m", "reason": "TLC liveness added"}]}}}`, "slower, with a reason")
+		"changes": [
+			{"at":"2026-12-16","field":"floor","from":"20s","to":"5m","reason":"TLC liveness added"},
+			{"at":"2026-12-16","field":"typical","from":"1m on `+m+`","to":"6m on `+m+`","reason":"TLC liveness added"}
+		]}}}`, "slower, with a reason")
 	check()
 
 	writeFile(t, cvfile+BaselineSuffix, `{"rules": {}}`)
 	check("working copy: rule \"gate\" was removed")
+}
+
+func TestBaselineChecksPendingHistoryAndAmendments(t *testing.T) {
+	const initial = `{"rules":{"gate":{"floor":"30s","reason":"three fixtures"}}}`
+	const raised = `{"rules":{"gate":{"floor":"5m","reason":"usual time"}}}`
+	for _, scenario := range []string{"earlier commit", "amended introduction", "attested tree after reflog expiry"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			cvfile := filepath.Join(dir, "cvfile")
+			gitRepo(t, dir, map[string]string{"cvfile": "!gate:\n    true\n", "cvfile.baseline.json": initial})
+			tree := gitIn(t, dir, "rev-parse", "HEAD^{tree}")
+			writeFile(t, cvfile+BaselineSuffix, raised)
+			switch scenario {
+			case "earlier commit":
+				gitIn(t, dir, "commit", "-qam", "unexplained raise")
+			case "amended introduction", "attested tree after reflog expiry":
+				gitIn(t, dir, "commit", "-qa", "--amend", "--no-edit")
+			}
+			if scenario == "attested tree after reflog expiry" {
+				writeFile(t, filepath.Join(dir, ".git", "gate-attestation"), "tree="+tree+"\ndirty=0\n")
+				gitIn(t, dir, "reflog", "expire", "--expire=all", "--all")
+			}
+			gitIn(t, dir, "commit", "-qm", "unrelated follow-up", "--allow-empty")
+			found, err := CheckBaseline(cvfile)
+			if err != nil || len(found) != 1 || !strings.Contains(found[0], `floor "30s" → "5m"`) {
+				t.Fatalf("checks for %s: %q, %v", scenario, found, err)
+			}
+		})
+	}
+}
+
+func TestBaselineGitFailureIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cvfile.baseline.json")
+	gitRepo(t, dir, map[string]string{"cvfile": "!gate:\n    true\n"})
+	if b, err := baselineAt(path, "HEAD"); b != nil || err != nil {
+		t.Fatalf("absent file: %v, %v", b, err)
+	}
+	if _, err := baselineAt(path, "no-such-revision"); err == nil {
+		t.Fatal("a failed Git lookup passed as an absent baseline")
+	}
+	writeFile(t, filepath.Join(dir, ".git", "gate-attestation"), "tree=no-such-tree\ndirty=0\n")
+	if _, err := CheckBaseline(filepath.Join(dir, "cvfile")); err == nil {
+		t.Fatal("the checker accepted an unreadable attested tree")
+	}
+}
+
+func TestBaselineRejectsMachineRewritesAndVolumeChanges(t *testing.T) {
+	old := &Baseline{Rules: map[string]*BaselineRule{
+		"gate": {
+			Best:    &Timing{Time: "15s", Machine: "here", Volume: 100},
+			Typical: &Timing{Time: "30s", Machine: "here", Volume: 100},
+			Volume:  &VolumeSpec{Measure: "test", Command: "echo 100"},
+		},
+	}}
+	for _, tc := range []struct {
+		name   string
+		edit   func(*BaselineRule)
+		change BaselineChange
+	}{
+		{"best machine", func(r *BaselineRule) { r.Best.Machine = "other" }, BaselineChange{Field: "best", From: "15s on here", To: "15s on other"}},
+		{"typical machine and time", func(r *BaselineRule) { r.Typical.Machine, r.Typical.Time = "other", "2h" }, BaselineChange{Field: "typical", From: "30s on here", To: "2h on other"}},
+		{"volume command", func(r *BaselineRule) { r.Volume.Command = "echo 100000" }, BaselineChange{Field: "volume.command", From: "echo 100", To: "echo 100000"}},
+		{"volume measure", func(r *BaselineRule) { r.Volume.Measure = "suite" }, BaselineChange{Field: "volume.measure", From: "test", To: "suite"}},
+		{"typical volume", func(r *BaselineRule) { r.Typical.Volume = 1 }, BaselineChange{Field: "typical.volume", From: "100", To: "1"}},
+		{"best volume", func(r *BaselineRule) { r.Best.Volume = 0 }, BaselineChange{Field: "best.volume", From: "100", To: "0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur, err := ParseBaseline(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := cur.rule("gate")
+			tc.edit(r)
+			if found := loosenings(old, cur); len(found) != 1 || !strings.Contains(found[0], tc.change.Field) {
+				t.Fatalf("undocumented change: %q", found)
+			}
+			change := tc.change
+			change.Reason = "comparable measurements were reviewed"
+			r.Changes = []BaselineChange{change}
+			if found := loosenings(old, cur); len(found) != 0 {
+				t.Fatalf("documented change: %q", found)
+			}
+		})
+	}
+}
+
+func TestBaselineRequiresExactNewChangeAndKeepsTheAuditLog(t *testing.T) {
+	first := BaselineChange{Field: "floor", From: "10s", To: "20s", Reason: "another fixture"}
+	old := &Baseline{Rules: map[string]*BaselineRule{"job": {Floor: "20s", Reason: "fixtures", Changes: []BaselineChange{first}}}}
+	rule := &BaselineRule{Floor: "30s", Reason: "fixtures", Changes: []BaselineChange{first}}
+	cur := &Baseline{Rules: map[string]*BaselineRule{"job": rule}}
+	for _, wrong := range []BaselineChange{
+		{Field: "floor", From: "10s", To: "30s", Reason: "wrong predecessor"},
+		{Field: "floor", From: "20s", To: "60s", Reason: "wrong successor"},
+		first,
+	} {
+		rule.Changes = []BaselineChange{first, wrong}
+		if found := loosenings(old, cur); len(found) != 1 || !strings.Contains(found[0], "without a matching change") {
+			t.Fatalf("accepted mismatched or reused entry %+v: %q", wrong, found)
+		}
+	}
+	exact := BaselineChange{Field: "floor", From: "20s", To: "30s", Reason: "new measurements"}
+	rule.Changes = []BaselineChange{first, exact}
+	if found := loosenings(old, cur); len(found) != 0 {
+		t.Fatalf("rejected exact entry: %q", found)
+	}
+	rule.Changes[0].Reason = "rewritten history"
+	if found := loosenings(old, cur); len(found) == 0 || !strings.Contains(found[0], "kept intact") {
+		t.Fatalf("rewriting the previous log passed: %q", found)
+	}
+}
+
+func TestBaselineRequiresARecordToRemoveAnyRule(t *testing.T) {
+	prior := &BaselineRule{Best: &Timing{Time: "15s", Machine: "here"}}
+	old := &Baseline{Rules: map[string]*BaselineRule{"best-only": prior}}
+	cur := &Baseline{}
+	if found := loosenings(old, cur); len(found) != 1 || !strings.Contains(found[0], "was removed") {
+		t.Fatalf("removed best-only rule: %q", found)
+	}
+	data, err := json.Marshal(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.Changes = []BaselineChange{{Field: "rule:best-only", From: string(data), To: "none", Reason: "rule retired"}}
+	if found := loosenings(old, cur); len(found) != 0 {
+		t.Fatalf("documented removal: %q", found)
+	}
 }
 
 // fakeRun records a finished detached job of `cv rule` in dir, as cv's
@@ -114,18 +250,43 @@ func TestUpdateBaselineTightensFreelyAndLoosensWithAReason(t *testing.T) {
 	}
 
 	runs(5*time.Minute, 5*time.Minute, 5*time.Minute, 5*time.Minute, 5*time.Minute)
-	if out := update(""); !strings.Contains(out, "typical held back: 13s → 5m is slower; give -reason") {
+	if out := update(""); !strings.Contains(out, "typical held back: 13s → 5m needs a reason") {
 		t.Fatalf("a slower typical went in with no reason:\n%s", out)
 	}
 	if b, _ := LoadBaseline(cvfile); b.Rules["test"].Typical.Time != "13s" {
 		t.Fatalf("typical is %s; want it held at 13s", b.Rules["test"].Typical.Time)
 	}
-	if out := update("moved the integration tests in"); !strings.Contains(out, "typical 13s → 5m, logged with your reason") {
+	if out := update("moved the integration tests in"); !strings.Contains(out, "logged with your reason") {
 		t.Fatalf("with a reason:\n%s", out)
 	}
 	b, _ = LoadBaseline(cvfile)
 	if r := b.Rules["test"]; r.Typical.Time != "5m" || len(r.Changes) != 1 || r.Changes[0].Reason != "moved the integration tests in" || r.Changes[0].Field != "typical" {
 		t.Fatalf("baseline after accepting the slower time: %+v, changes %+v", r.Typical, r.Changes)
+	}
+}
+
+func TestDriftUsesBestWhenTypicalIsMissingAndSeesShortRules(t *testing.T) {
+	cfg := defaultImpatienceConfig()
+	timing := &Timing{Time: "15s", Machine: machineClass()}
+	for _, tc := range []struct {
+		ref  string
+		rule BaselineRule
+		time time.Duration
+	}{
+		{"best", BaselineRule{Best: timing}, 90 * time.Second},
+		{"typical", BaselineRule{Typical: timing}, 40 * time.Second},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			var runs []*pastRun
+			for i := 0; i < cfg.TrendRuns; i++ {
+				start := time.Unix(int64(i), 0)
+				runs = append(runs, &pastRun{ended: true, attempts: 1, created: start, finished: start.Add(tc.time)})
+			}
+			d := driftFrom(cfg, &tc.rule, "cvfile.baseline.json", runs, 0)
+			if d == nil || !d.totalUp || d.reference != tc.ref {
+				t.Fatalf("%s baseline missed the slowdown: %+v", tc.ref, d)
+			}
+		})
 	}
 }
 

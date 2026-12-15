@@ -19,14 +19,16 @@ import (
 type floorScope struct {
 	File, Rule, Target string
 	Step               bool
+	Aggregate          bool
 }
 
 type floorRun struct {
-	Floor  Floor         `json:"floor"`
-	Target string        `json:"target"`
-	Step   bool          `json:"step,omitempty"`
-	Actual time.Duration `json:"actual" jsonschema:"elapsed time excluding queue time, in nanoseconds"`
-	Limit  time.Duration `json:"limit" jsonschema:"time above which cv nudges, in nanoseconds"`
+	Floor     Floor         `json:"floor"`
+	Target    string        `json:"target"`
+	Step      bool          `json:"step,omitempty"`
+	Aggregate bool          `json:"aggregate,omitempty"`
+	Actual    time.Duration `json:"actual" jsonschema:"elapsed time excluding queue time, in nanoseconds"`
+	Limit     time.Duration `json:"limit" jsonschema:"time above which cv nudges, in nanoseconds"`
 }
 
 func (w *jobWatch) floorRun(target string, step bool, actual time.Duration, floor *Floor) floorRun {
@@ -34,7 +36,7 @@ func (w *jobWatch) floorRun(target string, step bool, actual time.Duration, floo
 }
 
 func (r floorRun) scope() floorScope {
-	return floorScope{baselineIdentity(r.Floor.File), r.Floor.Rule, r.Target, r.Step}
+	return floorScope{baselineIdentity(r.Floor.File), r.Floor.Rule, r.Target, r.Step, r.Aggregate}
 }
 
 func baselineIdentity(path string) string {
@@ -55,6 +57,9 @@ type gapAnswer struct {
 
 func (s floorScope) answerPath(dir string) string {
 	key := fmt.Sprintf("%s\x00%s\x00%s\x00%t", s.File, s.Rule, s.Target, s.Step)
+	if s.Aggregate {
+		key += "\x00aggregate"
+	}
 	return filepath.Join(dir, "no-cause-"+shortHash(key)+".json")
 }
 
@@ -166,10 +171,13 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 			}
 			b, loaded := baselines[key.File]
 			if !loaded {
-				b, _ = loadBaselineFile(key.File)
+				// A draft acceptance is still open for review. A Git
+				// read error also leaves the case open.
+				b, _ = baselineAt(key.File, "HEAD")
 				baselines[key.File] = b
 			}
-			if !acceptedAfter(b.rule(key.Rule), answer.At) {
+			changes, field := key.acceptances(b)
+			if !acceptedAfter(changes, field, answer.At) {
 				open[key] = activeGap{answeredJob: st.ID, answer: answer}
 			}
 		}
@@ -182,13 +190,25 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 	return open
 }
 
-func acceptedAfter(rule *BaselineRule, answered time.Time) bool {
-	if rule != nil {
-		for _, c := range rule.Changes {
-			if c.Field == acceptedGap {
-				if at, err := time.Parse(time.RFC3339Nano, c.At); err == nil && !at.Before(answered) {
-					return true
-				}
+func (s floorScope) acceptances(b *Baseline) ([]BaselineChange, string) {
+	if s.Aggregate {
+		field := acceptedGap + ":" + s.Rule
+		if b != nil {
+			return b.Changes, field
+		}
+		return nil, field
+	}
+	if r := b.rule(s.Rule); r != nil {
+		return r.Changes, acceptedGap
+	}
+	return nil, acceptedGap
+}
+
+func acceptedAfter(changes []BaselineChange, field string, answered time.Time) bool {
+	for _, c := range changes {
+		if c.Field == field {
+			if at, err := time.Parse(time.RFC3339Nano, c.At); err == nil && !at.Before(answered) {
+				return true
 			}
 		}
 	}
@@ -207,29 +227,48 @@ func AcceptGap(cvfile, rule, reason string) error {
 	if err != nil {
 		return err
 	}
-	r := b.rule(rule)
-	if r == nil {
-		return fmt.Errorf("no baseline rule %q in %s", rule, file)
+	if b == nil {
+		return fmt.Errorf("no baseline at %s", file)
 	}
 	jobs, err := listJobs(false)
 	if err != nil {
 		return err
 	}
-	var runs []floorRun
+	var gaps []activeGap
 	for key, gap := range activeGaps(jobs) {
 		if key.File == file && key.Rule == rule {
-			runs = append(runs, gap.run)
+			gaps = append(gaps, gap)
 		}
 	}
-	if len(runs) == 0 {
+	if len(gaps) == 0 {
 		return fmt.Errorf("rule %q has no gap awaiting attention", rule)
 	}
-	sort.Slice(runs, func(i, j int) bool { return runs[i].Target < runs[j].Target })
+	sort.Slice(gaps, func(i, j int) bool { return gaps[i].run.Target < gaps[j].run.Target })
 	at := time.Now().UTC().Format(time.RFC3339Nano)
-	for _, run := range runs {
-		r.Changes = append(r.Changes, BaselineChange{
-			At: at, Field: acceptedGap, From: run.Floor.Min.String(), To: run.Actual.String(), Reason: reason,
-		})
+	var forRule, aggregate []BaselineChange
+	for _, gap := range gaps {
+		run := gap.run
+		prior, field := run.scope().acceptances(b)
+		if acceptedAfter(prior, field, gap.answer.At) {
+			continue
+		}
+		change := BaselineChange{At: at, Field: field, From: run.Floor.Min.String(), To: run.Actual.String(), Reason: reason}
+		if run.Aggregate {
+			aggregate = append(aggregate, change)
+		} else {
+			forRule = append(forRule, change)
+		}
 	}
+	if len(forRule) > 0 {
+		r := b.rule(rule)
+		if r == nil {
+			return fmt.Errorf("rule %q is missing from %s", rule, file)
+		}
+		r.Changes = append(r.Changes, forRule...)
+	}
+	if len(forRule)+len(aggregate) == 0 {
+		return nil // the current working copy already records this acceptance
+	}
+	b.Changes = append(b.Changes, aggregate...)
 	return writeBaseline(file, b)
 }

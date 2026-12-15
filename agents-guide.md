@@ -595,7 +595,7 @@ measured, what it was measured against, and the usual causes of slowness.
 Stop and find where the time goes before running it again. A nudge never
 stops or slows the job.
 
-If you investigated a single-rule job or inner-step floor nudge and found no cause, run
+If you investigated a job or inner-step floor nudge and found no cause, run
 `cv -no-cause ID -note "what you checked" [TARGET]` using the nudge's job
 ID. Supply the target if the job raised several floor nudges. cv records
 the floor, elapsed time and ratio with your note.
@@ -604,7 +604,9 @@ If a later run of the same work is still over the limit, `cv_jobs` with
 `attention: true` shows the new measurement and your note. A successful
 run within the limit clears it. To dig further, leave it open. To accept
 the measured time, run `cv -baseline -accept-gap RULE -reason "why"`
-against that cvfile. Review and commit the change log entry.
+against that cvfile. Attention clears when you commit the change log
+entry. For a job with several goals, pass the combined rule as shown by
+`cv_jobs` (for example, `-accept-gap "build, lint"`).
 
 A run is measured against a floor, never a forecast: the least the work
 needs, from the data it moves, the CPU work, the states it explores and
@@ -636,18 +638,28 @@ by the rule's targets as written:
 
 `floor` and `reason` are a person's: write them, and commit them. `volume`
 says what one unit of the rule's work is and how to count it; cv runs the
-command when a job of the rule starts. `best` and `typical` are written by
+committed command when a job of the rule starts. A failed measurement
+appears in the job log, `cv -status ID`, and MCP. `best` and `typical` are written by
 `cv -baseline [RULE...]` from this machine's runs of the rule (at least 3
 successful `cv -d` runs). The baseline ratchets: faster times go in
 freely; a slower typical time (more than a quarter over), or one from
 another kind of machine, goes in only with `cv -baseline -reason "why"`,
-which logs the change with its reason. `cv -baseline-check` fails if the
-last commit, or the working copy, loosens a floor or a time without a
-logged reason; put it in the gate. Times are compared only on the kind
-of machine they were measured on.
+which logs the change with its reason. Put `cv -baseline-check` in the
+gate. It checks each pending baseline change against its predecessor,
+including amended commits still in the local reflog, and checks the
+working copy. A clean local gate attestation anchors rewritten history.
+Changes that loosen an expectation require a new log entry with the
+exact field, previous value, new value, and reason. This applies to
+machine changes, changes to volume counters, and decreases in recorded
+volume. Earlier log entries stay intact. To retire a rule, put its
+`rule:NAME` entry in the baseline's top-level `changes` array. The
+checker prints the values to log.
 
 cv tracks both time per unit of work and total time against the
-committed typical. Time per unit catches code that got slower. Total time
+committed typical for the current kind of machine, falling back to its
+best timing if no comparable typical exists. For short rules the drift
+margin is capped at half the reference time, so a 15 s rule growing to
+40 s is visible. Time per unit catches code that got slower. Total time
 catches the cost to progress, and more units do not excuse more time:
 when the total rises with the volume and time per unit is flat, the nudge
 says the rise needs its own reason, and when the volume has doubled it
@@ -659,7 +671,8 @@ Adopting it: run the rule as `cv -d RULE` a few times; write
 run `cv -baseline` and review what it adds; add `cv -baseline-check` to
 the gate; commit. cv's own repository does exactly this.
 
-cv reports the waste ratio, the run's time over its floor. A step that
+cv reports the waste ratio, the run's time over its floor, with queue time
+excluded. A step that
 reliably runs at 40× its floor is nudged, however predictable it is. Each
 nudge also says how many cores the run kept busy (CPU time of the job and
 every process below it, over its time), with the machine's load: a long
@@ -701,7 +714,7 @@ history trends are read from.
 | floorhigh | An earlier run of the command finished below its floor: a floor a run beats is not a floor. |
 | review | The floor has stood for 20 runs or 7 days without a measurement proving it. |
 | trend | The last 5 successful runs take at least 3× the first 5, and a minute more. Told again only if it triples again. |
-| baseline | The last 5 successful runs take 1.5× the committed typical time, in total or per unit of work, and 30 s more. |
+| baseline | The last 5 successful runs take 1.5× the committed typical time (or best when typical is unavailable), in total or per unit of work. The total-time margin is capped at half the reference time. |
 | loop | The third run within 3 hours of one command in one directory, whichever threads ran them, when a run costs more than a fix-and-check turn should (10 minutes). Each thread is told once per burst of repeats. |
 
 A thread in a turn gets a message only when the turn ends, so a `cv -wait`

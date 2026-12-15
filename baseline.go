@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -48,7 +49,8 @@ const BaselineSuffix = ".baseline.json"
 
 // Baseline is a <cvfile>.baseline.json.
 type Baseline struct {
-	Rules map[string]*BaselineRule `json:"rules"`
+	Rules   map[string]*BaselineRule `json:"rules"`
+	Changes []BaselineChange         `json:"changes,omitempty"`
 }
 
 // BaselineRule is one rule's committed expectations.
@@ -119,6 +121,12 @@ func ParseBaseline(data []byte) (*Baseline, error) {
 	if err := dec.Decode(&b); err != nil {
 		return nil, err
 	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return nil, errors.New("expected one baseline JSON object")
+	}
+	if err := validateChanges(b.Changes); err != nil {
+		return nil, err
+	}
 	for name, r := range b.Rules {
 		if r == nil {
 			return nil, fmt.Errorf("rule %q: empty", name)
@@ -132,20 +140,27 @@ func ParseBaseline(data []byte) (*Baseline, error) {
 			}
 		}
 		for _, t := range []*Timing{r.Best, r.Typical} {
-			if t != nil && t.duration() <= 0 {
-				return nil, fmt.Errorf("rule %q: time %q is not a duration", name, t.Time)
+			if t != nil && (t.duration() <= 0 || t.Volume < 0 || t.Runs < 0) {
+				return nil, fmt.Errorf("rule %q: time must be positive and volume and runs nonnegative", name)
 			}
 		}
 		if v := r.Volume; v != nil && (v.Measure == "" || v.Command == "") {
 			return nil, fmt.Errorf("rule %q: volume needs a measure and a command", name)
 		}
-		for i, c := range r.Changes {
-			if strings.TrimSpace(c.Reason) == "" {
-				return nil, fmt.Errorf("rule %q: change %d (%s %s → %s) has no reason", name, i+1, c.Field, c.From, c.To)
-			}
+		if err := validateChanges(r.Changes); err != nil {
+			return nil, fmt.Errorf("rule %q: %w", name, err)
 		}
 	}
 	return &b, nil
+}
+
+func validateChanges(changes []BaselineChange) error {
+	for i, c := range changes {
+		if strings.TrimSpace(c.Reason) == "" {
+			return fmt.Errorf("change %d (%s %s → %s) has no reason", i+1, c.Field, c.From, c.To)
+		}
+	}
+	return nil
 }
 
 // LoadBaseline reads the baseline beside cvfile, or nil when there is
@@ -169,13 +184,43 @@ func loadBaselineFile(path string) (*Baseline, error) {
 	return b, nil
 }
 
-// baselineAt reads path as committed at rev, or nil when it is not there.
+// baselineAt reads the baseline from a commit or tree. A successful tree
+// lookup with no entry is the only way to report a missing baseline.
 func baselineAt(path, rev string) (*Baseline, error) {
-	out, err := exec.Command("git", "-C", filepath.Dir(path), "show", rev+":./"+filepath.Base(path)).Output()
+	entry, err := baselineGit(path, "ls-tree", "--format=%(objecttype) %(objectname)", rev, "--", filepath.Base(path))
 	if err != nil {
+		return nil, err
+	}
+	if entry == "" {
 		return nil, nil
 	}
-	return ParseBaseline(out)
+	kind, object, _ := strings.Cut(entry, " ")
+	if kind != "blob" {
+		return nil, fmt.Errorf("%s at %s is a %s, want a baseline file", filepath.Base(path), rev, kind)
+	}
+	out, err := baselineGit(path, "cat-file", "blob", object)
+	if err != nil {
+		return nil, err
+	}
+	return ParseBaseline([]byte(out))
+}
+
+func baselineGit(path string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", filepath.Dir(path), "--literal-pathspecs"}, args...)...)
+	out, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// CommittedBaseline returns the baseline cv measures against at HEAD.
+func CommittedBaseline(cvfile string) (*Baseline, error) {
+	return baselineAt(absPath(cvfile+BaselineSuffix), "HEAD")
 }
 
 // floors puts the baseline's floors on the graph's rules, by the rule's
@@ -195,10 +240,24 @@ func (b *Baseline) floors(file string) map[string]*Floor {
 	return out
 }
 
-// ApplyBaseline gives the graph's rules the floors in b, whose file is
-// path.
-func (g *Graph) ApplyBaseline(b *Baseline, path string) {
-	floors := b.floors(absPath(path))
+// ApplyBaseline puts the floors on the graph once, from both snapshots.
+// A floor starts in a commit. A working copy can tighten it immediately.
+func (g *Graph) ApplyBaseline(working, committed *Baseline, path string) {
+	path = absPath(path)
+	floors := committed.floors(path)
+	draft := working.floors(path)
+	for rule, floor := range floors {
+		next := draft[rule]
+		switch {
+		case next == nil:
+			floor.Note = "the working baseline omits it, so the committed floor applies"
+		case next.Min > floor.Min:
+			floor.Note = fmt.Sprintf("the working baseline raises it to %s, which counts once committed", FormatDuration(next.Min))
+		case next.Min < floor.Min:
+			next.Note = fmt.Sprintf("lowered from %s at HEAD", FormatDuration(floor.Min))
+			floors[rule] = next
+		}
+	}
 	for i := range g.rules {
 		g.rules[i].floor = floors[g.rules[i].key]
 	}
@@ -214,9 +273,8 @@ func (b *Baseline) rule(name string) *BaselineRule {
 	return b.Rules[name]
 }
 
-// loosenings lists what changed from old to new without a logged reason:
-// a floor raised or removed, or a best or typical time made slower on the
-// same machine.
+// loosenings checks every old expectation and requires a matching new
+// entry for each relaxation. Prior entries are an append-only audit log.
 func loosenings(old, cur *Baseline) []string {
 	var out []string
 	if old == nil {
@@ -227,48 +285,98 @@ func loosenings(old, cur *Baseline) []string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	top := newChanges(old.Changes, cur.Changes, "baseline", &out)
 	for _, name := range names {
 		o, n := old.Rules[name], cur.rule(name)
-		logged := func(field string) bool {
-			if n == nil {
-				return false
-			}
-			for _, c := range n.Changes[min(len(o.Changes), len(n.Changes)):] {
-				if c.Field == field {
-					return true
-				}
-			}
-			return false
-		}
+		label := fmt.Sprintf("rule %q", name)
 		if n == nil {
-			if o.Floor != "" || o.Typical != nil {
-				out = append(out, fmt.Sprintf("rule %q was removed", name))
+			prior, _ := json.Marshal(o)
+			if !hasChange(top, BaselineChange{Field: "rule:" + name, From: string(prior), To: "none"}) {
+				out = append(out, fmt.Sprintf("%s was removed. Log %q from %q to %q in the baseline changes", label, "rule:"+name, string(prior), "none"))
 			}
 			continue
 		}
-		if o.Floor != "" {
-			od, _ := time.ParseDuration(o.Floor)
-			nd, _ := time.ParseDuration(n.Floor)
-			if (n.Floor == "" || nd > od) && !logged("floor") {
-				out = append(out, fmt.Sprintf("rule %q: floor %s → %s with no change logged for it", name, o.Floor, orNone(n.Floor)))
+		entries := newChanges(o.Changes, n.Changes, label, &out)
+		var changes []BaselineChange
+		od, _ := time.ParseDuration(o.Floor)
+		nd, _ := time.ParseDuration(n.Floor)
+		if od > 0 && (nd == 0 || nd > od) {
+			changes = append(changes, BaselineChange{Field: "floor", From: o.Floor, To: orNone(n.Floor)})
+		}
+		if o.Reason != "" && n.Reason == "" {
+			changes = append(changes, BaselineChange{Field: "reason", From: o.Reason, To: "none"})
+		}
+		if o.Volume != nil {
+			next := VolumeSpec{}
+			if n.Volume != nil {
+				next = *n.Volume
+			}
+			if o.Volume.Measure != next.Measure {
+				changes = append(changes, BaselineChange{Field: "volume.measure", From: o.Volume.Measure, To: next.Measure})
+			}
+			if o.Volume.Command != next.Command {
+				changes = append(changes, BaselineChange{Field: "volume.command", From: o.Volume.Command, To: next.Command})
 			}
 		}
-		for _, f := range []struct {
-			field  string
-			ot, nt *Timing
-		}{{"best", o.Best, n.Best}, {"typical", o.Typical, n.Typical}} {
-			if f.ot == nil {
-				continue
-			}
-			slower := f.nt == nil || (f.nt.Machine == f.ot.Machine && f.nt.duration() > f.ot.duration())
-			if slower && !logged(f.field) {
-				nt := "none"
-				if f.nt != nil {
-					nt = f.nt.Time
-				}
-				out = append(out, fmt.Sprintf("rule %q: %s time %s → %s with no change logged for it", name, f.field, f.ot.Time, nt))
+		changes = append(changes, timingLoosenings("best", o.Best, n.Best)...)
+		changes = append(changes, timingLoosenings("typical", o.Typical, n.Typical)...)
+		for _, change := range changes {
+			if !hasChange(entries, change) {
+				out = append(out, fmt.Sprintf("%s: %s %q → %q without a matching change", label, change.Field, change.From, change.To))
 			}
 		}
+	}
+	return out
+}
+
+func newChanges(old, cur []BaselineChange, label string, problems *[]string) []BaselineChange {
+	if len(cur) < len(old) || !slices.Equal(old, cur[:len(old)]) {
+		*problems = append(*problems, label+": previous change log entries must be kept intact")
+		return nil
+	}
+	return cur[len(old):]
+}
+
+func hasChange(entries []BaselineChange, want BaselineChange) bool {
+	return slices.ContainsFunc(entries, func(c BaselineChange) bool {
+		return c.Field == want.Field && c.From == want.From && c.To == want.To && strings.TrimSpace(c.Reason) != ""
+	})
+}
+
+func timingValue(t *Timing) string {
+	if t == nil {
+		return "none"
+	}
+	if t.Machine == "" {
+		return t.Time
+	}
+	return t.Time + " on " + t.Machine
+}
+
+func timingLoosenings(field string, old, cur *Timing) []BaselineChange {
+	if old == nil {
+		return nil
+	}
+	if cur == nil {
+		// Removing the entire timing also removes the observation and its provenance.
+		data, _ := json.Marshal(old)
+		return []BaselineChange{{Field: field, From: string(data), To: "none"}}
+	}
+	var out []BaselineChange
+	if cur.Machine != old.Machine || cur.duration() > old.duration() {
+		out = append(out, BaselineChange{Field: field, From: timingValue(old), To: timingValue(cur)})
+	}
+	if cur.Volume < old.Volume {
+		out = append(out, BaselineChange{Field: field + ".volume", From: strconv.FormatInt(old.Volume, 10), To: strconv.FormatInt(cur.Volume, 10)})
+	}
+	if cur.Runs < old.Runs {
+		out = append(out, BaselineChange{Field: field + ".runs", From: strconv.Itoa(old.Runs), To: strconv.Itoa(cur.Runs)})
+	}
+	if old.Commit != "" && cur.Commit == "" {
+		out = append(out, BaselineChange{Field: field + ".commit", From: old.Commit, To: "none"})
+	}
+	if old.At != "" && cur.At == "" {
+		out = append(out, BaselineChange{Field: field + ".at", From: old.At, To: "none"})
 	}
 	return out
 }
@@ -278,34 +386,6 @@ func orNone(s string) string {
 		return "none"
 	}
 	return s
-}
-
-// CheckBaseline checks that the baseline beside cvfile ratchets: against
-// its parent, the last commit loosens nothing without a logged reason,
-// and neither does the working copy against the last commit. It returns
-// what it found, one line each.
-func CheckBaseline(cvfile string) ([]string, error) {
-	path := absPath(cvfile + BaselineSuffix)
-	cur, err := LoadBaseline(cvfile)
-	if err != nil {
-		return nil, err
-	}
-	head, err := baselineAt(path, "HEAD")
-	if err != nil {
-		return nil, fmt.Errorf("%s at HEAD: %w", filepath.Base(path), err)
-	}
-	parent, err := baselineAt(path, "HEAD~1")
-	if err != nil {
-		return nil, fmt.Errorf("%s at HEAD~1: %w", filepath.Base(path), err)
-	}
-	var found []string
-	for _, l := range loosenings(parent, orEmpty(head)) {
-		found = append(found, "last commit: "+l)
-	}
-	for _, l := range loosenings(head, orEmpty(cur)) {
-		found = append(found, "working copy: "+l)
-	}
-	return found, nil
 }
 
 func orEmpty(b *Baseline) *Baseline {
@@ -418,7 +498,7 @@ func UpdateBaseline(args *BaselineUpdateArgs) error {
 		var volume int64
 		if r.Volume != nil {
 			if volume, err = countVolume(dir, r.Volume.Command); err != nil {
-				say("%s: %v", name, err)
+				return fmt.Errorf("rule %q: %w", name, err)
 			}
 		}
 		// The typical time is of the newest runs, at the volume they
@@ -444,38 +524,37 @@ func UpdateBaseline(args *BaselineUpdateArgs) error {
 			best.Volume = fastest.record.Volume
 		}
 
-		loosen := func(field string, old, cur *Timing) bool {
-			if args.Reason == "" {
-				say("%s: %s held back: %s → %s is slower; give -reason to accept it, and it is logged", name, field, old.Time, cur.Time)
-				return false
+		recordTiming := func(field string, old, cur *Timing) bool {
+			for _, change := range timingLoosenings(field, old, cur) {
+				if strings.TrimSpace(args.Reason) == "" {
+					say("%s: %s held back: %s → %s needs a reason for %s. Give -reason to log it", name, field, old.Time, cur.Time, change.Field)
+					return false
+				}
+				change.At, change.Reason = today, args.Reason
+				r.Changes = append(r.Changes, change)
+				say("%s: %s %s → %s, logged with your reason", name, change.Field, change.From, change.To)
 			}
-			r.Changes = append(r.Changes, BaselineChange{At: today, Field: field, From: old.Time + " on " + old.Machine, To: cur.Time + " on " + cur.Machine, Reason: args.Reason})
-			say("%s: %s %s → %s, logged with your reason", name, field, old.Time, cur.Time)
 			return true
 		}
 		switch old := r.Best; {
 		case old == nil:
 			r.Best, changed = best, true
 			say("%s: best %s (job %s)", name, best.Time, fastest.id)
-		case old.Machine != machine:
-			if loosen("best", old, best) {
+		case old.Machine != machine || best.duration() < old.duration():
+			if recordTiming("best", old, best) {
 				r.Best, changed = best, true
+				say("%s: best %s → %s (job %s)", name, old.Time, best.Time, fastest.id)
 			}
-		case best.duration() < old.duration():
-			say("%s: best %s → %s (job %s)", name, old.Time, best.Time, fastest.id)
-			r.Best, changed = best, true
 		}
 		switch old := r.Typical; {
 		case old == nil:
 			r.Typical, changed = typical, true
 			say("%s: typical %s over %d runs", name, typical.Time, typical.Runs)
-		case old.Machine != machine || float64(typical.duration()) > typicalSlack*float64(old.duration()):
-			if loosen("typical", old, typical) {
+		case old.Machine != machine || typical.duration() < old.duration() || float64(typical.duration()) > typicalSlack*float64(old.duration()):
+			if recordTiming("typical", old, typical) {
 				r.Typical, changed = typical, true
+				say("%s: typical %s → %s", name, old.Time, typical.Time)
 			}
-		case typical.duration() < old.duration():
-			say("%s: typical %s → %s", name, old.Time, typical.Time)
-			r.Typical, changed = typical, true
 		}
 		if r.Floor == "" {
 			say("%s: no floor: add \"floor\" and \"reason\" for the least the work needs across the cores", name)
@@ -512,6 +591,7 @@ type baselineDrift struct {
 	ratio            float64 // recent total over the baseline's
 	unitRatio        float64
 	measure, file    string
+	reference        string
 	basePU, recentPU time.Duration
 }
 
@@ -525,7 +605,14 @@ func (d *baselineDrift) level(cfg impatienceConfig) int {
 // code that got slower; total time catches the cost to progress, which
 // more units of work do not excuse.
 func driftFrom(cfg impatienceConfig, r *BaselineRule, file string, runs []*pastRun, current int64) *baselineDrift {
-	if r == nil || r.Typical == nil || r.Typical.Machine != machineClass() {
+	if r == nil {
+		return nil
+	}
+	baseTiming, reference := r.Typical, "typical"
+	if baseTiming == nil || baseTiming.Machine != machineClass() {
+		baseTiming, reference = r.Best, "best"
+	}
+	if baseTiming == nil || baseTiming.Machine != machineClass() {
 		return nil
 	}
 	var took []time.Duration
@@ -545,7 +632,7 @@ func driftFrom(cfg impatienceConfig, r *BaselineRule, file string, runs []*pastR
 	if len(took) < cfg.MinHistory {
 		return nil
 	}
-	d := &baselineDrift{base: r.Typical, best: r.Best, recent: medianDuration(took), runs: len(took), file: filepath.Base(file)}
+	d := &baselineDrift{base: baseTiming, best: r.Best, reference: reference, recent: medianDuration(took), runs: len(took), file: filepath.Base(file)}
 	switch {
 	case len(volumes) > 0:
 		d.volume = int64(medianDuration(volumes))
@@ -555,14 +642,15 @@ func driftFrom(cfg impatienceConfig, r *BaselineRule, file string, runs []*pastR
 	if r.Volume != nil {
 		d.measure = r.Volume.Measure
 	}
-	base := r.Typical.duration()
+	base := baseTiming.duration()
 	d.ratio = float64(d.recent) / float64(base)
-	d.totalUp = d.ratio >= cfg.DriftRatio && d.recent-base >= cfg.DriftMargin
-	if d.basePU = r.Typical.perUnit(); d.basePU > 0 && d.volume > 0 {
+	// A fixed margin can dwarf a short rule or a small unit of work.
+	d.totalUp = d.ratio >= cfg.DriftRatio && d.recent-base >= min(cfg.DriftMargin, base/2)
+	if d.basePU = baseTiming.perUnit(); d.basePU > 0 && d.volume > 0 {
 		d.recentPU = d.recent / time.Duration(d.volume)
 		d.unitRatio = float64(d.recentPU) / float64(d.basePU)
-		d.unitUp = d.unitRatio >= cfg.DriftRatio && d.recent-base >= cfg.DriftMargin
-		d.volumeUp = float64(d.volume) >= cfg.VolumeGrowth*float64(r.Typical.Volume)
+		d.unitUp = d.unitRatio >= cfg.DriftRatio
+		d.volumeUp = float64(d.volume) >= cfg.VolumeGrowth*float64(baseTiming.Volume)
 	}
 	if !d.totalUp && !d.unitUp {
 		return nil
@@ -579,15 +667,15 @@ func perUnitText(d time.Duration) string {
 
 func (w *jobWatch) baselineText(d *baselineDrift) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "cv: job %s (%s): its last %d runs took ~%s, %s its committed baseline in %s (typical %s",
-		w.id, w.what(), d.runs, FormatDuration(d.recent), times(d.ratio), d.file, d.base.Time)
+	fmt.Fprintf(&b, "cv: job %s (%s): its last %d runs took ~%s, %s its committed baseline in %s (%s %s",
+		w.id, w.what(), d.runs, FormatDuration(d.recent), times(d.ratio), d.file, d.reference, d.base.Time)
 	if d.base.Commit != "" {
 		fmt.Fprintf(&b, " at %s", d.base.Commit)
 	}
 	if d.base.At != "" {
 		fmt.Fprintf(&b, " on %s", d.base.At)
 	}
-	if d.best != nil {
+	if d.best != nil && d.best != d.base {
 		fmt.Fprintf(&b, "; best %s", d.best.Time)
 	}
 	b.WriteString(").")
@@ -595,7 +683,9 @@ func (w *jobWatch) baselineText(d *baselineDrift) string {
 	switch {
 	case d.unitUp:
 		fmt.Fprintf(&b, " Time per unit of work rose from %s to %s per %s, %s: the work itself got slower.", perUnitText(d.basePU), perUnitText(d.recentPU), unit, times(d.unitRatio))
-	case d.basePU > 0:
+	case d.basePU > 0 && d.volume == 0:
+		fmt.Fprintf(&b, " Time per %s is unavailable because measured volume is missing.", unit)
+	case d.basePU > 0 && d.volume > d.base.Volume:
 		fmt.Fprintf(&b, " Time per %s is flat (%s to %s), but the volume grew from %d to %d. More %ss do not excuse more time: the rise needs its own reason.",
 			unit, perUnitText(d.basePU), perUnitText(d.recentPU), d.base.Volume, d.volume, unit)
 	}

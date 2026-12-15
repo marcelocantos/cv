@@ -87,21 +87,23 @@ type mcpJob struct {
 	T3Thread       *mcpT3Thread `json:"t3_thread,omitempty" jsonschema:"the T3 Code thread that started the job"`
 	// What the job is measured against, and what cv told its thread when
 	// it took far longer (impatience.go). Set once the job has run a minute.
-	Floor      *Floor     `json:"floor,omitempty" jsonschema:"the least the job's work needs, committed in its cvfile with the reason"`
-	NoFloor    string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
-	WasteRatio float64    `json:"waste_ratio,omitempty" jsonschema:"an ended job's time over its floor"`
-	Proven     string     `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
-	Commit     string     `json:"commit,omitempty" jsonschema:"the git commit the job's directory was at when it started"`
-	Use        *RunUse    `json:"use,omitempty" jsonschema:"CPU used against the machine's cores, recorded when the job ended"`
-	Usual      *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
-	Nudges     []JobNudge `json:"nudges,omitempty" jsonschema:"nudges cv sent the job's thread: far over its floor, no floor, slower than usual, a floor runs beat, or a slow inner loop"`
-	Gaps       []mcpGap   `json:"gaps,omitempty" jsonschema:"recurring floor gaps awaiting a decision"`
+	Floor       *Floor     `json:"floor,omitempty" jsonschema:"the least the job's work needs, committed in its cvfile with the reason"`
+	NoFloor     string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
+	WasteRatio  float64    `json:"waste_ratio,omitempty" jsonschema:"an ended job's time over its floor"`
+	Proven      string     `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
+	Commit      string     `json:"commit,omitempty" jsonschema:"the git commit the job's directory was at when it started"`
+	Use         *RunUse    `json:"use,omitempty" jsonschema:"CPU used against the machine's cores, recorded when the job ended"`
+	Usual       *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
+	Nudges      []JobNudge `json:"nudges,omitempty" jsonschema:"nudges cv sent the job's thread: far over its floor, no floor, slower than usual, a floor runs beat, or a slow inner loop"`
+	Gaps        []mcpGap   `json:"gaps,omitempty" jsonschema:"recurring floor gaps awaiting a decision"`
+	VolumeError string     `json:"volume_error,omitempty" jsonschema:"why the job could not measure its work volume"`
 }
 
 type mcpGap struct {
 	Rule        string  `json:"rule"`
 	Target      string  `json:"target"`
 	Step        bool    `json:"step,omitempty"`
+	Aggregate   bool    `json:"aggregate,omitempty"`
 	Baseline    string  `json:"baseline"`
 	Floor       string  `json:"floor"`
 	Actual      string  `json:"actual"`
@@ -114,7 +116,7 @@ func mcpGaps(jobs []*JobStatus) map[string][]mcpGap {
 	out := map[string][]mcpGap{}
 	for key, gap := range activeGaps(jobs) {
 		out[gap.job] = append(out[gap.job], mcpGap{
-			Rule: key.Rule, Target: key.Target, Step: key.Step, Baseline: key.File,
+			Rule: key.Rule, Target: key.Target, Step: key.Step, Aggregate: key.Aggregate, Baseline: key.File,
 			Floor: FormatDuration(gap.run.Floor.Min), Actual: FormatDuration(gap.run.Actual),
 			Ratio: gap.run.ratio(), Note: gap.answer.Note, AnsweredJob: gap.answeredJob,
 		})
@@ -527,6 +529,7 @@ func toMCPJob(st *JobStatus, recoveredBy string) mcpJob {
 	if ji := st.Impatience; ji != nil {
 		j.Floor, j.NoFloor, j.Usual, j.Nudges, j.Proven, j.Use = ji.Floor, ji.NoFloor, ji.Usual, ji.Nudges, ji.Proven, ji.Use
 		j.Commit = ji.Commit
+		j.VolumeError = ji.VolumeError
 		j.WasteRatio = JobWasteRatio(st)
 	}
 	if id := jobThread(st); id != "" {

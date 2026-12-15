@@ -35,7 +35,7 @@ func TestABaselineIsCheckedWhenRead(t *testing.T) {
 	}
 }
 
-func buildTestGraph(t *testing.T, path string) *Graph {
+func buildTestGraph(t *testing.T, path string, useHEAD bool) *Graph {
 	t.Helper()
 	src, err := os.ReadFile(path)
 	if err != nil {
@@ -53,7 +53,14 @@ func buildTestGraph(t *testing.T, path string) *Graph {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.ApplyBaseline(b, path+BaselineSuffix)
+	head := b
+	if useHEAD {
+		head, err = CommittedBaseline(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.ApplyBaseline(b, head, path+BaselineSuffix)
 	return g
 }
 
@@ -80,7 +87,7 @@ func TestTheBaselineGivesRulesTheirFloors(t *testing.T) {
 	path := filepath.Join(dir, "cvfile")
 	writeFile(t, path, "!gate [pool: lab]: build\n    run-gate\n\nbuild/{name}.o: src/{name}.c\n    cc\n")
 	writeFile(t, path+BaselineSuffix, `{"rules": {"gate": {"floor": "6m", "reason": "TLC [liveness]: 240k states"}, "build/{name}.o": {"floor": "2s", "reason": "one small file"}}}`)
-	g := buildTestGraph(t, path)
+	g := buildTestGraph(t, path, false)
 	gate := floorOf(t, g, "gate")
 	if gate == nil || gate.Min != 6*time.Minute || gate.Reason != "TLC [liveness]: 240k states" || gate.Rule != "gate" || gate.File != path+BaselineSuffix {
 		t.Fatalf("gate floor %+v", gate)
@@ -119,25 +126,24 @@ func TestAFloorRisesOnlyByCommit(t *testing.T) {
 		"cvfile.baseline.json": `{"rules": {"gate": {"floor": "30s", "reason": "replays 3 fixtures"}, "lint": {"floor": "5s", "reason": "one pass over 40 files"}}}`,
 	})
 	writeFile(t, path+BaselineSuffix, `{"rules": {"gate": {"floor": "40m", "reason": "it always takes this long"}, "lint": {"floor": "2s", "reason": "one pass over 40 files, cached"}, "new": {"floor": "1h", "reason": "brand new"}}}`)
-	g := buildTestGraph(t, path)
-	var c committedFloors
+	g := buildTestGraph(t, path, true)
 
-	gate, why := c.effective(floorOf(t, g, "gate"))
+	gate := floorOf(t, g, "gate")
 	if gate == nil || gate.Min != 30*time.Second || gate.Reason != "replays 3 fixtures" || !strings.Contains(gate.Note, "raises it to 40m, which counts once committed") {
-		t.Fatalf("raised floor: %+v (%s); want the committed 30s, saying the raise does not count yet", gate, why)
+		t.Fatalf("raised floor: %+v; want the committed 30s, saying the raise does not count yet", gate)
 	}
-	if lint, _ := c.effective(floorOf(t, g, "lint")); lint == nil || lint.Min != 2*time.Second || !strings.Contains(lint.Note, "lowered from 5s") {
+	if lint := floorOf(t, g, "lint"); lint == nil || lint.Min != 2*time.Second || !strings.Contains(lint.Note, "lowered from 5s") {
 		t.Fatalf("lowered floor: %+v; want 2s at once", lint)
 	}
-	if f, why := c.effective(floorOf(t, g, "new")); f != nil || !strings.Contains(why, "not committed") {
-		t.Fatalf("uncommitted floor: %+v (%s); want none, saying it is not committed", f, why)
+	if f := floorOf(t, g, "new"); f != nil {
+		t.Fatalf("uncommitted floor: %+v; want none", f)
 	}
 
 	other := filepath.Join(dir, "other.cvfile")
 	writeFile(t, other, "!x:\n    x\n")
 	writeFile(t, other+BaselineSuffix, `{"rules": {"x": {"floor": "1h", "reason": "mine"}}}`)
-	if f, why := c.effective(floorOf(t, buildTestGraph(t, other), "x")); f != nil || !strings.Contains(why, "not in git at HEAD") {
-		t.Fatalf("untracked baseline: %+v (%s); want no floor", f, why)
+	if f := floorOf(t, buildTestGraph(t, other, true), "x"); f != nil {
+		t.Fatalf("untracked baseline: %+v; want no floor", f)
 	}
 }
 
