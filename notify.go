@@ -407,7 +407,12 @@ func sendT3Notice(cliPath, threadID string, payload *JobNoticePayload) (permanen
 	if cliPath == "" || threadID == "" {
 		return true, fmt.Errorf("missing t3 cli path or thread id")
 	}
-	msg := formatT3Message(payload)
+	return sendT3Text(cliPath, threadID, formatT3Message(payload))
+}
+
+// sendT3Text sends one message to a T3 thread with `t3 thread send`. A busy
+// thread gets it as its next turn.
+func sendT3Text(cliPath, threadID, msg string) (permanent bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), notifyT3Timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cliPath, "thread", "send", threadID, msg)

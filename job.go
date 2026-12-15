@@ -89,6 +89,8 @@ type JobStatus struct {
 	Finished time.Time       `json:"finished,omitempty"` // zero unless the job wrote a result
 	Leases   []LeaseSnapshot `json:"leases,omitempty"`   // active user-pool leases held/waited by this job
 	Note     string          `json:"note,omitempty"`     // something cv did to the job that its exit code does not say
+	// Impatience is the job's expectation and the nudges it sent.
+	Impatience *JobImpatience `json:"impatience,omitempty"`
 }
 
 var currentJobID string
@@ -473,6 +475,10 @@ func EnterJob() (finish func(exitCode int)) {
 		}
 	}
 
+	// The job watches how long it takes, and says so when that is longer
+	// than it should be (impatience.go).
+	stopWatch := startJobWatch(jobID, dir)
+
 	// Serialize shutdown between SIGTERM and normal return so SIGTERM never
 	// calls os.Exit mid-webhook-delivery while holding a 30 s delivery claim.
 	var finishMu sync.Mutex
@@ -496,6 +502,7 @@ func EnterJob() (finish func(exitCode int)) {
 	}()
 
 	return func(exitCode int) {
+		stopWatch()
 		signal.Stop(sigCh)
 		close(doneCh)
 		finishMu.Lock()
@@ -571,6 +578,7 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	st.Impatience = readJobImpatience(dir)
 	var res jobResult
 	switch {
 	case running:

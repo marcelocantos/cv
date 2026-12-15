@@ -51,6 +51,7 @@ type resolvedRule struct {
 	gate             string        // [gate: "<prompt>"] — the owner answers before the recipe runs
 	until            string        // [until: <check>] — passes the gate when it succeeds
 	gateTimeout      time.Duration // [gate-timeout: …] — an unresolved gate stops after this
+	expect           *Expectation  // [expect: <duration> "<reason>"] — how long the recipe should take
 	stem             string        // first capture value from pattern match
 }
 
@@ -114,6 +115,7 @@ type patternRule struct {
 	gate                    string
 	until                   string
 	gateTimeout             time.Duration
+	expect                  *Expectation
 }
 
 // BuildGraph constructs a dependency graph from a parsed file.
@@ -358,6 +360,16 @@ func (g *Graph) addRule(r Rule) error {
 		}
 	}
 
+	var expect *Expectation
+	if r.Expect != "" {
+		e, err := ParseExpectation(r.Expect)
+		if err != nil {
+			return fmt.Errorf("line %d: [expect: %s]: %w", r.Line, r.Expect, err)
+		}
+		e.Source = fmt.Sprintf("declared by [expect:] on %s", strings.Join(r.Targets, " "))
+		expect = e
+	}
+
 	// Check if any target is a pattern
 	isPattern := false
 	for _, t := range expandedTargets {
@@ -383,6 +395,7 @@ func (g *Graph) addRule(r Rule) error {
 			gate:        r.Gate,
 			until:       r.Until,
 			gateTimeout: gateTimeout,
+			expect:      expect,
 		}
 		for _, t := range expandedTargets {
 			p, _, err := ParsePattern(t)
@@ -429,6 +442,7 @@ func (g *Graph) addRule(r Rule) error {
 			gate:             r.Gate,
 			until:            r.Until,
 			gateTimeout:      gateTimeout,
+			expect:           expect,
 		})
 	}
 
@@ -678,6 +692,7 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				merged.gate = pr.gate
 				merged.until = pr.until
 				merged.gateTimeout = pr.gateTimeout
+				merged.expect = pr.expect
 				for k, v := range captures {
 					merged.gate = strings.ReplaceAll(merged.gate, "{"+k+"}", v)
 					merged.until = strings.ReplaceAll(merged.until, "{"+k+"}", v)

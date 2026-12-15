@@ -83,8 +83,13 @@ type mcpJob struct {
 	// A failed, interrupted or cancelled job whose command a later job
 	// ran in the same directory to success.
 	RecoveredBy    string       `json:"recovered_by,omitempty" jsonschema:"id of a later job that ran the same command in the same directory and succeeded"`
-	NeedsAttention bool         `json:"needs_attention" jsonschema:"failed or interrupted, and not recovered by a later job"`
+	NeedsAttention bool         `json:"needs_attention" jsonschema:"failed or interrupted and not recovered by a later job, or running with a nudge that reached no thread"`
 	T3Thread       *mcpT3Thread `json:"t3_thread,omitempty" jsonschema:"the T3 Code thread that started the job"`
+	// What the job should take, and what cv told its thread when it took
+	// longer (impatience.go).
+	Expectation   *Expectation `json:"expectation,omitempty" jsonschema:"how long the job should take and where that comes from (declared with its reason, or learned from earlier runs); set once the job has run a minute"`
+	NoExpectation string       `json:"no_expectation,omitempty" jsonschema:"why the job has no expectation"`
+	Nudges        []JobNudge   `json:"nudges,omitempty" jsonschema:"nudges cv sent the job's thread because the job took longer than it should, or was run as a slow inner loop"`
 }
 
 type mcpPoolLease struct {
@@ -117,7 +122,7 @@ type mcpLog struct {
 }
 
 type jobsInput struct {
-	Attention bool              `json:"attention,omitempty" jsonschema:"only jobs that need attention: failed or interrupted, and not since recovered by a later job that ran the same command in the same directory to success"`
+	Attention bool              `json:"attention,omitempty" jsonschema:"only jobs that need attention: failed or interrupted, and not since recovered by a later job that ran the same command in the same directory to success; or running with a nudge (took longer than it should) that reached no thread"`
 	States    []string          `json:"states,omitempty" jsonschema:"only jobs in these states: running, done, failed, cancelled, interrupted"`
 	Label     string            `json:"label,omitempty" jsonschema:"only jobs whose label contains this text"`
 	Pool      string            `json:"pool,omitempty" jsonschema:"only jobs started with -pool of this name"`
@@ -212,7 +217,7 @@ func NewMCPHandler(args *MCPArgs) http.Handler {
 		OutputSchema: schemaFor[jobsOutput](),
 		Title:        "Which jobs need attention?",
 		Description: "List cv's detached jobs on this machine, newest first, filtered. " +
-			"With attention set, only failed or interrupted jobs that no later run of the same command in the same directory has recovered. " +
+			"With attention set, only failed or interrupted jobs that no later run of the same command in the same directory has recovered, and running jobs whose nudge (took longer than it should) reached no thread. " +
 			"Each job carries its id, label, state, exit status once known, pool, attempts and the T3 Code thread that started it.",
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jobsInput) (*mcp.CallToolResult, jobsOutput, error) {
@@ -479,7 +484,11 @@ func toMCPJob(st *JobStatus, recoveredBy string) mcpJob {
 	for _, l := range st.Leases {
 		j.PoolLeases = append(j.PoolLeases, mcpPoolLease{Pool: l.Pool, State: l.State, QueuePos: l.QueuePos})
 	}
-	j.NeedsAttention = (st.State == JobFailed || st.State == JobInterrupted) && recoveredBy == ""
+	j.NeedsAttention = (st.State == JobFailed || st.State == JobInterrupted) && recoveredBy == "" ||
+		st.State == JobRunning && st.Impatience.Undelivered()
+	if ji := st.Impatience; ji != nil {
+		j.Expectation, j.NoExpectation, j.Nudges = ji.Expectation, ji.NoExpectation, ji.Nudges
+	}
 	if id := jobThread(st); id != "" {
 		j.T3Thread = &mcpT3Thread{ID: id}
 	}
@@ -502,7 +511,7 @@ func describeArgs(args []string) (pool, needs string, command []string) {
 		name, value, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		// Flags that take a value. A boolean flag stands alone.
 		takesValue := name == "pool" || name == "needs" || name == "priority" ||
-			name == "C" || name == "f" || name == "j" || name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta"
+			name == "C" || name == "f" || name == "j" || name == "webhook" || name == "webhook-token" || name == "label" || name == "about" || name == "meta" || name == "expect"
 		if takesValue && !hasValue && i+1 < len(args) {
 			i++
 			value = args[i]

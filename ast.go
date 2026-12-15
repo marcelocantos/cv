@@ -51,6 +51,7 @@ type Rule struct {
 	Gate             string // [gate: "<prompt>"] — the owner answers before the recipe runs
 	Until            string // [until: <check>] — passes the gate when the check succeeds
 	GateTimeout      string // [gate-timeout: <duration>] — an unanswered gate stops after this
+	Expect           string // [expect: <duration> "<reason>"] — how long the recipe should take, and why
 	Line             int
 }
 

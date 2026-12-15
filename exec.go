@@ -594,6 +594,9 @@ func (e *Executor) runScan(rule *resolvedRule, cmdText string) ([]string, error)
 }
 
 func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint string, scanDiscovered []string, scan *scanRecord, lease, capLease *Lease, leaseToken string) error {
+	if !e.dryRun {
+		defer trackJobStep(rule.target, rule.expect)()
+	}
 	// Auto-create parent directories for all targets
 	if !rule.isTask {
 		for _, t := range rule.targets {

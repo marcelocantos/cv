@@ -169,6 +169,10 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("line %d: %w", lineNum, err)
 	}
+	header, expect, err := extractExpectAnnotation(header)
+	if err != nil {
+		return nil, fmt.Errorf("line %d: %w", lineNum, err)
+	}
 	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, ok := parseRuleHeader(header); ok {
 		// Every annotation cv knows has been taken out of the targets by
 		// now; a bracket left over is one it does not, and would
@@ -183,6 +187,7 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 			Gate:             gate.prompt,
 			Until:            gate.until,
 			GateTimeout:      gate.timeout,
+			Expect:           expect,
 			Targets:          targets,
 			Prereqs:          prereqs,
 			OrderOnlyPrereqs: orderOnly,
@@ -447,7 +452,7 @@ func parseAppend(line string) (string, string, bool) {
 
 // knownAnnotations lists the rule annotations the parser accepts, for
 // the error that names one it does not.
-const knownAnnotations = "[fingerprint:], [deps:], [scan:], [scan-format:], [writes:], [reads:], [pool:], [needs:], [preempt:], [keep], [once], [gate:], [until:] and [gate-timeout:]"
+const knownAnnotations = "[fingerprint:], [deps:], [scan:], [scan-format:], [writes:], [reads:], [pool:], [needs:], [preempt:], [keep], [once], [gate:], [until:], [gate-timeout:] and [expect:]"
 
 func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt string, targets, prereqs, orderOnlyPrereqs []string, ok bool) {
 	if strings.HasPrefix(line, "!") {
@@ -744,6 +749,32 @@ func extractGateAnnotations(line string) (string, gateAnnotations, error) {
 		line = strings.Replace(line, " :", ":", 1)
 	}
 	return line, g, nil
+}
+
+// extractExpectAnnotation removes [expect: <duration> "<reason>"] from the
+// target side of a rule header and returns its value, checked by
+// ParseExpectation. Like the gate's, the reason is free text, so the
+// value ends at the bracket that closes the annotation, quotes allowed.
+func extractExpectAnnotation(line string) (string, string, error) {
+	const key = "[expect:"
+	colon := ruleColon(line)
+	idx := strings.Index(line, key)
+	if idx < 0 || (colon >= 0 && idx > colon) {
+		return line, "", nil
+	}
+	end := closingBracket(line[idx:])
+	if end < 0 {
+		return line, "", fmt.Errorf("%s has no closing ']'", key)
+	}
+	value := strings.TrimSpace(line[idx+len(key) : idx+end])
+	if _, err := ParseExpectation(value); err != nil {
+		return line, "", fmt.Errorf("[expect: %s]: %w", value, err)
+	}
+	line = strings.TrimSpace(strings.TrimRight(line[:idx], " \t") + " " + strings.TrimLeft(line[idx+end+1:], " \t"))
+	if rest := strings.Index(line, key); rest >= 0 && (ruleColon(line) < 0 || rest < ruleColon(line)) {
+		return line, "", fmt.Errorf("a rule has one [expect:]")
+	}
+	return strings.Replace(line, " :", ":", 1), value, nil
 }
 
 // ruleColon is the index of the colon that separates targets from
