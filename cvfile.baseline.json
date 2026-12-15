@@ -1,0 +1,12 @@
+{
+  "rules": {
+    "gate": {
+      "floor": "60s",
+      "reason": "Critical path: the longest real 30-second lease lapse a test must wait out across processes (TestALongRecipeKeepsItsSlotPastOneLeaseTerm, 40 s) plus building the race-enabled test binaries (about 20 s). The other ~130 s of test time is CPU work that spreads across 16 cores. Measured 2026-12-15: 8 lease-lapse tests take 257 of the suite's 386 test-seconds and run one after another.",
+      "volume": {
+        "measure": "test function",
+        "command": "grep -rh '^func Test' --include='*_test.go' . | wc -l"
+      }
+    }
+  }
+}

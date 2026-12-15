@@ -11,9 +11,6 @@ type Node interface {
 // File represents a parsed cvfile.
 type File struct {
 	Stmts []Node
-	// Path is the file the statements were read from, when known; a floor
-	// is checked against that file as committed (impatience.go).
-	Path string
 }
 
 // VarAssign represents a variable assignment: name = value, name += value, lazy name = value.
@@ -54,7 +51,6 @@ type Rule struct {
 	Gate             string // [gate: "<prompt>"] — the owner answers before the recipe runs
 	Until            string // [until: <check>] — passes the gate when the check succeeds
 	GateTimeout      string // [gate-timeout: <duration>] — an unanswered gate stops after this
-	Floor            string // [floor: <duration> "<reason>"] — the least the recipe needs, and why
 	Line             int
 }
 

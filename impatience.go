@@ -7,7 +7,8 @@
 // instead of climbing a slow hill without noticing the time.
 //
 // What a run is measured against is a floor, never a forecast. A floor,
-// `[floor: 30s "why"]` on a cvfile rule, is the least the work needs: the
+// declared for a rule in the cvfile's committed baseline (baseline.go), is
+// the least the work needs: the
 // data it moves, the CPU work, the states it explores, the waits it makes
 // on purpose, laid out across the machine's cores, so the critical path,
 // not the sum of the steps. A nudge reports the waste ratio, the run's
@@ -19,10 +20,12 @@
 //
 // The agent whose run is measured cannot move its own floor to quiet a
 // nudge. A floor counts only as committed: cv uses the lower of the working
-// cvfile's floor and the one at git HEAD, so a floor moves down freely and
-// up only by a deliberate commit, visible as a diff with its reason. There
-// is no command-line floor. A floor that earlier runs beat is not a floor,
-// and cv says so.
+// baseline's floor and the one at git HEAD, so a floor moves down freely
+// and up only by a deliberate commit, visible as a diff with its reason.
+// There is no command-line floor. A floor that earlier runs beat is not a
+// floor, and cv says so. The baseline's committed typical and best times,
+// with the work volume they measured, catch a rule whose time per unit of
+// work or whose total time has risen.
 //
 // History never says what is acceptable. It spots a run slower than its
 // own usual, and a nudge about that still says the usual is no standard;
@@ -33,7 +36,7 @@
 // can the work itself shrink? It stops only when cv's own measurement
 // proves the floor: recent runs within 1.5× it with most cores busy.
 //
-// Eight conditions nudge, each once:
+// Nine conditions nudge, each once:
 //
 //   - waste: the job has run more than waste_ratio × its floor;
 //   - step: an inner cvfile step has run more than waste_ratio × its floor;
@@ -45,6 +48,8 @@
 //     rechallenge_days days without a measurement proving it;
 //   - trend: the newest runs take several times the earliest, with where
 //     the time jumped;
+//   - baseline: recent runs are slower than the committed baseline, per
+//     unit of work or in total;
 //   - loop: the same long command is run again and again in one
 //     directory, when one turn of a fix should cost minutes. The runs
 //     count whichever thread started them, because successive workers on
@@ -69,7 +74,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -83,33 +87,16 @@ import (
 // errNoCPUReading: this platform gives cv no process CPU times.
 var errNoCPUReading = errors.New("cv cannot read process CPU time on this platform")
 
-// Floor is the least a step needs, declared on its cvfile rule with why.
+// Floor is the least a step needs, declared in its cvfile's baseline with
+// why.
 type Floor struct {
 	Min    time.Duration `json:"min" jsonschema:"the least the work needs, in nanoseconds"`
 	Reason string        `json:"reason" jsonschema:"why the work needs that long: data moved, CPU work, states, deliberate waits"`
-	Rule   string        `json:"rule" jsonschema:"the rule it is declared on, as written"`
-	File   string        `json:"file,omitempty" jsonschema:"the cvfile it is declared in"`
+	Rule   string        `json:"rule" jsonschema:"the rule it is declared for, as written"`
+	File   string        `json:"file,omitempty" jsonschema:"the baseline it is declared in"`
 	// Note says how the floor that counts differs from the working
 	// cvfile's.
-	Note     string `json:"note,omitempty" jsonschema:"how the committed floor differs from the working cvfile's"`
-	Embedded bool   `json:"-"` // declared in cv's own standard library
-}
-
-// ParseFloor reads `<duration> "<reason>"`, the value of [floor:]. The
-// reason is required: a floor is an argument about the work, and whoever
-// reviews it needs the argument.
-func ParseFloor(value string) (*Floor, error) {
-	value = strings.TrimSpace(value)
-	durText, reason, _ := strings.Cut(value, " ")
-	d, err := time.ParseDuration(durText)
-	if err != nil || d <= 0 {
-		return nil, fmt.Errorf("want the least the work needs across the machine's cores, and why, such as 30s \"replays 3 fixtures, no network\"")
-	}
-	reason = unquote(strings.TrimSpace(reason))
-	if reason == "" {
-		return nil, fmt.Errorf("needs a reason after the duration: %s \"what makes the work need this long\"", durText)
-	}
-	return &Floor{Min: d, Reason: reason}, nil
+	Note string `json:"note,omitempty" jsonschema:"how the committed floor differs from the working baseline's"`
 }
 
 func (f *Floor) describe() string {
@@ -171,6 +158,13 @@ type impatienceConfig struct {
 	TrendRuns   int
 	TrendRatio  float64
 	TrendMargin time.Duration
+	// Recent runs drift from the committed baseline when their time per
+	// unit of work or their total time reaches DriftRatio times the
+	// baseline's typical, and DriftMargin more; volume growth of
+	// VolumeGrowth times asks whether the new work earns its time.
+	DriftRatio   float64
+	DriftMargin  time.Duration
+	VolumeGrowth float64
 	// CheckEvery is how often a running job looks at itself.
 	CheckEvery time.Duration
 }
@@ -200,6 +194,10 @@ func defaultImpatienceConfig() impatienceConfig {
 		TrendRuns:   5,
 		TrendRatio:  3,
 		TrendMargin: time.Minute,
+
+		DriftRatio:   1.5,
+		DriftMargin:  30 * time.Second,
+		VolumeGrowth: 2,
 
 		CheckEvery: 15 * time.Second,
 	}
@@ -300,6 +298,14 @@ func loadImpatienceConfig() (impatienceConfig, error) {
 			}
 		case key == "trend_margin":
 			err = dur(&read.TrendMargin)
+		case key == "drift_ratio":
+			if v, perr := strconv.ParseFloat(value, 64); perr != nil || v <= 1 {
+				err = bad("a number above 1")
+			} else {
+				read.DriftRatio = v
+			}
+		case key == "drift_margin":
+			err = dur(&read.DriftMargin)
 		case key == "rechallenge_runs":
 			err = count(&read.RechallengeRuns)
 		case key == "rechallenge_days":
@@ -350,7 +356,11 @@ func (u *RunUse) describe() string {
 type JobImpatience struct {
 	// Commit is the commit the job's directory was at when it started.
 	Commit string `json:"commit,omitempty" jsonschema:"the git commit the job's directory was at when it started"`
-	Floor  *Floor `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
+	// Volume is the units of work the rule's baseline volume command
+	// counted when the job started.
+	Volume      int64  `json:"volume,omitempty" jsonschema:"units of work counted when the job started, by its baseline's volume command"`
+	VolumeError string `json:"volume_error,omitempty" jsonschema:"why the volume could not be counted"`
+	Floor       *Floor `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
 	// Proven says how cv's own measurement proves the floor, when it does.
 	Proven string  `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
 	Use    *RunUse `json:"use,omitempty" jsonschema:"what the run used of the machine, recorded when it ends"`
@@ -362,7 +372,7 @@ type JobImpatience struct {
 
 // JobNudge is one nudge.
 type JobNudge struct {
-	Kind      string    `json:"kind" jsonschema:"waste, step, nofloor, slower, floorhigh, review, trend or loop"`
+	Kind      string    `json:"kind" jsonschema:"waste, step, nofloor, slower, floorhigh, review, trend, baseline or loop"`
 	At        time.Time `json:"at"`
 	Thread    string    `json:"thread,omitempty" jsonschema:"the T3 thread it was sent to"`
 	Delivered bool      `json:"delivered"`
@@ -392,6 +402,7 @@ const (
 	nudgeFloorHigh = "floorhigh"
 	nudgeReview    = "review"
 	nudgeTrend     = "trend"
+	nudgeBaseline  = "baseline"
 	nudgeLoop      = "loop"
 
 	impatienceRecord = "impatience.json"
@@ -430,85 +441,51 @@ func readJobImpatience(dir string) *JobImpatience {
 }
 
 // committedFloors finds the floor that counts for a rule: the lower of
-// the working cvfile's and the one at git HEAD. It reads each file at HEAD
-// once.
+// the working baseline's and the one at git HEAD. It reads each baseline at
+// HEAD once.
 type committedFloors struct {
 	files map[string]*headFile
 }
 
 type headFile struct {
-	floors map[string]string // rule as written → [floor:] value
+	floors map[string]*Floor
 	err    error
 }
 
 // effective returns the floor that counts, or nil and why none does.
 func (c *committedFloors) effective(f *Floor) (*Floor, string) {
-	if f.Embedded {
-		return f, ""
-	}
-	if f.File == "" {
-		return nil, fmt.Sprintf("the floor on `%s` cannot be checked against git: its cvfile is unknown", f.Rule)
-	}
 	if c.files == nil {
 		c.files = map[string]*headFile{}
 	}
 	hf := c.files[f.File]
 	if hf == nil {
-		hf = readHeadFloors(f.File)
+		hf = &headFile{}
+		switch b, err := baselineAt(f.File, "HEAD"); {
+		case err != nil:
+			hf.err = fmt.Errorf("%s at HEAD does not parse: %w", filepath.Base(f.File), err)
+		case b == nil:
+			hf.err = fmt.Errorf("%s is not in git at HEAD", filepath.Base(f.File))
+		default:
+			hf.floors = b.floors(f.File)
+		}
 		c.files[f.File] = hf
 	}
 	if hf.err != nil {
 		return nil, fmt.Sprintf("the floor on `%s` (%s) is not committed: %v; a floor counts once committed", f.Rule, FormatDuration(f.Min), hf.err)
 	}
-	raw, ok := hf.floors[f.Rule]
-	if !ok {
+	head := hf.floors[f.Rule]
+	if head == nil {
 		return nil, fmt.Sprintf("the floor on `%s` (%s) is not committed in %s; a floor counts once committed", f.Rule, FormatDuration(f.Min), filepath.Base(f.File))
-	}
-	head, err := ParseFloor(raw)
-	if err != nil {
-		return nil, fmt.Sprintf("the committed floor on `%s` does not parse: %v", f.Rule, err)
 	}
 	out := *f
 	switch {
 	case head.Min < f.Min:
 		out.Min, out.Reason = head.Min, head.Reason
-		out.Note = fmt.Sprintf("the working cvfile raises it to %s, which counts once committed", FormatDuration(f.Min))
+		out.Note = fmt.Sprintf("the working baseline raises it to %s, which counts once committed", FormatDuration(f.Min))
 	case head.Min > f.Min:
 		out.Note = fmt.Sprintf("lowered from %s at HEAD", FormatDuration(head.Min))
 	}
 	return &out, ""
-}
-
-// readHeadFloors reads the [floor:] values in path as committed at HEAD.
-func readHeadFloors(path string) *headFile {
-	out, err := exec.Command("git", "-C", filepath.Dir(path), "show", "HEAD:./"+filepath.Base(path)).Output()
-	if err != nil {
-		return &headFile{err: fmt.Errorf("%s is not in git at HEAD", filepath.Base(path))}
-	}
-	ast, err := Parse(bytes.NewReader(out))
-	if err != nil {
-		return &headFile{err: fmt.Errorf("%s at HEAD does not parse: %w", filepath.Base(path), err)}
-	}
-	hf := &headFile{floors: map[string]string{}}
-	var walk func([]Node)
-	walk = func(nodes []Node) {
-		for _, n := range nodes {
-			switch n := n.(type) {
-			case Rule:
-				if n.Floor != "" {
-					hf.floors[strings.Join(n.Targets, " ")] = n.Floor
-				}
-			case Conditional:
-				for _, b := range n.Branches {
-					walk(b.Body)
-				}
-			case Loop:
-				walk(n.Body)
-			}
-		}
-	}
-	walk(ast.Stmts)
-	return hf
 }
 
 // pastRun is one earlier job, as history needs it.
@@ -788,7 +765,7 @@ type jobWatch struct {
 	target func() (cliPath, thread string)
 
 	commits committedFloors // used by the watching goroutine only
-	sending sync.WaitGroup  // nudges being sent
+	sending sync.WaitGroup  // nudges being sent, and the volume being counted
 
 	mu         sync.Mutex
 	looked     bool          // the first look has been taken
@@ -796,10 +773,16 @@ type jobWatch struct {
 	hist       *watchHistory // read once, at the first look
 	floor      *Floor        // the job's committed floor, from the first look
 	goals      []string      // the targets a cvfile job builds; nil for a command
-	goalFloors []*Floor      // their floors in the working cvfile
+	goalFloors []*Floor      // their floors in the working baseline
+	baseline   *BaselineRule // the committed-to-be baseline of a job's one goal
+	baseFile   string        // the baseline's path
 	steps      map[string]*runningStep
 	record     JobImpatience
 	stop       chan struct{}
+	// goalsKnown is closed once a cvfile job has declared its goals; a
+	// command job (cv -d -- cmd) has none to declare.
+	goalsKnown chan struct{}
+	declare    sync.Once
 }
 
 type runningStep struct {
@@ -830,7 +813,10 @@ func startJobWatch(id, dir string) func() {
 		j.Origin = jobOriginFromEnv(j.Env)
 	}
 	w := &jobWatch{id: id, dir: dir, job: j, start: j.Created, cfg: cfg, now: time.Now,
-		steps: map[string]*runningStep{}, stop: make(chan struct{})}
+		steps: map[string]*runningStep{}, stop: make(chan struct{}), goalsKnown: make(chan struct{})}
+	if slices.Contains(j.Args, "--") {
+		close(w.goalsKnown)
+	}
 	if j.Attempts > 1 {
 		w.start = time.Now()
 	}
@@ -878,7 +864,7 @@ func startJobWatch(id, dir string) func() {
 }
 
 // nudgeSendGrace bounds how long a job's end waits for a nudge it is
-// sending.
+// sending or a volume it is counting.
 const nudgeSendGrace = 5 * time.Second
 
 // finish stops the watch and records what the run used of the machine.
@@ -887,17 +873,17 @@ const nudgeSendGrace = 5 * time.Second
 // at was never judged, and leaves nothing.
 func (w *jobWatch) finish() {
 	close(w.stop)
-	w.mu.Lock()
-	looked := w.looked
-	w.mu.Unlock()
-	if !looked {
-		return
-	}
 	sent := make(chan struct{})
 	go func() { w.sending.Wait(); close(sent) }()
 	select {
 	case <-sent:
 	case <-time.After(nudgeSendGrace):
+	}
+	w.mu.Lock()
+	looked := w.looked
+	w.mu.Unlock()
+	if !looked {
+		return
 	}
 	use := w.use(0)
 	w.mu.Lock()
@@ -925,10 +911,11 @@ func (l *Ledger) jobT3Target(jobID string) (cliPath, thread string) {
 	return cliPath, thread
 }
 
-// DeclareJobGoals records the targets a cvfile job builds. Their steps are
-// the job itself, so they are judged as the job, and their floors together
-// are the job's.
-func DeclareJobGoals(g *Graph, goals []string) {
+// DeclareJobGoals records the targets a cvfile job builds and the cvfile's
+// baseline b, at path. Their steps are the job itself, so they are judged
+// as the job, and their floors together are the job's. A job building one
+// rule with a volume in the baseline counts its units of work now.
+func DeclareJobGoals(g *Graph, goals []string, b *Baseline, path string) {
 	watchMu.Lock()
 	w := currentWatch
 	watchMu.Unlock()
@@ -941,9 +928,32 @@ func DeclareJobGoals(g *Graph, goals []string) {
 			floors[i] = r.floor
 		}
 	}
+	defer w.declare.Do(func() { close(w.goalsKnown) })
 	w.mu.Lock()
 	w.goals, w.goalFloors = slices.Clone(goals), floors
+	if len(goals) == 1 {
+		w.baseline, w.baseFile = b.rule(goals[0]), path
+	}
+	spec := (*VolumeSpec)(nil)
+	if w.baseline != nil {
+		spec = w.baseline.Volume
+	}
 	w.mu.Unlock()
+	if spec != nil {
+		w.sending.Add(1)
+		go func() {
+			defer w.sending.Done()
+			n, err := countVolume(w.job.Dir, spec.Command)
+			w.mu.Lock()
+			if err != nil {
+				w.record.VolumeError = err.Error()
+			} else {
+				w.record.Volume = n
+			}
+			w.mu.Unlock()
+			w.save()
+		}()
+	}
 }
 
 // trackJobStep records that the recipe for target has started, and returns
@@ -979,6 +989,13 @@ func (w *jobWatch) run() {
 		case <-time.After(d):
 			return true
 		}
+	}
+	// A cvfile job is judged against its goals, which its cv declares once
+	// it has read the cvfile: on a loaded machine that can take a while.
+	select {
+	case <-w.goalsKnown:
+	case <-w.stop:
+		return
 	}
 	// A job with a floor is first looked at once it reaches its floor, if
 	// that comes before FirstLook: a short step can waste as much, in
@@ -1051,7 +1068,7 @@ func (w *jobWatch) jobFloor() (*Floor, string) {
 	goals, floors := w.goals, w.goalFloors
 	w.mu.Unlock()
 	if goals == nil {
-		return nil, "a command has no floor; run it from a cvfile rule with a committed [floor:]"
+		return nil, "a command has no floor; run it as a cvfile rule with a floor in the cvfile's baseline"
 	}
 	sum := &Floor{}
 	var reasons, rules, notes []string
@@ -1086,6 +1103,16 @@ func (w *jobWatch) firstLook() {
 	owner := jobOwner(w.job.Origin)
 	if f := findLoop(w.cfg, owner, w.job.Created, h.runs, h.usual); f != nil {
 		w.nudge(nudgeLoop+"-"+shortHash(owner), f.anchor.dir, w.loopText(f))
+	}
+	w.mu.Lock()
+	base, baseFile, volume := w.baseline, w.baseFile, w.record.Volume
+	w.mu.Unlock()
+	if d := driftFrom(w.cfg, base, baseFile, h.runs, volume); d != nil {
+		anchor := w.dir
+		if len(h.runs) > 0 {
+			anchor = h.runs[len(h.runs)-1].dir
+		}
+		w.nudge(fmt.Sprintf("%s-%s-%d", nudgeBaseline, shortHash(owner+"\x00"+d.base.Time+"\x00"+d.base.At), d.level(w.cfg)), anchor, w.baselineText(d))
 	}
 	if t := findTrend(w.cfg, h.runs); t != nil {
 		w.mu.Lock()
@@ -1384,13 +1411,13 @@ func (w *jobWatch) noFloorText(ran time.Duration, usual *Usual, use *RunUse) str
 	}
 	return fmt.Sprintf("cv: job %s (%s) has run %s with no floor to measure it against (%s), so nobody can tell how much of that is waste.%s%s%s\n"+
 		"What is the least this work needs: the data it moves, the CPU work, the states it explores, the waits it makes on purpose, laid out across %d cores (the critical path, not the sum of the steps)? "+
-		"Declare that on its cvfile rule and commit it: `[floor: 30s \"why\"]`. A floor is not a forecast of this run. If it could take far less, find the cause. %s\n%s",
+		"Declare it for the rule in the cvfile's baseline, <cvfile>.baseline.json (`\"floor\": \"30s\", \"reason\": \"why\"`), and commit it. A floor is not a forecast of this run. If it could take far less, find the cause. %s\n%s",
 		w.id, w.what(), FormatDuration(ran), why, useSentence("So far it has", use), past, w.nowRunning(), runtime.NumCPU(), usualSuspects, nudgeFooter)
 }
 
 func (w *jobWatch) floorHighText(floor *Floor, fastest *pastRun) string {
 	return fmt.Sprintf("cv: job %s (%s) is measured against %s, but job %s ran the same command here in %s. "+
-		"A floor a run beats is not a floor. Lower it to the least the work needs, with the reason, and commit it.\n%s",
+		"A floor a run beats is not a floor. Lower it in the baseline to the least the work needs, with the reason, and commit it.\n%s",
 		w.id, w.what(), floor.describe(), fastest.id, FormatDuration(fastest.took()), nudgeFooter)
 }
 

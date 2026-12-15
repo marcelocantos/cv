@@ -75,6 +75,9 @@ func realMain() int {
 		observeGrace  = flag.Duration("observe-grace", 0, "with -observe, how long after a job ends before its notice is judged (default 10m)")
 		observeSince  = flag.Duration("observe-since", 0, "with -observe, also judge jobs that ended within this long before now, ahead of the observer's baseline (backfill)")
 		observeFollow = flag.Duration("observe-follow", 0, "with -observe, how long a thread has to answer a failure (default 1h)")
+		baseline      = flag.Bool("baseline", false, "write this machine's measurements of the cvfile's rules (or the rules given as arguments) into <cvfile>.baseline.json: faster times go in, slower ones only with -reason, which is logged")
+		baselineCheck = flag.Bool("baseline-check", false, "fail if <cvfile>.baseline.json loosens a floor or a time, in the last commit or the working copy, without a logged reason")
+		reason        = flag.String("reason", "", "with -baseline, why slower times are accepted; logged in the baseline")
 		mcpAddr       = flag.String("mcp", "", "serve the read-only MCP interface over Streamable HTTP at http://`ADDR`/mcp (loopback only, e.g. "+cv.DefaultMCPAddr+"); with -daemon, alongside it")
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
@@ -252,6 +255,36 @@ func realMain() int {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}
+	}
+
+	if *reason != "" && !*baseline {
+		fmt.Fprintln(os.Stderr, "cv: -reason goes with -baseline")
+		return 1
+	}
+	if *baseline {
+		var out bytes.Buffer
+		err := cv.UpdateBaseline(&cv.BaselineUpdateArgs{CVFile: *file, Rules: args, Reason: *reason, Now: time.Now(), Out: &out})
+		fmt.Print(out.String())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: -baseline: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+	if *baselineCheck {
+		found, err := cv.CheckBaseline(*file)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: -baseline-check: %s\n", err)
+			return 1
+		}
+		for _, f := range found {
+			fmt.Fprintf(os.Stderr, "cv: %s%s: %s\n", *file, cv.BaselineSuffix, f)
+		}
+		if len(found) > 0 {
+			fmt.Fprintln(os.Stderr, "cv: a baseline loosens only with a reason: cv -baseline -reason \"why\" logs one")
+			return 1
+		}
+		return 0
 	}
 
 	if *detach {
@@ -927,7 +960,6 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 	if err != nil {
 		return err
 	}
-	ast.Path = file
 
 	state := cv.LoadState(configSuffix)
 
@@ -944,7 +976,13 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		buildTargets = []string{def}
 	}
 
-	cv.DeclareJobGoals(g, buildTargets)
+	baseline, err := cv.LoadBaseline(file)
+	if err != nil {
+		// Expectations are not the build: say so, and build without them.
+		fmt.Fprintf(os.Stderr, "cv: %s; building without its floors\n", err)
+	}
+	g.ApplyBaseline(baseline, file+cv.BaselineSuffix)
+	cv.DeclareJobGoals(g, buildTargets, baseline, file+cv.BaselineSuffix)
 
 	// --why: explain why targets are stale, then exit
 	if why {

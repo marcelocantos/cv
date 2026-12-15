@@ -18,8 +18,6 @@ type Graph struct {
 	vars        *Vars
 	state       *BuildState
 	scopePrefix string // current include scope path prefix (e.g., "lib/")
-	curFile     string // the file whose statements are being evaluated, if known
-	curEmbedded bool   // the file is cv's embedded standard library
 
 	rawRules      []rawRuleEntry        // stored for re-expansion after config application
 	configs       map[string]*ConfigDef // registered config definitions
@@ -30,8 +28,6 @@ type Graph struct {
 type rawRuleEntry struct {
 	rule        Rule
 	scopePrefix string
-	file        string
-	embedded    bool
 }
 
 type resolvedRule struct {
@@ -55,7 +51,8 @@ type resolvedRule struct {
 	gate             string        // [gate: "<prompt>"] — the owner answers before the recipe runs
 	until            string        // [until: <check>] — passes the gate when it succeeds
 	gateTimeout      time.Duration // [gate-timeout: …] — an unresolved gate stops after this
-	floor            *Floor        // [floor: <duration> "<reason>"] — the least the recipe needs
+	key              string        // the rule's targets as written, which its baseline entry is named by
+	floor            *Floor        // the least the recipe needs, from the cvfile's baseline
 	stem             string        // first capture value from pattern match
 }
 
@@ -119,6 +116,7 @@ type patternRule struct {
 	gate                    string
 	until                   string
 	gateTimeout             time.Duration
+	key                     string
 	floor                   *Floor
 }
 
@@ -130,7 +128,6 @@ func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []strin
 		state:         state,
 		configs:       make(map[string]*ConfigDef),
 		activeConfigs: activeConfigs,
-		curFile:       absPath(file.Path),
 	}
 
 	if err := g.evaluate(file.Stmts); err != nil {
@@ -211,10 +208,10 @@ func (g *Graph) reExpandRules() {
 	g.patterns = nil
 	g.rawRules = nil
 	for _, raw := range saved {
-		savedPrefix, savedFile, savedEmbedded := g.scopePrefix, g.curFile, g.curEmbedded
-		g.scopePrefix, g.curFile, g.curEmbedded = raw.scopePrefix, raw.file, raw.embedded
+		savedPrefix := g.scopePrefix
+		g.scopePrefix = raw.scopePrefix
 		g.addRule(raw.rule) //nolint:errcheck // re-expansion of previously valid rules
-		g.scopePrefix, g.curFile, g.curEmbedded = savedPrefix, savedFile, savedEmbedded
+		g.scopePrefix = savedPrefix
 	}
 }
 
@@ -286,7 +283,7 @@ func (g *Graph) evalLoop(loop Loop) error {
 
 func (g *Graph) addRule(r Rule) error {
 	// Store raw rule for re-expansion after config application
-	g.rawRules = append(g.rawRules, rawRuleEntry{rule: r, scopePrefix: g.scopePrefix, file: g.curFile, embedded: g.curEmbedded})
+	g.rawRules = append(g.rawRules, rawRuleEntry{rule: r, scopePrefix: g.scopePrefix})
 
 	// Expand variable references in targets and prereqs
 	// A variable can hold several outputs ("outputs = one/a two/b"), so a
@@ -365,16 +362,7 @@ func (g *Graph) addRule(r Rule) error {
 		}
 	}
 
-	var floor *Floor
-	if r.Floor != "" {
-		f, err := ParseFloor(r.Floor)
-		if err != nil {
-			return fmt.Errorf("line %d: [floor: %s]: %w", r.Line, r.Floor, err)
-		}
-		f.Rule = strings.Join(r.Targets, " ")
-		f.File, f.Embedded = g.curFile, g.curEmbedded
-		floor = f
-	}
+	key := strings.Join(r.Targets, " ")
 
 	// Check if any target is a pattern
 	isPattern := false
@@ -401,7 +389,7 @@ func (g *Graph) addRule(r Rule) error {
 			gate:        r.Gate,
 			until:       r.Until,
 			gateTimeout: gateTimeout,
-			floor:       floor,
+			key:         key,
 		}
 		for _, t := range expandedTargets {
 			p, _, err := ParsePattern(t)
@@ -448,7 +436,7 @@ func (g *Graph) addRule(r Rule) error {
 			gate:             r.Gate,
 			until:            r.Until,
 			gateTimeout:      gateTimeout,
-			floor:            floor,
+			key:              key,
 		})
 	}
 
@@ -532,15 +520,11 @@ func (g *Graph) evalPatternInclude(pattern, _ string) error {
 }
 
 func (g *Graph) doInclude(path, alias string) error {
-	savedFile, savedEmbedded := g.curFile, g.curEmbedded
-	defer func() { g.curFile, g.curEmbedded = savedFile, savedEmbedded }()
-	g.curFile, g.curEmbedded = absPath(path), false
 	f, err := os.Open(path)
 	if err != nil {
 		// Try embedded stdlib
 		if ef, embedErr := stdlibFS.Open(path); embedErr == nil {
 			defer ef.Close()
-			g.curFile, g.curEmbedded = path, true
 			ast, parseErr := Parse(ef)
 			if parseErr != nil {
 				return fmt.Errorf("parsing %s: %w", path, parseErr)

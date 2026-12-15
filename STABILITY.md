@@ -50,6 +50,9 @@ job, pool and notice flags are still settling):
 | `--json` | bool | `false` | JSON output for `--status` and `--pools` |
 | `--label` | string | `""` | with `-d`, name the job |
 | `--about` | string | `""` | with `-d`, describe what the job is for |
+| `--baseline` | bool | `false` | write this machine's measurements of the cvfile's rules into `<cvfile>.baseline.json`; faster times go in, slower ones only with `--reason`, which is logged (🎯T43) |
+| `--baseline-check` | bool | `false` | fail if `<cvfile>.baseline.json` loosens a floor or a time, in the last commit or the working copy, without a logged reason |
+| `--reason` | string | `""` | with `--baseline`, why slower times are accepted |
 | `--meta` | `KEY=VALUE` (repeatable) | none | with `-d`, attach metadata; with `--status`, filter on it |
 | `--pool` | string | `""` | hold a slot in a pool when running an ad-hoc command after `--` |
 | `--pools` | bool | `false` | show pools, holders and waiters |
@@ -124,7 +127,7 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
 | `[gate: "prompt"]` annotation | human gate: the rule waits for an owner decision (DESIGN.md §12) | **Needs review** — added since v0.10 |
 | `[until: <cmd>]` annotation | check command that satisfies a gate; requires `[gate:]` | **Needs review** — added since v0.10 |
 | `[gate-timeout: <dur>]` annotation | bounds how long a gate waits; requires `[gate:]` | **Needs review** — added since v0.10 |
-| `[floor: <dur> "<reason>"]` annotation | the least the recipe's work needs across the machine's cores (its critical path), and why; the reason is required, and a floor counts only as committed at git HEAD (the lower of HEAD's and the working cvfile's). A job far over it nudges its T3 thread once with its CPU use; a standing floor is re-challenged every 20 runs or 7 days until cv's measurement proves it (🎯T43) | **Needs review** — new |
+| `<cvfile>.baseline.json` | a rule's committed expectations: `floor` and `reason` (the least its work needs across the machine's cores), `volume` (what a unit of work is and the command that counts it), `best` and `typical` (time, volume, commit, date, machine), and `changes` (every loosening, with its reason). A floor counts only as committed at git HEAD (the lower of HEAD's and the working copy's). A job far over its floor, or drifting from the committed typical per unit or in total, nudges its T3 thread once (🎯T43) | **Needs review** — new |
 | Unknown bracketed annotation | `target [bogus]: ...` is a parse error naming the known annotations | **Needs review** — new in v0.21; previously became a target name |
 | Recipe prefix `@` (silent) | **Stable** |
 | Recipe prefix `-` (ignore errors) | **Stable** |

@@ -13,14 +13,24 @@ import (
 	"time"
 )
 
-func TestAFloorCarriesItsReason(t *testing.T) {
-	f, err := ParseFloor(`6m "TLC liveness: fairness tableau over 240k states"`)
-	if err != nil || f.Min != 6*time.Minute || f.Reason != "TLC liveness: fairness tableau over 240k states" {
-		t.Fatalf("ParseFloor = %+v, %v", f, err)
+func TestABaselineIsCheckedWhenRead(t *testing.T) {
+	good := `{"rules": {"gate": {"floor": "6m", "reason": "TLC liveness: fairness tableau over 240k states",
+		"volume": {"measure": "state", "command": "echo 240000"},
+		"typical": {"time": "7m", "volume": 240000, "machine": "x"},
+		"changes": [{"at": "2026-12-16", "field": "typical", "from": "6m30s", "to": "7m", "reason": "added the fairness checks"}]}}}`
+	b, err := ParseBaseline([]byte(good))
+	if err != nil || b.Rules["gate"].Floor != "6m" || b.Rules["gate"].Typical.perUnit() != 7*time.Minute/240000 {
+		t.Fatalf("ParseBaseline = %+v, %v", b, err)
 	}
-	for _, bad := range []string{"6m", `6m ""`, "soon \"why\"", "-1m \"why\"", ""} {
-		if _, err := ParseFloor(bad); err == nil {
-			t.Errorf("ParseFloor(%q) accepted", bad)
+	for name, bad := range map[string]string{
+		"floor without a reason":  `{"rules": {"gate": {"floor": "6m"}}}`,
+		"floor that is no time":   `{"rules": {"gate": {"floor": "soon", "reason": "x"}}}`,
+		"change without a reason": `{"rules": {"gate": {"changes": [{"field": "floor", "from": "1m", "to": "2m"}]}}}`,
+		"unknown field":           `{"rules": {"gate": {"flor": "6m"}}}`,
+		"volume without command":  `{"rules": {"gate": {"volume": {"measure": "test"}}}}`,
+	} {
+		if _, err := ParseBaseline([]byte(bad)); err == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
 }
@@ -35,11 +45,15 @@ func buildTestGraph(t *testing.T, path string) *Graph {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Path = path
 	g, err := BuildGraph(f, NewVars(), &BuildState{Targets: map[string]*TargetState{}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	b, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.ApplyBaseline(b, path+BaselineSuffix)
 	return g
 }
 
@@ -52,26 +66,30 @@ func floorOf(t *testing.T, g *Graph, target string) *Floor {
 	return r.floor
 }
 
-func TestFloorAnnotationReachesTheResolvedRule(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "cvfile")
-	src := "!gate [floor: 6m \"TLC [liveness]: 240k states\"] [pool: lab]: build\n    run-gate\n\n" +
-		"build/{name}.o [floor: 2s \"one small file\"]: src/{name}.c\n    cc\n"
-	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+func writeFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Floors live in one place, the baseline beside the cvfile, keyed by the
+// rule's targets as written.
+func TestTheBaselineGivesRulesTheirFloors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cvfile")
+	writeFile(t, path, "!gate [pool: lab]: build\n    run-gate\n\nbuild/{name}.o: src/{name}.c\n    cc\n")
+	writeFile(t, path+BaselineSuffix, `{"rules": {"gate": {"floor": "6m", "reason": "TLC [liveness]: 240k states"}, "build/{name}.o": {"floor": "2s", "reason": "one small file"}}}`)
 	g := buildTestGraph(t, path)
 	gate := floorOf(t, g, "gate")
-	if gate == nil || gate.Min != 6*time.Minute || gate.Reason != "TLC [liveness]: 240k states" || gate.Rule != "gate" || gate.File != path {
+	if gate == nil || gate.Min != 6*time.Minute || gate.Reason != "TLC [liveness]: 240k states" || gate.Rule != "gate" || gate.File != path+BaselineSuffix {
 		t.Fatalf("gate floor %+v", gate)
 	}
 	if obj := floorOf(t, g, "build/x.o"); obj == nil || obj.Min != 2*time.Second || obj.Rule != "build/{name}.o" {
 		t.Fatalf("pattern rule floor %+v", obj)
 	}
-	for _, bad := range []string{"!gate [floor: 6m]:\n    x\n", "!gate [floor: 6m \"a\"] [floor: 1m \"b\"]:\n    x\n", "!gate [expect: 6m \"a\"]:\n    x\n"} {
-		if _, err := Parse(strings.NewReader(bad)); err == nil {
-			t.Errorf("Parse(%q) accepted", bad)
-		}
+	if _, err := Parse(strings.NewReader("!gate [floor: 6m \"a\"]:\n    x\n")); err == nil {
+		t.Error("a floor in the cvfile was accepted; floors live in the baseline")
 	}
 }
 
@@ -79,9 +97,7 @@ func TestFloorAnnotationReachesTheResolvedRule(t *testing.T) {
 func gitRepo(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, filepath.Join(dir, name), body)
 	}
 	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"commit", "-q", "-m", "floors"}} {
 		cmd := exec.Command("git", append([]string{"-c", "user.name=cv test", "-c", "user.email=cv@test", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
@@ -98,10 +114,11 @@ func gitRepo(t *testing.T, dir string, files map[string]string) {
 func TestAFloorRisesOnlyByCommit(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cvfile")
-	gitRepo(t, dir, map[string]string{"cvfile": "!gate [floor: 30s \"replays 3 fixtures\"]:\n    x\n\n!lint [floor: 5s \"one pass over 40 files\"]:\n    x\n"})
-	if err := os.WriteFile(path, []byte("!gate [floor: 40m \"it always takes this long\"]:\n    x\n\n!lint [floor: 2s \"one pass over 40 files, cached\"]:\n    x\n\n!new [floor: 1h \"brand new\"]:\n    x\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	gitRepo(t, dir, map[string]string{
+		"cvfile":               "!gate:\n    x\n\n!lint:\n    x\n\n!new:\n    x\n",
+		"cvfile.baseline.json": `{"rules": {"gate": {"floor": "30s", "reason": "replays 3 fixtures"}, "lint": {"floor": "5s", "reason": "one pass over 40 files"}}}`,
+	})
+	writeFile(t, path+BaselineSuffix, `{"rules": {"gate": {"floor": "40m", "reason": "it always takes this long"}, "lint": {"floor": "2s", "reason": "one pass over 40 files, cached"}, "new": {"floor": "1h", "reason": "brand new"}}}`)
 	g := buildTestGraph(t, path)
 	var c committedFloors
 
@@ -116,12 +133,11 @@ func TestAFloorRisesOnlyByCommit(t *testing.T) {
 		t.Fatalf("uncommitted floor: %+v (%s); want none, saying it is not committed", f, why)
 	}
 
-	untracked := filepath.Join(dir, "other.cvfile")
-	if err := os.WriteFile(untracked, []byte("!x [floor: 1h \"mine\"]:\n    x\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if f, why := c.effective(floorOf(t, buildTestGraph(t, untracked), "x")); f != nil || !strings.Contains(why, "not in git at HEAD") {
-		t.Fatalf("untracked cvfile: %+v (%s); want no floor", f, why)
+	other := filepath.Join(dir, "other.cvfile")
+	writeFile(t, other, "!x:\n    x\n")
+	writeFile(t, other+BaselineSuffix, `{"rules": {"x": {"floor": "1h", "reason": "mine"}}}`)
+	if f, why := c.effective(floorOf(t, buildTestGraph(t, other), "x")); f != nil || !strings.Contains(why, "not in git at HEAD") {
+		t.Fatalf("untracked baseline: %+v (%s); want no floor", f, why)
 	}
 }
 

@@ -108,22 +108,22 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	t3, sent := recordingT3(t)
 
 	repo := t.TempDir()
-	gitRepo(t, repo, map[string]string{"cvfile": "" +
-		"!gate [floor: 1s \"a probe that should be instant\"]:\n    sleep 6\n\n" +
-		"!padded [floor: 1s \"a probe that should be instant\"]:\n    sleep 6\n\n" +
-		"!inner [floor: 1s \"a lookup that should be instant\"]:\n    sleep 6\n\n" +
-		"!all [floor: 1m \"the whole check\"]: inner\n    true\n\n" +
-		"!turn [floor: 2s \"a stand-in for a slow gate\"]:\n    sleep 2.5\n\n" +
-		"!generous [floor: 5s \"padded on purpose\"]:\n    sleep 2\n"})
+	baseline := `{"rules": {
+  "gate": {"floor": "1s", "reason": "a probe that should be instant"},
+  "padded": {"floor": "1s", "reason": "a probe that should be instant"},
+  "inner": {"floor": "1s", "reason": "a lookup that should be instant"},
+  "all": {"floor": "1m", "reason": "the whole check"},
+  "turn": {"floor": "2s", "reason": "a stand-in for a slow gate"},
+  "generous": {"floor": "5s", "reason": "padded on purpose"}
+}}`
+	gitRepo(t, repo, map[string]string{
+		"cvfile": "!gate:\n    sleep 6\n\n!padded:\n    sleep 6\n\n!inner:\n    sleep 6\n\n!all: inner\n    true\n\n" +
+			"!turn:\n    sleep 2.5\n\n!generous:\n    sleep 2\n",
+		"cvfile.baseline.json": baseline,
+	})
 	// The agent raises one floor to quiet the nudge, without committing.
-	working, err := os.ReadFile(filepath.Join(repo, "cvfile"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	raised := strings.Replace(string(working), "!padded [floor: 1s \"a probe that should be instant\"]", "!padded [floor: 1m \"it always takes this long\"]", 1)
-	if err := os.WriteFile(filepath.Join(repo, "cvfile"), []byte(raised), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(repo, "cvfile.baseline.json"), strings.Replace(baseline,
+		`"padded": {"floor": "1s", "reason": "a probe that should be instant"}`, `"padded": {"floor": "1m", "reason": "it always takes this long"}`, 1))
 
 	waste := startImpatientJob(t, cv, repo, t3, "gate")
 	padded := startImpatientJob(t, cv, repo, t3, "padded")
@@ -157,10 +157,10 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	}
 	onlyNudge(t, nudgesSent(t, sent, waste.id), "waste", "`cv gate` in", "× its floor of 1s (on `gate`: \"a probe that should be instant\")",
 		"So far it has kept 0.0 of", "points at waiting or serial work", "Find where the time goes before running it again", "fake clock", "their own customer id, tenant or database")
-	onlyNudge(t, nudgesSent(t, sent, padded.id), "uncommitted raise", "its floor of 1s", "the working cvfile raises it to 1m, which counts once committed")
+	onlyNudge(t, nudgesSent(t, sent, padded.id), "uncommitted raise", "its floor of 1s", "the working baseline raises it to 1m, which counts once committed")
 	onlyNudge(t, nudgesSent(t, sent, step.id), "step", "`cv all` in", "step `inner`", "\"a lookup that should be instant\"")
 	onlyNudge(t, nudgesSent(t, sent, command.id), "no floor", "`sleep 6` in", "no floor to measure it against", "a command has no floor",
-		"What is the least this work needs", "[floor: 30s \"why\"]", "A floor is not a forecast")
+		"What is the least this work needs", "<cvfile>.baseline.json", "A floor is not a forecast")
 	if msgs := nudgesSent(t, sent, unheard.id); len(msgs) != 0 {
 		t.Fatalf("a job with no thread sent %q", msgs)
 	}

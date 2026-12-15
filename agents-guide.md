@@ -141,8 +141,6 @@ After `|`: establish ordering without triggering rebuilds.
 build/data.db [keep]: schema.sql       # don't delete on error
 db/schema [fingerprint: ./version]:    # custom staleness check
     migrate up
-!test [floor: 20s "unit tests, no network"]: build   # the least the work needs, and why
-    ./run-tests
 ```
 
 ### Human gates
@@ -597,18 +595,58 @@ measured, what it was measured against, and the usual causes of slowness.
 Stop and find where the time goes before running it again. A nudge never
 stops or slows the job.
 
-A run is measured against a floor, never a forecast. Declare on the rule
-the least its work needs, from the data it moves, the CPU work, the states
-it explores and the waits it makes on purpose, with the reason. Lay that
-work out across the machine's cores: the floor is the critical path, not
-the sum of the steps. Tests run one after another only because they share
-a database can each use their own key (customer id, tenant or database)
-and run at once.
+A run is measured against a floor, never a forecast: the least the work
+needs, from the data it moves, the CPU work, the states it explores and
+the waits it makes on purpose, laid out across the machine's cores. The
+floor is the critical path, not the sum of the steps. Tests run one after
+another only because they share a database can each use their own key
+(customer id, tenant or database) and run at once.
 
+A repository's expectations live in one committed file beside the
+cvfile, `<cvfile>.baseline.json` (plain JSON), one entry per rule, named
+by the rule's targets as written:
+
+```json
+{
+  "rules": {
+    "test": {
+      "floor": "20s",
+      "reason": "412 unit tests: no network, no large data, 3 s of CPU each on 16 cores",
+      "volume": {"measure": "test function", "command": "grep -rh '^func Test' --include='*_test.go' . | wc -l"},
+      "best":    {"time": "18s", "volume": 412, "commit": "01e3765f3f", "at": "2026-12-15", "machine": "darwin/arm64, 16 cores"},
+      "typical": {"time": "21s", "volume": 412, "runs": 5, "commit": "01e3765f3f", "at": "2026-12-15", "machine": "darwin/arm64, 16 cores"},
+      "changes": [
+        {"at": "2026-12-16", "field": "typical", "from": "15s on ...", "to": "21s on ...", "reason": "added the replica fault tests"}
+      ]
+    }
+  }
+}
 ```
-!test [floor: 20s "unit tests: no network, no large data, 3 s of CPU"]: build
-    ./run-tests
-```
+
+`floor` and `reason` are a person's: write them, and commit them. `volume`
+says what one unit of the rule's work is and how to count it; cv runs the
+command when a job of the rule starts. `best` and `typical` are written by
+`cv -baseline [RULE...]` from this machine's runs of the rule (at least 3
+successful `cv -d` runs). The baseline ratchets: faster times go in
+freely; a slower typical time (more than a quarter over), or one from
+another kind of machine, goes in only with `cv -baseline -reason "why"`,
+which logs the change with its reason. `cv -baseline-check` fails if the
+last commit, or the working copy, loosens a floor or a time without a
+logged reason; put it in the gate. Times are compared only on the kind
+of machine they were measured on.
+
+cv tracks both time per unit of work and total time against the
+committed typical. Time per unit catches code that got slower. Total time
+catches the cost to progress, and more units do not excuse more time:
+when the total rises with the volume and time per unit is flat, the nudge
+says the rise needs its own reason, and when the volume has doubled it
+asks whether the new tests earn their time (redundant cases, coverage per
+second, a slower tier).
+
+Adopting it: run the rule as `cv -d RULE` a few times; write
+`cvfile.baseline.json` with the rule's `floor`, `reason` and `volume`;
+run `cv -baseline` and review what it adds; add `cv -baseline-check` to
+the gate; commit. cv's own repository does exactly this.
 
 cv reports the waste ratio, the run's time over its floor. A step that
 reliably runs at 40× its floor is nudged, however predictable it is. Each
@@ -618,8 +656,8 @@ run with most cores idle points at waiting or serial work. Work inside a
 Docker VM is not counted.
 
 A floor counts only once committed. cv uses the lower of the working
-cvfile's floor and the one at git HEAD: a floor moves down at once, and up
-only by a commit, visible as a diff with its reason. Raising a floor to
+baseline's floor and the one at git HEAD: a floor moves down at once, and
+up only by a commit, visible as a diff with its reason. Raising a floor to
 quiet a nudge does nothing until that commit. There is no command-line
 floor, so a long ad-hoc command (`cv -d -- cmd`) is asked to become a
 cvfile rule with one.
@@ -652,6 +690,7 @@ history trends are read from.
 | floorhigh | An earlier run of the command finished below its floor: a floor a run beats is not a floor. |
 | review | The floor has stood for 20 runs or 7 days without a measurement proving it. |
 | trend | The last 5 successful runs take at least 3× the first 5, and a minute more. Told again only if it triples again. |
+| baseline | The last 5 successful runs take 1.5× the committed typical time, in total or per unit of work, and 30 s more. |
 | loop | The third run within 3 hours of one command in one directory, whichever threads ran them, when a run costs more than a fix-and-check turn should (10 minutes). Each thread is told once per burst of repeats. |
 
 A thread in a turn gets a message only when the turn ends, so a `cv -wait`
@@ -662,7 +701,7 @@ floor, its waste ratio and CPU use once it has ended, any proof of its
 floor, its commit, its usual time and its nudges. Thresholds live in `impatience.yaml`
 beside `pools.yaml` (`waste_ratio`, `no_floor_after`, `loop_runs`,
 `loop_window`, `loop_iteration`, `rechallenge_runs`, `rechallenge_days`,
-`trend_runs`, `trend_ratio`, `trend_margin`,
+`trend_runs`, `trend_ratio`, `trend_margin`, `drift_ratio`, `drift_margin`,
 `min_history`, `history_runs`, `history_window`, `slower_margin`,
 `first_look`; `enabled: false` turns nudges off). A job is first judged
 after a minute, or at its floor if that comes sooner.

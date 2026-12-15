@@ -198,6 +198,7 @@ for the rationale and prior art.
 | `-d`, `--detach` | Run as a job that outlives the calling session; prints a job id |
 | `--pool NAME`, `--needs SPEC` | Pool slot and machine-capacity gate for an ad-hoc command after `--` |
 | `-label NAME`, `-about TEXT`, `-meta KEY=VALUE` | With `-d`: name the job, say what it is for, and attach metadata (repeatable). cv also records the T3 thread, Claude or Codex session, or parent job that started it. `cv -status ID` shows it all; `cv -status -meta K=V` filters |
+| `-baseline [-reason WHY]`, `-baseline-check` | Write this machine's measured times for the cvfile's rules into the committed `<cvfile>.baseline.json` (faster freely, slower only with a logged reason), and fail a commit that loosens it without one. A detached job far over its floor there, or drifting from it per unit of work or in total, nudges its T3 thread |
 | `--webhook URL`, `--webhook-token TOK` | POST JSON completion notice when a detached job ends (or `CV_WEBHOOK_URL`/`CV_WEBHOOK_TOKEN`) |
 | `--status`, `--pools`, `--json` | Inspect detached jobs, machine-wide pools, and queued waiters |
 | `--log ID`, `--follow ID`, `--wait ID`, `--cancel ID` | Read logs, wait for completion, or stop a detached job |

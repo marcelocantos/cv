@@ -12,10 +12,13 @@ include std/go.cv
 # (🎯T2.4): the hook does not rerun the suite. Uncommitted changes are
 # counted, and the hook refuses an attestation made with any. The intent
 # ledger (bullseye.yaml) is left out: other agents file reports into it at
-# any time, and no test reads it.
-!gate:
+# any time, and no test reads it. Its floor, typical and best times are in
+# cvfile.baseline.json (🎯T43); the gate fails a commit that loosens them
+# without a logged reason.
+!gate [needs: cpu=4 mem=4G]:
     tree=$$(git rev-parse 'HEAD^{tree}')
     dirty=$$(git status --porcelain --untracked-files=no -- . ':!bullseye.yaml' | wc -l | tr -d ' ')
+    $go run ./cmd/cv -baseline-check
     $go vet ./...
     $go test ./... -race -count=1 -timeout 3h
     now=$$(git status --porcelain --untracked-files=no -- . ':!bullseye.yaml' | wc -l | tr -d ' ')
