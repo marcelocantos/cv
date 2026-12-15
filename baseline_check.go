@@ -83,12 +83,12 @@ func CheckBaseline(cvfile string) ([]string, error) {
 		versions[rev] = orEmpty(b)
 		return versions[rev], nil
 	}
-	check := func(old, cur *Baseline, label string) {
-		for _, problem := range loosenings(old, cur) {
+	check := func(old, cur *Baseline, label string, allowChain bool) {
+		for _, problem := range baselineLoosenings(old, cur, allowChain) {
 			found = append(found, label+": "+problem)
 		}
 	}
-	compare := func(from, to, label string) error {
+	compare := func(from, to, label string, allowChain bool) error {
 		a, err := read(from)
 		if err != nil {
 			return err
@@ -97,7 +97,7 @@ func CheckBaseline(cvfile string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		check(a, b, label)
+		check(a, b, label, allowChain)
 		return nil
 	}
 	for _, line := range strings.Split(log, "\n") {
@@ -106,7 +106,7 @@ func CheckBaseline(cvfile string) ([]string, error) {
 			continue
 		}
 		parent, _, _ := strings.Cut(parents, " ")
-		if err := compare(parent, commit, "commit "+shortCommit(commit)); err != nil {
+		if err := compare(parent, commit, "commit "+shortCommit(commit), false); err != nil {
 			return nil, err
 		}
 	}
@@ -121,7 +121,7 @@ func CheckBaseline(cvfile string) ([]string, error) {
 			return nil, err
 		}
 		if !slices.Contains(strings.Fields(trees), attested) {
-			if err := compare(attested, head, "since attested tree "+shortCommit(attested)); err != nil {
+			if err := compare(attested, head, "since attested tree "+shortCommit(attested), true); err != nil {
 				return nil, err
 			}
 		}
@@ -157,7 +157,7 @@ func CheckBaseline(cvfile string) ([]string, error) {
 				older++
 			}
 			previous, _, _ := strings.Cut(lines[older], "\t")
-			if err := compare(previous, commit, "amended commit "+shortCommit(commit)); err != nil {
+			if err := compare(previous, commit, "amended commit "+shortCommit(commit), true); err != nil {
 				return nil, err
 			}
 		}
@@ -166,7 +166,7 @@ func CheckBaseline(cvfile string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	check(committed, orEmpty(work), "working copy")
+	check(committed, orEmpty(work), "working copy", false)
 	return found, nil
 }
 

@@ -135,15 +135,31 @@ func TestAnInvestigatedFloorGapEscalatesAndClears(t *testing.T) {
 		t.Fatalf("only the inner step should need attention after a fast gate: %+v", jobs)
 	}
 	t.Logf("job %s finished within the limit; gate cleared", fast.id)
+	cvfile := filepath.Join(repo, "cvfile")
+	b, err := LoadBaseline(cvfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.rule("inner").Changes = []BaselineChange{{
+		At: "2099-01-01T00:00:00Z", Field: acceptedGap, From: "0s", To: "0s", Reason: "unrelated entry",
+	}}
+	if err := writeBaseline(cvfile+BaselineSuffix, b); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, repo, "commit", "-qam", "Record an unrelated future entry")
+	if jobs := attention(); len(jobs) != 1 || jobs[0].ID != secondInner.id {
+		t.Fatalf("a future entry with unrelated measurements cleared attention: %+v", jobs)
+	}
 	const reason = "The owner accepts the lookup time"
 	t.Log(command("-baseline", "-accept-gap", "inner", "-reason", reason))
-	b, err := LoadBaseline(filepath.Join(repo, "cvfile"))
+	b, err = LoadBaseline(cvfile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := b.rule("inner")
-	if r.Floor != "1s" || len(r.Changes) != 1 || r.Changes[0].Field != acceptedGap ||
-		r.Changes[0].Reason != reason || r.Changes[0].From != "1s" || r.Changes[0].To == "" {
+	if r.Floor != "1s" || len(r.Changes) != 2 || r.Changes[1].Field != acceptedGap ||
+		r.Changes[1].Reason != reason || r.Changes[1].From != "1s" || r.Changes[1].To == "" ||
+		r.Changes[1].Target != "inner" || !r.Changes[1].Step || r.Changes[1].Job != secondInner.id {
 		t.Fatalf("baseline must record the accepted time and reason: %+v", r)
 	}
 	command("-baseline-check")
@@ -156,6 +172,86 @@ func TestAnInvestigatedFloorGapEscalatesAndClears(t *testing.T) {
 		t.Fatalf("attention after acceptance: %+v", jobs)
 	}
 	t.Log("attention: empty after acceptance")
+}
+
+func TestGapAcceptanceMatchesTheMeasuredTargetAndTime(t *testing.T) {
+	now := time.Date(2026, time.December, 16, 12, 0, 0, 0, time.UTC)
+	gap := activeGap{
+		job: "42", answer: gapAnswer{At: now.Add(-time.Hour)}, measuredAt: now.Add(-time.Minute),
+		run: floorRun{Floor: Floor{Rule: "lookup", Min: time.Second}, Target: "lookup", Step: true, Actual: 4 * time.Second},
+	}
+	valid := gap.acceptance(acceptedGap, now.Add(-time.Second), "reviewed the measurement")
+	if !gap.accepted([]BaselineChange{valid}, acceptedGap, now) {
+		t.Fatal("the measured observation was rejected")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*BaselineChange)
+	}{
+		{"future", func(c *BaselineChange) { c.At = "2099-01-01T00:00:00Z" }},
+		{"before observation", func(c *BaselineChange) { c.At = now.Add(-2 * time.Minute).Format(time.RFC3339Nano) }},
+		{"another rule", func(c *BaselineChange) { c.Field = acceptedGap + ":other" }},
+		{"another target", func(c *BaselineChange) { c.Target = "sibling" }},
+		{"whole job", func(c *BaselineChange) { c.Step = false }},
+		{"another job", func(c *BaselineChange) { c.Job = "43" }},
+		{"different floor", func(c *BaselineChange) { c.From = "2s" }},
+		{"different actual", func(c *BaselineChange) { c.To = "5s" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := valid
+			tc.edit(&entry)
+			if gap.accepted([]BaselineChange{entry}, acceptedGap, now) {
+				t.Fatalf("unrelated entry closed the gap: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestAcceptanceOfRunningMeasurementSurvivesJobCompletion(t *testing.T) {
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	home, err := JobsHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := t.TempDir()
+	file := filepath.Join(repo, "cvfile.baseline.json")
+	now := time.Now()
+	run := floorRun{
+		Floor:  Floor{Min: time.Second, Rule: "gate", File: file},
+		Target: "gate", Actual: 4 * time.Second, Limit: 3 * time.Second,
+	}
+	answered := gapAnswer{At: now.Add(-time.Minute), Note: "Checked waits", Run: run}
+	gap := activeGap{job: "2", run: run, answer: answered, measuredAt: now.Add(-30 * time.Second)}
+	b := &Baseline{Rules: map[string]*BaselineRule{"gate": {
+		Floor: "1s", Reason: "one check",
+		Changes: []BaselineChange{gap.acceptance(acceptedGap, now.Add(-20*time.Second), "accepted the running measurement")},
+	}}}
+	if err := writeBaseline(file, b); err != nil {
+		t.Fatal(err)
+	}
+	gitRepo(t, repo, nil)
+	firstDir := filepath.Join(home, "1")
+	if err := os.MkdirAll(firstDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSONFile(run.scope().answerPath(firstDir), &answered); err != nil {
+		t.Fatal(err)
+	}
+	first := &JobStatus{Job: Job{ID: "1", Created: now.Add(-2 * time.Minute)}, State: JobDone,
+		Impatience: &JobImpatience{Nudges: []JobNudge{{Run: &run}}}}
+	second := &JobStatus{Job: Job{ID: "2", Created: now.Add(-40 * time.Second)}, State: JobRunning,
+		Impatience: &JobImpatience{Nudges: []JobNudge{{At: gap.measuredAt, Run: &run}}}}
+	jobs := []*JobStatus{first, second}
+	if open := activeGaps(jobs); len(open) != 0 {
+		t.Fatalf("an accepted running measurement still needs attention: %+v", open)
+	}
+	final := run
+	final.Actual = 12 * time.Second
+	second.State, second.Finished = JobDone, now.Add(-10*time.Second)
+	second.Impatience.FloorRuns = []floorRun{final}
+	if open := activeGaps(jobs); len(open) != 0 {
+		t.Fatalf("finishing reopened the accepted episode: %+v", open)
+	}
 }
 
 func TestCommittedFloorsSurviveWorkingDeletion(t *testing.T) {

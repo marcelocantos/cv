@@ -81,13 +81,16 @@ type Timing struct {
 	Machine string `json:"machine,omitempty"`
 }
 
-// BaselineChange is one loosening, with its reason.
+// BaselineChange records a loosening or a decision on a measured gap.
 type BaselineChange struct {
 	At     string `json:"at"`
 	Field  string `json:"field"`
 	From   string `json:"from"`
 	To     string `json:"to"`
 	Reason string `json:"reason"`
+	Target string `json:"target,omitempty"` // acceptance: concrete target(s) that ran
+	Step   bool   `json:"step,omitempty"`   // acceptance: the recipe inside a larger job
+	Job    string `json:"job,omitempty"`    // acceptance: the job that supplied the measurement
 }
 
 func (t *Timing) duration() time.Duration {
@@ -276,6 +279,12 @@ func (b *Baseline) rule(name string) *BaselineRule {
 // loosenings checks every old expectation and requires a matching new
 // entry for each relaxation. Prior entries are an append-only audit log.
 func loosenings(old, cur *Baseline) []string {
+	return baselineLoosenings(old, cur, false)
+}
+
+// A rewritten checkpoint can span several individually logged changes.
+// Use a chain only at that boundary. Ordinary commits log their exact diff.
+func baselineLoosenings(old, cur *Baseline, allowChain bool) []string {
 	var out []string
 	if old == nil {
 		return nil
@@ -291,7 +300,7 @@ func loosenings(old, cur *Baseline) []string {
 		label := fmt.Sprintf("rule %q", name)
 		if n == nil {
 			prior, _ := json.Marshal(o)
-			if !hasChange(top, BaselineChange{Field: "rule:" + name, From: string(prior), To: "none"}) {
+			if !hasChange(top, BaselineChange{Field: "rule:" + name, From: string(prior), To: "none"}, allowChain) {
 				out = append(out, fmt.Sprintf("%s was removed. Log %q from %q to %q in the baseline changes", label, "rule:"+name, string(prior), "none"))
 			}
 			continue
@@ -321,7 +330,7 @@ func loosenings(old, cur *Baseline) []string {
 		changes = append(changes, timingLoosenings("best", o.Best, n.Best)...)
 		changes = append(changes, timingLoosenings("typical", o.Typical, n.Typical)...)
 		for _, change := range changes {
-			if !hasChange(entries, change) {
+			if !hasChange(entries, change, allowChain) {
 				out = append(out, fmt.Sprintf("%s: %s %q → %q without a matching change", label, change.Field, change.From, change.To))
 			}
 		}
@@ -337,10 +346,20 @@ func newChanges(old, cur []BaselineChange, label string, problems *[]string) []B
 	return cur[len(old):]
 }
 
-func hasChange(entries []BaselineChange, want BaselineChange) bool {
-	return slices.ContainsFunc(entries, func(c BaselineChange) bool {
-		return c.Field == want.Field && c.From == want.From && c.To == want.To && strings.TrimSpace(c.Reason) != ""
-	})
+func hasChange(entries []BaselineChange, want BaselineChange, allowChain bool) bool {
+	reached := map[string]bool{want.From: true}
+	for _, c := range entries {
+		if c.Field != want.Field || !reached[c.From] || strings.TrimSpace(c.Reason) == "" {
+			continue
+		}
+		if c.To == want.To {
+			return true
+		}
+		if allowChain {
+			reached[c.To] = true
+		}
+	}
+	return false
 }
 
 func timingValue(t *Timing) string {

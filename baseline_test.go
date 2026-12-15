@@ -89,6 +89,38 @@ func TestBaselineChecksPendingHistoryAndAmendments(t *testing.T) {
 	}
 }
 
+func TestRewrittenAttestationAcceptsExactStepwiseChanges(t *testing.T) {
+	dir := t.TempDir()
+	cvfile := filepath.Join(dir, "cvfile")
+	gitRepo(t, dir, map[string]string{
+		"cvfile":               "!gate:\n    true\n",
+		"cvfile.baseline.json": `{"rules":{"gate":{"floor":"30s","reason":"three fixtures"}}}`,
+	})
+	tree := gitIn(t, dir, "rev-parse", "HEAD^{tree}")
+	writeFile(t, filepath.Join(dir, ".git", "gate-attestation"), "tree="+tree+"\ndirty=0\n")
+	b, err := LoadBaseline(cvfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := b.rule("gate")
+	for i, floor := range []string{"1m", "5m"} {
+		r.Changes = append(r.Changes, BaselineChange{Field: "floor", From: r.Floor, To: floor, Reason: "more fixtures"})
+		r.Floor = floor
+		if err := writeBaseline(cvfile+BaselineSuffix, b); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			gitIn(t, dir, "commit", "-qa", "--amend", "--no-edit")
+		} else {
+			gitIn(t, dir, "commit", "-qam", "second reviewed step")
+		}
+	}
+	found, err := CheckBaseline(cvfile)
+	if err != nil || len(found) != 0 {
+		t.Fatalf("rejected exact stepwise logs after rewriting the attested tree: %q, %v", found, err)
+	}
+}
+
 func TestBaselineGitFailureIsAnError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cvfile.baseline.json")

@@ -115,6 +115,7 @@ type activeGap struct {
 	job, answeredJob string
 	answer           gapAnswer
 	run              floorRun
+	measuredAt       time.Time
 }
 
 // activeGaps projects one open episode per measured rule and target from
@@ -127,11 +128,12 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 		return open
 	}
 	baselines := map[string]*Baseline{}
+	now := time.Now()
 	for _, st := range jobs {
 		if st.Impatience == nil {
 			continue
 		}
-		observe := func(run floorRun) {
+		observe := func(run floorRun, at time.Time) {
 			// A resumed job keeps its original nudge and answer. Its
 			// partial run cannot confirm or clear another job's gap.
 			if st.Attempts > 1 {
@@ -143,23 +145,41 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 				return
 			}
 			if run.Actual > run.Limit {
-				gap.job, gap.run = st.ID, run
-				open[key] = gap
+				gap.job, gap.run, gap.measuredAt = st.ID, run, at
+				b, loaded := baselines[key.File]
+				if !loaded {
+					// A draft or unreadable acceptance leaves the gap open.
+					b, _ = baselineAt(key.File, "HEAD")
+					baselines[key.File] = b
+				}
+				changes, field := key.acceptances(b)
+				if gap.accepted(changes, field, now) {
+					delete(open, key)
+				} else {
+					open[key] = gap
+				}
 			} else if st.State == JobDone {
 				delete(open, key)
 			}
 		}
-		if st.State == JobDone || st.State == JobFailed {
+		ended := st.State == JobDone || st.State == JobFailed
+		if st.State == JobRunning || ended {
+			// The owner may have accepted the nudge while the job was
+			// running. Replay that measurement before the final one.
+			for _, n := range st.Impatience.Nudges {
+				if n.Run != nil {
+					observe(*n.Run, n.At)
+				}
+			}
+		}
+		if ended {
 			for _, run := range st.Impatience.FloorRuns {
-				observe(run)
+				observe(run, st.Finished)
 			}
 		}
 		for _, n := range st.Impatience.Nudges {
 			if n.Run == nil {
 				continue
-			}
-			if st.State == JobRunning {
-				observe(*n.Run)
 			}
 			key := n.Run.scope()
 			if _, already := open[key]; already {
@@ -169,17 +189,7 @@ func activeGaps(jobs []*JobStatus) map[floorScope]activeGap {
 			if readJSONFile(key.answerPath(filepath.Join(home, st.ID)), &answer) != nil {
 				continue
 			}
-			b, loaded := baselines[key.File]
-			if !loaded {
-				// A draft acceptance is still open for review. A Git
-				// read error also leaves the case open.
-				b, _ = baselineAt(key.File, "HEAD")
-				baselines[key.File] = b
-			}
-			changes, field := key.acceptances(b)
-			if !acceptedAfter(changes, field, answer.At) {
-				open[key] = activeGap{answeredJob: st.ID, answer: answer}
-			}
+			open[key] = activeGap{answeredJob: st.ID, answer: answer}
 		}
 	}
 	for key, gap := range open {
@@ -204,15 +214,30 @@ func (s floorScope) acceptances(b *Baseline) ([]BaselineChange, string) {
 	return nil, acceptedGap
 }
 
-func acceptedAfter(changes []BaselineChange, field string, answered time.Time) bool {
+func (g activeGap) accepted(changes []BaselineChange, field string, now time.Time) bool {
+	from, to := g.run.Floor.Min.String(), g.run.Actual.String()
+	earliest := g.answer.At
+	if g.measuredAt.After(earliest) {
+		earliest = g.measuredAt
+	}
 	for _, c := range changes {
-		if c.Field == field {
-			if at, err := time.Parse(time.RFC3339Nano, c.At); err == nil && !at.Before(answered) {
-				return true
-			}
+		if c.Field != field || c.Target != g.run.Target || c.Step != g.run.Step || c.Job != g.job ||
+			c.From != from || c.To != to {
+			continue
+		}
+		if at, err := time.Parse(time.RFC3339Nano, c.At); err == nil && !at.Before(earliest) && !at.After(now) {
+			return true
 		}
 	}
 	return false
+}
+
+func (g activeGap) acceptance(field string, at time.Time, reason string) BaselineChange {
+	return BaselineChange{
+		At: at.UTC().Format(time.RFC3339Nano), Field: field, Reason: reason,
+		From: g.run.Floor.Min.String(), To: g.run.Actual.String(),
+		Target: g.run.Target, Step: g.run.Step, Job: g.job,
+	}
 }
 
 // AcceptGap logs the measured time and the owner's reason in the
@@ -244,15 +269,15 @@ func AcceptGap(cvfile, rule, reason string) error {
 		return fmt.Errorf("rule %q has no gap awaiting attention", rule)
 	}
 	sort.Slice(gaps, func(i, j int) bool { return gaps[i].run.Target < gaps[j].run.Target })
-	at := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now()
 	var forRule, aggregate []BaselineChange
 	for _, gap := range gaps {
 		run := gap.run
 		prior, field := run.scope().acceptances(b)
-		if acceptedAfter(prior, field, gap.answer.At) {
+		if gap.accepted(prior, field, now) {
 			continue
 		}
-		change := BaselineChange{At: at, Field: field, From: run.Floor.Min.String(), To: run.Actual.String(), Reason: reason}
+		change := gap.acceptance(field, now, reason)
 		if run.Aggregate {
 			aggregate = append(aggregate, change)
 		} else {

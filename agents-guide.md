@@ -604,9 +604,10 @@ If a later run of the same work is still over the limit, `cv_jobs` with
 `attention: true` shows the new measurement and your note. A successful
 run within the limit clears it. To dig further, leave it open. To accept
 the measured time, run `cv -baseline -accept-gap RULE -reason "why"`
-against that cvfile. Attention clears when you commit the change log
-entry. For a job with several goals, pass the combined rule as shown by
-`cv_jobs` (for example, `-accept-gap "build, lint"`).
+against that cvfile. Attention clears when you commit the entry for the
+measured job, target, floor and elapsed time. cv ignores future
+timestamps. For a job with several goals, pass the combined rule shown
+by `cv_jobs` (for example, `-accept-gap "build, lint"`).
 
 A run is measured against a floor, never a forecast: the least the work
 needs, from the data it moves, the CPU work, the states it explores and
@@ -648,7 +649,12 @@ which logs the change with its reason. Put `cv -baseline-check` in the
 gate. It checks each pending baseline change against its predecessor,
 including amended commits still in the local reflog, and checks the
 working copy. A clean local gate attestation anchors rewritten history.
+For that comparison, cv accepts an ordered chain of exact logged changes
+between the attested and current values.
 A shallow checkout needs its upstream in the visible first-parent history.
+A loosening already pushed upstream is outside the pending walk. A
+low-level rewrite using `commit-tree` and `reset --hard` can also
+escape when it leaves neither an amend reflog entry nor an attested predecessor.
 Changes that loosen an expectation require a new log entry with the
 exact field, previous value, new value, and reason. This applies to
 machine changes, changes to volume counters, and decreases in recorded
