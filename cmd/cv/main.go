@@ -1038,6 +1038,13 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 		} else {
 			field("floor", "none: "+ji.NoFloor)
 		}
+		if ji.Proven != "" {
+			field("proven", ji.Proven)
+		}
+		if u := ji.Use; u != nil {
+			field("cpu", fmt.Sprintf("%s over %s: %.1f of %d cores busy (load %.0f)", cv.FormatDuration(u.CPU), cv.FormatDuration(u.Wall),
+				float64(u.CPU)/float64(u.Wall), u.Cores, u.Load))
+		}
 		if u := ji.Usual; u != nil {
 			field("usual", fmt.Sprintf("%s over %d runs (%s–%s); slower past %s", cv.FormatDuration(u.Median), u.Runs,
 				cv.FormatDuration(u.Fastest), cv.FormatDuration(u.Slowest), cv.FormatDuration(u.SlowAt)))

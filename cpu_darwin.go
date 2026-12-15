@@ -1,0 +1,90 @@
+// Copyright 2026 The cv Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build darwin && cgo
+
+package cv
+
+/*
+#include <libproc.h>
+#include <sys/resource.h>
+#include <mach/mach_time.h>
+
+static int cv_pid_cpu(int pid, uint64_t *self, uint64_t *children) {
+	struct rusage_info_v2 ri;
+	if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri) != 0) {
+		return -1;
+	}
+	*self = ri.ri_user_time + ri.ri_system_time;
+	*children = ri.ri_child_user_time + ri.ri_child_system_time;
+	return 0;
+}
+
+static void cv_timebase(uint32_t *numer, uint32_t *denom) {
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	*numer = tb.numer;
+	*denom = tb.denom;
+}
+*/
+import "C"
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// treeCPU returns the CPU time used so far by root and every process
+// below it: each live process's own time and that of the children it has
+// reaped, so a process that has ended is counted once, in its parent.
+func treeCPU(root int) (time.Duration, error) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return 0, err
+	}
+	children := map[int][]int{}
+	for _, p := range procs {
+		children[int(p.Eproc.Ppid)] = append(children[int(p.Eproc.Ppid)], int(p.Proc.P_pid))
+	}
+	// rusage_info times are in mach absolute time units, which are not
+	// nanoseconds on Apple silicon.
+	var numer, denom C.uint32_t
+	C.cv_timebase(&numer, &denom)
+	var ticks uint64
+	found := false
+	for queue := []int{root}; len(queue) > 0; queue = queue[1:] {
+		pid := queue[0]
+		var self, reaped C.uint64_t
+		if C.cv_pid_cpu(C.int(pid), &self, &reaped) == 0 {
+			ticks += uint64(self) + uint64(reaped)
+			found = true
+		}
+		queue = append(queue, children[pid]...)
+	}
+	if !found {
+		return 0, fmt.Errorf("process %d is gone", root)
+	}
+	return time.Duration(float64(ticks) * float64(numer) / float64(denom)), nil
+}
+
+// loadAverage is the machine's one-minute load average.
+func loadAverage() (float64, error) {
+	raw, err := unix.SysctlRaw("vm.loadavg")
+	if err != nil {
+		return 0, err
+	}
+	// struct loadavg { fixpt_t ldavg[3]; long fscale; }
+	var la struct {
+		Ldavg  [3]uint32
+		_      uint32
+		Fscale int64
+	}
+	if err := binary.Read(bytes.NewReader(raw), binary.LittleEndian, &la); err != nil || la.Fscale == 0 {
+		return 0, fmt.Errorf("vm.loadavg: %v", err)
+	}
+	return float64(la.Ldavg[0]) / float64(la.Fscale), nil
+}

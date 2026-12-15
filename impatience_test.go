@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -239,5 +240,70 @@ func TestImpatienceSettingsAreReadAndABadLineFallsBack(t *testing.T) {
 	cfg, err = loadImpatienceConfig()
 	if err == nil || !strings.Contains(err.Error(), ":2:") || cfg != defaultImpatienceConfig() {
 		t.Fatalf("bad line: %+v, %v; want the defaults and an error naming line 2", cfg, err)
+	}
+}
+
+// floorRuns is n successful runs of a step with the given floor recorded,
+// newest first, a day apart, each taking took and keeping busy of 16 cores
+// busy.
+func floorRuns(n int, floor, took time.Duration, busy float64) []*pastRun {
+	var runs []*pastRun
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		created := now.Add(-time.Duration(i+1) * time.Hour)
+		runs = append(runs, &pastRun{id: strconv.Itoa(100 - i), dir: strconv.Itoa(100 - i), created: created, finished: created.Add(took), attempts: 1, ended: true,
+			record: &JobImpatience{Floor: &Floor{Min: floor, Rule: "gate"}, Use: &RunUse{Wall: took, CPU: time.Duration(busy * 16 * float64(took)), Cores: 16}}})
+	}
+	return runs
+}
+
+// No floor is final on its say-so: a standing floor is challenged again
+// after enough runs, unless cv's own measurement proves it.
+func TestAStandingFloorIsChallengedUntilAMeasurementProvesIt(t *testing.T) {
+	cfg := defaultImpatienceConfig()
+	w := &jobWatch{cfg: cfg, dir: t.TempDir(), now: func() time.Time { return time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC) }}
+	floor := &Floor{Min: 30 * time.Second, Rule: "gate", Reason: "replays 3 fixtures"}
+
+	if r := w.reviewFloor(floor, floorRuns(cfg.RechallengeRuns-2, floor.Min, 5*time.Minute, 0.05)); r != nil {
+		t.Fatalf("challenged after %d runs in a day: %+v", cfg.RechallengeRuns-1, r)
+	}
+	r := w.reviewFloor(floor, floorRuns(cfg.RechallengeRuns-1, floor.Min, 5*time.Minute, 0.05))
+	if r == nil || r.cycle != 1 || r.runs != cfg.RechallengeRuns || r.ratio != 10 || r.anchor.id != strconv.Itoa(100-cfg.RechallengeRuns+2) {
+		t.Fatalf("review at run %d: %+v", cfg.RechallengeRuns, r)
+	}
+	text := w.reviewText(floor, r)
+	for _, want := range []string{"has stood for 20 runs", "take 10× it", "I think it can come down", "split a model", "kept 0.8 of 16 cores busy", "points at waiting or serial work", "3 runs in a row sit within 1.5× it with 75% of the cores busy"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("review text lacks %q:\n%s", want, text)
+		}
+	}
+
+	// At the floor with the cores busy: proven, not challenged.
+	if r := w.reviewFloor(floor, floorRuns(cfg.RechallengeRuns-1, floor.Min, 36*time.Second, 0.9)); r != nil {
+		t.Fatalf("a floor its runs meet with the cores busy was challenged: %+v", r)
+	}
+	if !strings.Contains(w.record.Proven, "at 1.2×, 90% of cores busy") {
+		t.Fatalf("proof recorded as %q", w.record.Proven)
+	}
+
+	// Runs under an earlier floor value do not count toward this one.
+	runs := append(floorRuns(3, floor.Min, 5*time.Minute, 0.05), floorRuns(30, time.Minute, 5*time.Minute, 0.05)[3:]...)
+	if r := w.reviewFloor(floor, runs); r != nil {
+		t.Fatalf("runs under the old floor counted toward the new one: %+v", r)
+	}
+}
+
+func TestAnIdleRunSaysSo(t *testing.T) {
+	idle := &RunUse{Wall: 40 * time.Minute, CPU: 40 * time.Minute, Cores: 16, Load: 3}
+	if d := idle.describe(); !strings.Contains(d, "kept 1.0 of 16 cores busy") || !strings.Contains(d, "points at waiting or serial work") || strings.Contains(d, "starved") {
+		t.Fatalf("idle run: %s", d)
+	}
+	starved := &RunUse{Wall: 40 * time.Minute, CPU: 40 * time.Minute, Cores: 16, Load: 90}
+	if d := starved.describe(); !strings.Contains(d, "load was 90, so it may also have been starved") {
+		t.Fatalf("starved run: %s", d)
+	}
+	busy := &RunUse{Wall: 10 * time.Minute, CPU: 140 * time.Minute, Cores: 16, Load: 14}
+	if d := busy.describe(); strings.Contains(d, "points at") {
+		t.Fatalf("busy run: %s", d)
 	}
 }

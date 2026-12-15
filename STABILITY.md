@@ -124,7 +124,7 @@ Recursive definitions (`foo = $foo bar`) are a parse error — **Stable**.
 | `[gate: "prompt"]` annotation | human gate: the rule waits for an owner decision (DESIGN.md §12) | **Needs review** — added since v0.10 |
 | `[until: <cmd>]` annotation | check command that satisfies a gate; requires `[gate:]` | **Needs review** — added since v0.10 |
 | `[gate-timeout: <dur>]` annotation | bounds how long a gate waits; requires `[gate:]` | **Needs review** — added since v0.10 |
-| `[floor: <dur> "<reason>"]` annotation | the least the recipe's work needs, and why; the reason is required, and a floor counts only as committed at git HEAD (the lower of HEAD's and the working cvfile's). A job far over it nudges its T3 thread once (🎯T43) | **Needs review** — new |
+| `[floor: <dur> "<reason>"]` annotation | the least the recipe's work needs across the machine's cores (its critical path), and why; the reason is required, and a floor counts only as committed at git HEAD (the lower of HEAD's and the working cvfile's). A job far over it nudges its T3 thread once with its CPU use; a standing floor is re-challenged every 20 runs or 7 days until cv's measurement proves it (🎯T43) | **Needs review** — new |
 | Unknown bracketed annotation | `target [bogus]: ...` is a parse error naming the known annotations | **Needs review** — new in v0.21; previously became a target name |
 | Recipe prefix `@` (silent) | **Stable** |
 | Recipe prefix `-` (ignore errors) | **Stable** |

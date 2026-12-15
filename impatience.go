@@ -9,10 +9,13 @@
 // What a run is measured against is a floor, never a forecast. A floor,
 // `[floor: 30s "why"]` on a cvfile rule, is the least the work needs: the
 // data it moves, the CPU work, the states it explores, the waits it makes
-// on purpose. A nudge reports the waste ratio, the run's time over its
-// floor, so a step that reliably runs at 40× its floor is nudged however
-// predictable it is. Checking a run against its owner's prediction would
-// only test the prediction.
+// on purpose, laid out across the machine's cores, so the critical path,
+// not the sum of the steps. A nudge reports the waste ratio, the run's
+// time over its floor, so a step that reliably runs at 40× its floor is
+// nudged however predictable it is. Checking a run against its owner's
+// prediction would only test the prediction. A nudge also says how many
+// of the cores the run kept busy: a long run with low CPU use points at
+// waiting or serial work.
 //
 // The agent whose run is measured cannot move its own floor to quiet a
 // nudge. A floor counts only as committed: cv uses the lower of the working
@@ -25,7 +28,12 @@
 // its own usual, and a nudge about that still says the usual is no
 // standard.
 //
-// Six conditions nudge, each once:
+// No floor is final on its say-so. Every rechallenge_runs runs or
+// rechallenge_days days a standing floor is challenged again, briefly:
+// can the work itself shrink? It stops only when cv's own measurement
+// proves the floor: recent runs within 1.5× it with most cores busy.
+//
+// Seven conditions nudge, each once:
 //
 //   - waste: the job has run more than waste_ratio × its floor;
 //   - step: an inner cvfile step has run more than waste_ratio × its floor;
@@ -33,6 +41,8 @@
 //     command, directory and thread);
 //   - slower: the job has run past the top of its usual range;
 //   - floorhigh: earlier runs of the command finished below its floor;
+//   - review: a floor has stood for rechallenge_runs runs or
+//     rechallenge_days days without a measurement proving it;
 //   - loop: the same long command is run again and again in one
 //     directory, when one turn of a fix should cost minutes. The runs
 //     count whichever thread started them, because successive workers on
@@ -59,6 +69,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -66,6 +77,9 @@ import (
 	"sync"
 	"time"
 )
+
+// errNoCPUReading: this platform gives cv no process CPU times.
+var errNoCPUReading = errors.New("cv cannot read process CPU time on this platform")
 
 // Floor is the least a step needs, declared on its cvfile rule with why.
 type Floor struct {
@@ -87,7 +101,7 @@ func ParseFloor(value string) (*Floor, error) {
 	durText, reason, _ := strings.Cut(value, " ")
 	d, err := time.ParseDuration(durText)
 	if err != nil || d <= 0 {
-		return nil, fmt.Errorf("want the least the work needs and why, such as 30s \"replays 3 fixtures, no network\"")
+		return nil, fmt.Errorf("want the least the work needs across the machine's cores, and why, such as 30s \"replays 3 fixtures, no network\"")
 	}
 	reason = unquote(strings.TrimSpace(reason))
 	if reason == "" {
@@ -141,6 +155,15 @@ type impatienceConfig struct {
 	LoopRuns      int
 	LoopWindow    time.Duration
 	LoopIteration time.Duration
+	// A standing floor is challenged again every RechallengeRuns runs or
+	// RechallengeDays, unless cv has measured it: the last ProofRuns
+	// successful runs within ProofRatio × the floor with at least
+	// ProofBusy of the cores busy.
+	RechallengeRuns int
+	RechallengeDays time.Duration
+	ProofRuns       int
+	ProofRatio      float64
+	ProofBusy       float64
 	// CheckEvery is how often a running job looks at itself.
 	CheckEvery time.Duration
 }
@@ -160,7 +183,14 @@ func defaultImpatienceConfig() impatienceConfig {
 		LoopRuns:      3,
 		LoopWindow:    3 * time.Hour,
 		LoopIteration: 10 * time.Minute,
-		CheckEvery:    15 * time.Second,
+
+		RechallengeRuns: 20,
+		RechallengeDays: 7 * 24 * time.Hour,
+		ProofRuns:       3,
+		ProofRatio:      1.5,
+		ProofBusy:       0.75,
+
+		CheckEvery: 15 * time.Second,
 	}
 }
 
@@ -249,6 +279,14 @@ func loadImpatienceConfig() (impatienceConfig, error) {
 			err = dur(&read.LoopIteration)
 		case key == "check_every":
 			err = dur(&read.CheckEvery)
+		case key == "rechallenge_runs":
+			err = count(&read.RechallengeRuns)
+		case key == "rechallenge_days":
+			if v, perr := strconv.ParseFloat(value, 64); perr != nil || v <= 0 {
+				err = bad("a number of days")
+			} else {
+				read.RechallengeDays = time.Duration(v * float64(24*time.Hour))
+			}
 		default:
 			err = fmt.Errorf("%s:%d: unknown key %q; using the defaults", path, n, key)
 		}
@@ -259,9 +297,40 @@ func loadImpatienceConfig() (impatienceConfig, error) {
 	return read, sc.Err()
 }
 
+// RunUse is what a run used of the machine.
+type RunUse struct {
+	Wall  time.Duration `json:"wall" jsonschema:"the run's time, in nanoseconds"`
+	CPU   time.Duration `json:"cpu" jsonschema:"CPU time used by the job and every process below it, in nanoseconds"`
+	Cores int           `json:"cores" jsonschema:"the machine's cores"`
+	Load  float64       `json:"load,omitempty" jsonschema:"the machine's one-minute load average when it was measured"`
+}
+
+// Busy is the share of the machine's cores the run kept busy.
+func (u *RunUse) Busy() float64 {
+	if u == nil || u.Wall <= 0 || u.Cores <= 0 {
+		return 0
+	}
+	return float64(u.CPU) / float64(u.Wall) / float64(u.Cores)
+}
+
+func (u *RunUse) describe() string {
+	load := ""
+	if u.Load > float64(u.Cores) {
+		load = fmt.Sprintf("; the machine's load was %.0f, so it may also have been starved", u.Load)
+	}
+	s := fmt.Sprintf("kept %.1f of %d cores busy%s", float64(u.CPU)/float64(u.Wall), u.Cores, load)
+	if u.Busy() < 0.25 {
+		s += ". A long run with most cores idle points at waiting or serial work"
+	}
+	return s
+}
+
 // JobImpatience is what a job's impatience left on its record.
 type JobImpatience struct {
 	Floor *Floor `json:"floor,omitempty" jsonschema:"the committed floor the job is measured against"`
+	// Proven says how cv's own measurement proves the floor, when it does.
+	Proven string  `json:"proven,omitempty" jsonschema:"how cv's measurement of recent runs proves the floor, when it does"`
+	Use    *RunUse `json:"use,omitempty" jsonschema:"what the run used of the machine, recorded when it ends"`
 	// NoFloor says why the job has none.
 	NoFloor string     `json:"no_floor,omitempty" jsonschema:"why the job has no floor"`
 	Usual   *Usual     `json:"usual,omitempty" jsonschema:"what earlier runs took; spots a slower run, never says what is acceptable"`
@@ -270,7 +339,7 @@ type JobImpatience struct {
 
 // JobNudge is one nudge.
 type JobNudge struct {
-	Kind      string    `json:"kind" jsonschema:"waste, step, nofloor, slower, floorhigh or loop"`
+	Kind      string    `json:"kind" jsonschema:"waste, step, nofloor, slower, floorhigh, review or loop"`
 	At        time.Time `json:"at"`
 	Thread    string    `json:"thread,omitempty" jsonschema:"the T3 thread it was sent to"`
 	Delivered bool      `json:"delivered"`
@@ -298,6 +367,7 @@ const (
 	nudgeNoFloor   = "nofloor"
 	nudgeSlower    = "slower"
 	nudgeFloorHigh = "floorhigh"
+	nudgeReview    = "review"
 	nudgeLoop      = "loop"
 
 	impatienceRecord = "impatience.json"
@@ -307,7 +377,8 @@ const (
 )
 
 // usualSuspects is what a nudge offers as places to start looking.
-const usualSuspects = "Usual suspects: wall-clock waits (sleeps, timeouts, polling: use a fake clock); serial work that could run in parallel; " +
+const usualSuspects = "Usual suspects: wall-clock waits (sleeps, timeouts, polling: use a fake clock); " +
+	"serial work that could run in parallel, including the less obvious kind (tests run one after another because they share a database can each use their own customer id, tenant or database and run at once); " +
 	"rebuilding or re-provisioning from scratch; combinatorial blow-up (a TLC state space: split it into disjoint machines that interact over a few transitions); " +
 	"unchanged work re-run instead of cached; the slow full gate used as the inner loop."
 
@@ -427,6 +498,7 @@ type pastRun struct {
 	attempts int
 	ended    bool // done or failed (it wrote a result)
 	queued   time.Duration
+	record   *JobImpatience
 }
 
 func (r *pastRun) took() time.Duration { return r.finished.Sub(r.created) - r.queued }
@@ -491,7 +563,7 @@ func readHistory(home, id, workDir string, command []string, since time.Time) []
 		if j.Origin == nil {
 			j.Origin = jobOriginFromEnv(j.Env)
 		}
-		r := &pastRun{id: j.ID, dir: dir, owner: jobOwner(j.Origin), created: j.Created, attempts: j.Attempts}
+		r := &pastRun{id: j.ID, dir: dir, owner: jobOwner(j.Origin), created: j.Created, attempts: j.Attempts, record: readJobImpatience(dir)}
 		var res jobResult
 		if !fileExists(filepath.Join(dir, "cancelled")) && readJSONFile(filepath.Join(dir, "result"), &res) == nil {
 			r.ended, r.exitCode, r.finished = true, res.ExitCode, res.Finished
@@ -692,6 +764,7 @@ type jobWatch struct {
 	target func() (cliPath, thread string)
 
 	commits committedFloors // used by the watching goroutine only
+	sending sync.WaitGroup  // nudges being sent
 
 	mu         sync.Mutex
 	hist       *watchHistory // read once, at the first look
@@ -768,8 +841,42 @@ func startJobWatch(id, dir string) func() {
 	currentWatch = w
 	watchMu.Unlock()
 	go w.run()
-	// The job's end does not wait for a nudge being sent.
-	return func() { close(w.stop) }
+	return w.finish
+}
+
+// nudgeSendGrace bounds how long a job's end waits for a nudge it is
+// sending.
+const nudgeSendGrace = 5 * time.Second
+
+// finish stops the watch and records what the run used of the machine.
+// Every process the job started has been reaped by now, so the job's own
+// CPU reading counts them all.
+func (w *jobWatch) finish() {
+	close(w.stop)
+	sent := make(chan struct{})
+	go func() { w.sending.Wait(); close(sent) }()
+	select {
+	case <-sent:
+	case <-time.After(nudgeSendGrace):
+	}
+	use := w.use(0)
+	w.mu.Lock()
+	w.record.Use = use
+	w.mu.Unlock()
+	w.save()
+}
+
+// use measures what the run has used of the machine so far, not counting
+// queued time; nil when this platform cannot say.
+func (w *jobWatch) use(queued time.Duration) *RunUse {
+	cpu, err := treeCPU(os.Getpid())
+	wall := w.now().Sub(w.start) - queued
+	if err != nil || wall <= 0 {
+		return nil
+	}
+	u := &RunUse{Wall: wall, CPU: cpu, Cores: runtime.NumCPU()}
+	u.Load, _ = loadAverage()
+	return u
 }
 
 // jobT3Target returns the T3 thread a job's end-of-job notice goes to.
@@ -833,8 +940,13 @@ func (w *jobWatch) run() {
 			return true
 		}
 	}
-	if !wait(w.cfg.FirstLook - w.now().Sub(w.start)) {
-		return
+	// A job with a floor is first looked at once it reaches its floor, if
+	// that comes before FirstLook: a short step can waste as much, in
+	// proportion, as a long one.
+	for w.now().Sub(w.start) < min(w.cfg.FirstLook, w.rawFloor()) {
+		if !wait(min(time.Second, w.cfg.CheckEvery)) {
+			return
+		}
 	}
 	w.firstLook()
 	for {
@@ -843,6 +955,24 @@ func (w *jobWatch) run() {
 			return
 		}
 	}
+}
+
+// rawFloor is the sum of the job's goals' floors as written, before they
+// are checked against git, or FirstLook when a goal has none.
+func (w *jobWatch) rawFloor() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.goalFloors) == 0 {
+		return w.cfg.FirstLook
+	}
+	var sum time.Duration
+	for _, f := range w.goalFloors {
+		if f == nil {
+			return w.cfg.FirstLook
+		}
+		sum += f.Min
+	}
+	return sum
 }
 
 // watchHistory is history and what it settles, read once.
@@ -920,8 +1050,88 @@ func (w *jobWatch) firstLook() {
 	if floor != nil {
 		if oldest, fastest := beatenBy(h.runs, floor.Min); oldest != nil {
 			w.nudge(nudgeFloorHigh+"-"+shortHash(owner+"\x00"+floor.Min.String()), oldest.dir, w.floorHighText(floor, fastest))
+		} else if r := w.reviewFloor(floor, h.runs); r != nil {
+			w.nudge(fmt.Sprintf("%s-%s-%d", nudgeReview, shortHash(floor.Rule+"\x00"+floor.Min.String()), r.cycle), r.anchor.dir, w.reviewText(floor, r))
 		}
 	}
+}
+
+// floorReview is a standing floor due to be challenged again.
+type floorReview struct {
+	runs   int           // runs of the command since the floor took this value
+	since  time.Duration // how long ago the first of them started
+	cycle  int           // which challenge this is: one per period
+	anchor *pastRun      // the first run measured against this floor
+	ratio  float64       // median time over the floor, of the runs cv has
+	use    *RunUse       // the newest run's use, if recorded
+}
+
+// reviewFloor says whether floor is due to be challenged again: it has
+// been the floor for RechallengeRuns runs or RechallengeDays, and cv's own
+// measurement does not prove it. Proof is the last ProofRuns successful
+// runs each within ProofRatio × the floor with ProofBusy of the cores busy;
+// it is recorded on the job.
+func (w *jobWatch) reviewFloor(floor *Floor, runs []*pastRun) *floorReview {
+	var streak []*pastRun // newest first
+	for _, r := range runs {
+		if r.record != nil && r.record.Floor != nil && r.record.Floor.Rule == floor.Rule && r.record.Floor.Min != floor.Min {
+			break
+		}
+		streak = append(streak, r)
+	}
+	for len(streak) > 0 {
+		r := streak[len(streak)-1]
+		if r.record != nil && r.record.Floor != nil && r.record.Floor.Min == floor.Min {
+			break
+		}
+		streak = streak[:len(streak)-1] // before the floor was first seen
+	}
+	if len(streak) == 0 {
+		return nil
+	}
+	var proof []string
+	var ratios []time.Duration
+	for _, r := range streak {
+		if r.succeeded() {
+			ratios = append(ratios, time.Duration(float64(r.took())/float64(floor.Min)*1000))
+		}
+	}
+	for _, r := range streak {
+		if !r.succeeded() {
+			continue
+		}
+		if r.record == nil || r.record.Use == nil || float64(r.took()) > w.cfg.ProofRatio*float64(floor.Min) || r.record.Use.Busy() < w.cfg.ProofBusy {
+			proof = nil
+			break
+		}
+		proof = append(proof, fmt.Sprintf("job %s at %s, %.0f%% of cores busy", r.id, times(float64(r.took())/float64(floor.Min)), 100*r.record.Use.Busy()))
+		if len(proof) == w.cfg.ProofRuns {
+			break
+		}
+	}
+	if len(proof) >= w.cfg.ProofRuns {
+		w.mu.Lock()
+		w.record.Proven = "the last runs sit at the floor with the cores busy: " + strings.Join(proof, "; ")
+		w.mu.Unlock()
+		w.save()
+		return nil
+	}
+	first := streak[len(streak)-1]
+	rv := &floorReview{runs: len(streak) + 1, since: w.now().Sub(first.created), anchor: first}
+	rv.cycle = max(rv.runs/w.cfg.RechallengeRuns, int(rv.since/w.cfg.RechallengeDays))
+	if rv.cycle < 1 {
+		return nil
+	}
+	if len(ratios) > 0 {
+		rv.ratio = float64(medianDuration(ratios)) / 1000
+	}
+	for _, r := range streak {
+		if r.record != nil && r.record.Use != nil {
+			rv.use = r.record.Use
+			break
+		}
+	}
+	return rv
 }
 
 func (w *jobWatch) check() {
@@ -952,7 +1162,7 @@ func (w *jobWatch) check() {
 			continue
 		}
 		if eff, _ := w.commits.effective(s.floor); eff != nil && s.ran > time.Duration(float64(eff.Min)*ratio) {
-			w.nudge(condition, w.dir, w.stepText(s.target, s.ran, eff))
+			w.nudge(condition, w.dir, w.stepText(s.target, s.ran, eff, w.use(0)))
 		}
 	}
 
@@ -974,13 +1184,14 @@ func (w *jobWatch) check() {
 		return
 	}
 	ran := elapsed - queued
+	use := w.use(queued)
 	if dueWaste && ran > wasteAt {
-		w.nudge(nudgeWaste, w.dir, w.wasteText(ran, queued, floor, usual))
+		w.nudge(nudgeWaste, w.dir, w.wasteText(ran, queued, floor, usual, use))
 	} else if dueSlower && ran > usual.SlowAt {
-		w.nudge(nudgeSlower, w.dir, w.slowerText(ran, floor, usual))
+		w.nudge(nudgeSlower, w.dir, w.slowerText(ran, floor, usual, use))
 	}
 	if dueNoFloor && ran > w.cfg.NoFloorAfter {
-		w.nudge(nudgeNoFloor, noFloorAnchor, w.noFloorText(ran, usual))
+		w.nudge(nudgeNoFloor, noFloorAnchor, w.noFloorText(ran, usual, use))
 	}
 }
 
@@ -1022,6 +1233,8 @@ func (w *jobWatch) nudge(condition, anchorDir, text string) {
 	fmt.Fprintf(f, "job %s\n", w.id)
 	f.Close()
 
+	w.sending.Add(1)
+	defer w.sending.Done()
 	kind, _, _ := strings.Cut(condition, "-")
 	n := JobNudge{Kind: kind, At: w.now(), Text: text}
 	cliPath, thread := w.target()
@@ -1075,6 +1288,15 @@ func (w *jobWatch) nowRunning() string {
 	return " Now running: " + strings.Join(parts, ", ") + "."
 }
 
+// useSentence says how much of the machine a run kept busy, or nothing
+// when cv could not measure it.
+func useSentence(subject string, u *RunUse) string {
+	if u == nil {
+		return ""
+	}
+	return fmt.Sprintf(" %s %s.", subject, u.describe())
+}
+
 func times(ratio float64) string {
 	if ratio >= 10 {
 		return fmt.Sprintf("%.0f×", ratio)
@@ -1082,7 +1304,7 @@ func times(ratio float64) string {
 	return fmt.Sprintf("%.1f×", ratio)
 }
 
-func (w *jobWatch) wasteText(ran, queued time.Duration, floor *Floor, usual *Usual) string {
+func (w *jobWatch) wasteText(ran, queued time.Duration, floor *Floor, usual *Usual, use *RunUse) string {
 	q := ""
 	if queued >= time.Minute {
 		q = fmt.Sprintf(", not counting %s queued for a slot", FormatDuration(queued))
@@ -1091,22 +1313,22 @@ func (w *jobWatch) wasteText(ran, queued time.Duration, floor *Floor, usual *Usu
 	if usual != nil {
 		predictable = fmt.Sprintf(" It usually takes %s, %s its floor: predictable is not fast.", usual.describe(), times(float64(usual.Median)/float64(floor.Min)))
 	}
-	return fmt.Sprintf("cv: job %s (%s) has run %s%s, %s %s. Something doesn't feel right.%s%s\n"+
+	return fmt.Sprintf("cv: job %s (%s) has run %s%s, %s %s. Something doesn't feel right.%s%s%s\n"+
 		"Find where the time goes before running it again. %s\n%s",
-		w.id, w.what(), FormatDuration(ran), q, times(float64(ran)/float64(floor.Min)), floor.describe(), predictable, w.nowRunning(), usualSuspects, nudgeFooter)
+		w.id, w.what(), FormatDuration(ran), q, times(float64(ran)/float64(floor.Min)), floor.describe(), useSentence("So far it has", use), predictable, w.nowRunning(), usualSuspects, nudgeFooter)
 }
 
-func (w *jobWatch) slowerText(ran time.Duration, floor *Floor, usual *Usual) string {
+func (w *jobWatch) slowerText(ran time.Duration, floor *Floor, usual *Usual, use *RunUse) string {
 	standard := " Its usual is no standard either: no floor is committed, so nothing says even that is acceptable."
 	if floor != nil {
 		standard = fmt.Sprintf(" Its usual is no standard either: it is %s %s.", times(float64(usual.Median)/float64(floor.Min)), floor.describe())
 	}
-	return fmt.Sprintf("cv: job %s (%s) has run %s, slower than its usual %s.%s Something doesn't feel right.%s\n"+
+	return fmt.Sprintf("cv: job %s (%s) has run %s, slower than its usual %s.%s Something doesn't feel right.%s%s\n"+
 		"Find the cause before running it again. %s\n%s",
-		w.id, w.what(), FormatDuration(ran), usual.describe(), standard, w.nowRunning(), usualSuspects, nudgeFooter)
+		w.id, w.what(), FormatDuration(ran), usual.describe(), standard, useSentence("So far it has", use), w.nowRunning(), usualSuspects, nudgeFooter)
 }
 
-func (w *jobWatch) noFloorText(ran time.Duration, usual *Usual) string {
+func (w *jobWatch) noFloorText(ran time.Duration, usual *Usual, use *RunUse) string {
 	w.mu.Lock()
 	why := w.record.NoFloor
 	w.mu.Unlock()
@@ -1114,10 +1336,10 @@ func (w *jobWatch) noFloorText(ran time.Duration, usual *Usual) string {
 	if usual != nil {
 		past = fmt.Sprintf(" It has usually taken %s; that only says it has been slow, not how fast it could be.", usual.describe())
 	}
-	return fmt.Sprintf("cv: job %s (%s) has run %s with no floor to measure it against (%s), so nobody can tell how much of that is waste.%s%s\n"+
-		"What is the least this work needs: the data it moves, the CPU work, the states it explores, the waits it makes on purpose? "+
+	return fmt.Sprintf("cv: job %s (%s) has run %s with no floor to measure it against (%s), so nobody can tell how much of that is waste.%s%s%s\n"+
+		"What is the least this work needs: the data it moves, the CPU work, the states it explores, the waits it makes on purpose, laid out across %d cores (the critical path, not the sum of the steps)? "+
 		"Declare that on its cvfile rule and commit it: `[floor: 30s \"why\"]`. A floor is not a forecast of this run. If it could take far less, find the cause. %s\n%s",
-		w.id, w.what(), FormatDuration(ran), why, past, w.nowRunning(), usualSuspects, nudgeFooter)
+		w.id, w.what(), FormatDuration(ran), why, useSentence("So far it has", use), past, w.nowRunning(), runtime.NumCPU(), usualSuspects, nudgeFooter)
 }
 
 func (w *jobWatch) floorHighText(floor *Floor, fastest *pastRun) string {
@@ -1146,6 +1368,12 @@ func (w *jobWatch) loopText(f *loopFinding) string {
 		floor = fmt.Sprintf(" That is %s %s.", times(float64(f.cost)/float64(w.floor.Min)), w.floor.describe())
 	}
 	w.mu.Unlock()
+	for _, r := range f.runs {
+		if r.record != nil && r.record.Use != nil {
+			floor += useSentence(fmt.Sprintf("Job %s", r.id), r.record.Use)
+			break
+		}
+	}
 	return fmt.Sprintf("cv: job %s is run %d of %s in %s (earlier: %s%s). Each run costs about %s (%s), "+
 		"but one turn of a fix-and-check loop should cost about %s.%s Something doesn't feel right.\n"+
 		"Find what makes each turn slow before running it again. %s Put a fast check that catches this fault first, and run the full gate once, at the end.\n%s",
@@ -1153,10 +1381,22 @@ func (w *jobWatch) loopText(f *loopFinding) string {
 		FormatDuration(w.cfg.LoopIteration), floor, usualSuspects, nudgeFooter)
 }
 
-func (w *jobWatch) stepText(target string, ran time.Duration, floor *Floor) string {
-	return fmt.Sprintf("cv: job %s (%s): step `%s` has run %s, %s %s. Something doesn't feel right.\n"+
+func (w *jobWatch) stepText(target string, ran time.Duration, floor *Floor, use *RunUse) string {
+	return fmt.Sprintf("cv: job %s (%s): step `%s` has run %s, %s %s. Something doesn't feel right.%s\n"+
 		"Find where the time goes before running it again. %s\n%s",
-		w.id, w.what(), target, FormatDuration(ran), times(float64(ran)/float64(floor.Min)), floor.describe(), usualSuspects, nudgeFooter)
+		w.id, w.what(), target, FormatDuration(ran), times(float64(ran)/float64(floor.Min)), floor.describe(), useSentence("So far the job has", use), usualSuspects, nudgeFooter)
+}
+
+func (w *jobWatch) reviewText(floor *Floor, r *floorReview) string {
+	ran := ""
+	if r.ratio > 0 {
+		ran = fmt.Sprintf(", and its runs take %s it", times(r.ratio))
+	}
+	return fmt.Sprintf("cv: job %s (%s): %s has stood for %d runs over %s%s.%s I think it can come down. "+
+		"Can the work itself shrink: split a model into disjoint machines, give each test its own data so they run at once, cache what has not changed? "+
+		"Lower the floor and commit it, or let a measurement prove it: cv accepts a floor once %d runs in a row sit within %s it with %.0f%% of the cores busy.\n%s",
+		w.id, w.what(), floor.describe(), r.runs, FormatDuration(r.since), ran, useSentence("The last measured run", r.use),
+		w.cfg.ProofRuns, times(w.cfg.ProofRatio), 100*w.cfg.ProofBusy, nudgeFooter)
 }
 
 // FormatDuration writes a duration the way a person says it: 45s, 7m30s,

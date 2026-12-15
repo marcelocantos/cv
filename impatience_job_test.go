@@ -102,7 +102,7 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	config := t.TempDir()
 	t.Setenv("CV_CONFIG_HOME", config)
 	if err := os.WriteFile(filepath.Join(config, impatienceFileName), []byte(
-		"first_look: 1s\ncheck_every: 100ms\nwaste_ratio: 3\nno_floor_after: 2s\nloop_iteration: 1s\nloop_window: 1h\nmin_history: 3\n"), 0o644); err != nil {
+		"first_look: 1s\ncheck_every: 100ms\nwaste_ratio: 3\nno_floor_after: 2s\nloop_iteration: 1s\nloop_window: 1h\nmin_history: 3\nrechallenge_runs: 4\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t3, sent := recordingT3(t)
@@ -156,7 +156,7 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 		}
 	}
 	onlyNudge(t, nudgesSent(t, sent, waste.id), "waste", "`cv gate` in", "× its floor of 1s (on `gate`: \"a probe that should be instant\")",
-		"Find where the time goes before running it again", "fake clock")
+		"So far it has kept 0.0 of", "points at waiting or serial work", "Find where the time goes before running it again", "fake clock", "their own customer id, tenant or database")
 	onlyNudge(t, nudgesSent(t, sent, padded.id), "uncommitted raise", "its floor of 1s", "the working cvfile raises it to 1m, which counts once committed")
 	onlyNudge(t, nudgesSent(t, sent, step.id), "step", "`cv all` in", "step `inner`", "\"a lookup that should be instant\"")
 	onlyNudge(t, nudgesSent(t, sent, command.id), "no floor", "`sleep 6` in", "no floor to measure it against", "a command has no floor",
@@ -173,6 +173,9 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	}
 	if r := toMCPJob(st, "").WasteRatio; r < 5 {
 		t.Fatalf("waste ratio %v; want the six-second run over a one-second floor", r)
+	}
+	if u := st.Impatience.Use; u == nil || u.Wall < 5*time.Second || u.Cores < 1 || u.Busy() > 0.25 {
+		t.Fatalf("the sleeping job's recorded use: %+v; want its wall time and almost no CPU", u)
 	}
 
 	// The missing floor is asked about once per command, not every run.
@@ -196,7 +199,8 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	}
 
 	// The third long run of one command is a loop; the fourth, in the same
-	// burst, says nothing more to the same thread.
+	// burst, says nothing more about it, but its floor has now stood for
+	// rechallenge_runs runs with no measurement proving it.
 	var loops []impatientJob
 	for i := 0; i < 4; i++ {
 		j := startImpatientJob(t, cv, repo, t3, "turn")
@@ -211,6 +215,8 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 		case 2:
 			onlyNudge(t, msgs, "third run", "is run 3 of", "one turn of a fix-and-check loop should cost about 1s",
 				"× its floor of 2s", "run the full gate once, at the end")
+		case 3:
+			onlyNudge(t, msgs, "floor re-challenged", "has stood for 4 runs", "I think it can come down", "cores busy")
 		default:
 			if len(msgs) != 0 {
 				t.Fatalf("loop run %d nudged: %q", i+1, msgs)

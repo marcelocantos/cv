@@ -599,7 +599,11 @@ stops or slows the job.
 
 A run is measured against a floor, never a forecast. Declare on the rule
 the least its work needs, from the data it moves, the CPU work, the states
-it explores and the waits it makes on purpose, with the reason:
+it explores and the waits it makes on purpose, with the reason. Lay that
+work out across the machine's cores: the floor is the critical path, not
+the sum of the steps. Tests run one after another only because they share
+a database can each use their own key (customer id, tenant or database)
+and run at once.
 
 ```
 !test [floor: 20s "unit tests: no network, no large data, 3 s of CPU"]: build
@@ -607,7 +611,11 @@ it explores and the waits it makes on purpose, with the reason:
 ```
 
 cv reports the waste ratio, the run's time over its floor. A step that
-reliably runs at 40× its floor is nudged, however predictable it is.
+reliably runs at 40× its floor is nudged, however predictable it is. Each
+nudge also says how many cores the run kept busy (CPU time of the job and
+every process below it, over its time), with the machine's load: a long
+run with most cores idle points at waiting or serial work. Work inside a
+Docker VM is not counted.
 
 A floor counts only once committed. cv uses the lower of the working
 cvfile's floor and the one at git HEAD: a floor moves down at once, and up
@@ -615,6 +623,12 @@ only by a commit, visible as a diff with its reason. Raising a floor to
 quiet a nudge does nothing until that commit. There is no command-line
 floor, so a long ad-hoc command (`cv -d -- cmd`) is asked to become a
 cvfile rule with one.
+
+No floor is final on its say-so. Every 20 runs or 7 days a standing
+floor is challenged again, in a few lines: can the work itself shrink
+(split a model, isolate data, cache)? cv stops asking only when its own
+measurement proves the floor: 3 successful runs in a row within 1.5× it
+with 75% of the cores busy. The proof shows on the job.
 
 History never says what is acceptable. cv learns a command's usual time
 from its earlier successful runs in the same directory (at least 3) only
@@ -627,18 +641,20 @@ to spot a run slower than usual, and to catch a floor that runs beat.
 | nofloor | The job has run 10 minutes with no committed floor. Asked once per command, directory and thread. |
 | slower | The job has run past the top of its usual range. |
 | floorhigh | An earlier run of the command finished below its floor: a floor a run beats is not a floor. |
+| review | The floor has stood for 20 runs or 7 days without a measurement proving it. |
 | loop | The third run within 3 hours of one command in one directory, whichever threads ran them, when a run costs more than a fix-and-check turn should (10 minutes). Each thread is told once per burst of repeats. |
 
 A thread in a turn gets a message only when the turn ends, so a `cv -wait`
 or `cv -d -wait` on the job also prints each nudge as it is recorded.
 A job with no T3 thread records its nudges, and while it runs `cv_jobs`
 with `attention` lists it. `cv -status ID` and `cv_job` show the job's
-floor, its waste ratio once it has ended, its usual time and its nudges.
-Thresholds live in `impatience.yaml` beside `pools.yaml` (`waste_ratio`,
-`no_floor_after`, `loop_runs`, `loop_window`, `loop_iteration`,
+floor, its waste ratio and CPU use once it has ended, any proof of its
+floor, its usual time and its nudges. Thresholds live in `impatience.yaml`
+beside `pools.yaml` (`waste_ratio`, `no_floor_after`, `loop_runs`,
+`loop_window`, `loop_iteration`, `rechallenge_runs`, `rechallenge_days`,
 `min_history`, `history_runs`, `history_window`, `slower_margin`,
-`first_look`; `enabled: false` turns nudges off). A job that ends within a
-minute is never judged.
+`first_look`; `enabled: false` turns nudges off). A job is first judged
+after a minute, or at its floor if that comes sooner.
 
 cvd resumes interrupted jobs when it starts, so after a reboot its
 LaunchAgent (or systemd user unit) brings them back without anyone
