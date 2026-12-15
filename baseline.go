@@ -417,17 +417,28 @@ func UpdateBaseline(args *BaselineUpdateArgs) error {
 				say("%s: %v", name, err)
 			}
 		}
-		timing := func(d time.Duration, n int, c string) *Timing {
-			return &Timing{Time: FormatDuration(d), Volume: volume, Runs: n, Commit: shortCommit(c), At: today, Machine: machine}
-		}
+		// The typical time is of the newest runs, at the volume they
+		// recorded, else the volume counted now. The best is one run's,
+		// with only what that run recorded: an older run's volume is not
+		// today's.
 		recent := ok[:min(len(ok), cfg.TrendRuns)]
-		var took []time.Duration
+		var took, volumes []time.Duration
 		for _, run := range recent {
 			took = append(took, run.took())
+			if run.record != nil && run.record.Volume > 0 {
+				volumes = append(volumes, time.Duration(run.record.Volume))
+			}
 		}
-		typical := timing(medianDuration(took), len(recent), commit)
+		typicalVolume := volume
+		if len(volumes) > 0 {
+			typicalVolume = int64(medianDuration(volumes))
+		}
+		typical := &Timing{Time: FormatDuration(medianDuration(took)), Volume: typicalVolume, Runs: len(recent), Commit: shortCommit(commit), At: today, Machine: machine}
 		fastest := slices.MinFunc(ok, func(a, b *pastRun) int { return int(a.took() - b.took()) })
-		best := timing(fastest.took(), 0, commitOf(fastest))
+		best := &Timing{Time: FormatDuration(fastest.took()), Commit: shortCommit(commitOf(fastest)), At: fastest.created.Format("2006-01-02"), Machine: machine}
+		if fastest.record != nil {
+			best.Volume = fastest.record.Volume
+		}
 
 		loosen := func(field string, old, cur *Timing) bool {
 			if args.Reason == "" {

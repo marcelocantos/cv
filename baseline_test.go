@@ -104,7 +104,7 @@ func TestUpdateBaselineTightensFreelyAndLoosensWithAReason(t *testing.T) {
 		t.Fatalf("first update:\n%s", out)
 	}
 	b, _ := LoadBaseline(cvfile)
-	if r := b.Rules["test"]; r.Typical.Volume != 412 || r.Typical.Machine != machineClass() || r.Best.Time != "15s" || r.Floor != "10s" {
+	if r := b.Rules["test"]; r.Typical.Volume != 412 || r.Typical.Machine != machineClass() || r.Best.Time != "15s" || r.Best.Volume != 0 || r.Floor != "10s" {
 		t.Fatalf("baseline after the first update: %+v %+v", r.Typical, r.Best)
 	}
 
