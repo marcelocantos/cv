@@ -430,6 +430,16 @@ func TestAScrubbedDetachedChildIsFlaggedNotFailed(t *testing.T) {
 	})
 	m.touch("go")
 	m.checkFlaggedNotFailed(ids, env)
+	// The detached children outlive their cancelled wrappers: once the
+	// pool is free they run, and the test ends when every job has ended.
+	for n := range ids {
+		name := fmt.Sprintf("ran%d", n)
+		waitForWithin(t, time.Minute, "the freed child to run "+name, func() bool { return m.exists(name) })
+	}
+	waitForWithin(t, time.Minute, "every job to end", func() bool {
+		out, err := m.cv(t.TempDir(), "-status", "-json").Output()
+		return err == nil && !strings.Contains(string(out), `"state": "running"`)
+	})
 }
 
 // checkFlaggedNotFailed waits for the cycle to be named, then checks that

@@ -767,6 +767,7 @@ type jobWatch struct {
 	sending sync.WaitGroup  // nudges being sent
 
 	mu         sync.Mutex
+	looked     bool          // the first look has been taken
 	hist       *watchHistory // read once, at the first look
 	floor      *Floor        // the job's committed floor, from the first look
 	goals      []string      // the targets a cvfile job builds; nil for a command
@@ -850,9 +851,16 @@ const nudgeSendGrace = 5 * time.Second
 
 // finish stops the watch and records what the run used of the machine.
 // Every process the job started has been reaped by now, so the job's own
-// CPU reading counts them all.
+// CPU reading counts them all. A job that ended before it was first looked
+// at was never judged, and leaves nothing.
 func (w *jobWatch) finish() {
 	close(w.stop)
+	w.mu.Lock()
+	looked := w.looked
+	w.mu.Unlock()
+	if !looked {
+		return
+	}
 	sent := make(chan struct{})
 	go func() { w.sending.Wait(); close(sent) }()
 	select {
@@ -1038,7 +1046,7 @@ func (w *jobWatch) firstLook() {
 	h := w.readHistory()
 	floor, why := w.jobFloor()
 	w.mu.Lock()
-	w.hist, w.floor = h, floor
+	w.looked, w.hist, w.floor = true, h, floor
 	w.record.Floor, w.record.Usual, w.record.NoFloor = floor, h.usual, why
 	w.mu.Unlock()
 	w.save()
