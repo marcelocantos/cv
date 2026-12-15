@@ -657,6 +657,14 @@ A shallow checkout needs its upstream in the visible first-parent history.
 A loosening already pushed upstream is outside the pending walk. A
 ref rewrite can escape once the previous snapshot disappears from the
 reflog and there is no attested predecessor.
+
+A `--no-ff` merge can be rejected when a side branch loosens the same
+field in several logged steps. The checker compares the merge commit
+with its first parent. Add an exact change log entry for the net change
+in the merge commit. For example, if the side branch records floor
+changes from `30s` to `1m` and from `1m` to `5m`, the merge commit
+needs a `floor` entry from `30s` to `5m` with a reason.
+
 Changes that loosen an expectation require a new log entry with the
 exact field, previous value, new value, and reason. This applies to
 machine changes, changes to volume counters, and decreases in recorded
