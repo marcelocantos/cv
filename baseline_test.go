@@ -103,6 +103,16 @@ func TestBaselineGitFailureIsAnError(t *testing.T) {
 	if _, err := CheckBaseline(filepath.Join(dir, "cvfile")); err == nil {
 		t.Fatal("the checker accepted an unreadable attested tree")
 	}
+	parent := t.TempDir()
+	gitIn(t, parent, "clone", "--depth=1", "--no-local", dir, "shallow")
+	shallow := filepath.Join(parent, "shallow")
+	if found, err := CheckBaseline(filepath.Join(shallow, "cvfile")); err != nil || len(found) != 0 {
+		t.Fatalf("shallow checkout with its upstream present: %q, %v", found, err)
+	}
+	gitIn(t, shallow, "checkout", "--detach")
+	if _, err := CheckBaseline(filepath.Join(shallow, "cvfile")); err == nil || !strings.Contains(err.Error(), "shallow checkout") {
+		t.Fatalf("shallow checkout without a known predecessor: %v", err)
+	}
 }
 
 func TestBaselineRejectsMachineRewritesAndVolumeChanges(t *testing.T) {

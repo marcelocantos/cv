@@ -648,6 +648,7 @@ which logs the change with its reason. Put `cv -baseline-check` in the
 gate. It checks each pending baseline change against its predecessor,
 including amended commits still in the local reflog, and checks the
 working copy. A clean local gate attestation anchors rewritten history.
+A shallow checkout needs its upstream in the visible first-parent history.
 Changes that loosen an expectation require a new log entry with the
 exact field, previous value, new value, and reason. This applies to
 machine changes, changes to volume counters, and decreases in recorded

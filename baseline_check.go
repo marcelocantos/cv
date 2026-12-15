@@ -31,13 +31,38 @@ func CheckBaseline(cvfile string) ([]string, error) {
 		return nil, err
 	}
 	rangeArgs := []string{head}
+	var upstream string
 	if strings.HasPrefix(branch, "refs/heads/") {
-		upstream, err := baselineGit(path, "for-each-ref", "--format=%(upstream)", branch)
+		upstream, err = baselineGit(path, "for-each-ref", "--format=%(upstream)", branch)
 		if err != nil {
 			return nil, err
 		}
 		if upstream != "" {
 			rangeArgs = append(rangeArgs, "^"+upstream)
+		}
+	}
+	shallow, err := baselineGit(path, "rev-parse", "--is-shallow-repository")
+	if err != nil {
+		return nil, err
+	}
+	if shallow == "true" {
+		// At a shallow boundary Git presents the first visible commit
+		// as a root. Trust it only when it is part of the upstream
+		// history we would exclude anyway.
+		knownBase := false
+		if upstream != "" {
+			base, err := baselineGit(path, "rev-parse", "--verify", upstream)
+			if err != nil {
+				return nil, err
+			}
+			chain, err := baselineGit(path, "rev-list", "--first-parent", head)
+			if err != nil {
+				return nil, err
+			}
+			knownBase = slices.Contains(strings.Fields(chain), base)
+		}
+		if !knownBase {
+			return nil, errors.New("baseline check needs history through its upstream in a shallow checkout")
 		}
 	}
 	log, err := baselineGit(path, append(append([]string{"log", "--first-parent", "--full-history", "--format=%H %P"}, rangeArgs...), "--", filepath.Base(path))...)
