@@ -390,6 +390,15 @@ func (s *BuildState) Record(targets []string, prereqs []string, recipeText, fing
 // no file, the stamp of its last successful run. A plain task has neither,
 // so anything downstream of it is always stale.
 func (s *BuildState) inputHash(p string, cache *HashCache) (string, error) {
+	if cache.graph != nil {
+		if name, configs, ok := cache.graph.configuredRequest(p); ok {
+			view, err := cache.graph.configured(configs)
+			if err != nil {
+				return "", err
+			}
+			s, p = view.state, name
+		}
+	}
 	// A prerequisite that records a fingerprint is that fingerprint,
 	// whether or not a file of the same name exists. A placeholder file
 	// must not hide a changed image id, and a missing file must not make
@@ -444,6 +453,7 @@ func runFingerprint(command string) (string, error) {
 // HashCache caches file content hashes using (path, mtime, size) as cache key.
 // Thread-safe for concurrent use.
 type HashCache struct {
+	graph   *Graph // resolves configured inputs to the state that owns their fingerprints
 	mu      sync.Mutex
 	entries map[string]cacheEntry
 }

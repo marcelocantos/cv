@@ -20,21 +20,30 @@ import (
 
 // Executor runs build recipes.
 type Executor struct {
-	graph        *Graph
-	state        *BuildState
-	vars         *Vars
-	verbose      bool
-	force        bool   // -B: unconditional rebuild
-	dryRun       bool   // -n: print commands without executing
-	jobs         int    // max concurrent recipes (0 = unlimited)
-	verify       bool   // --verify: error on undeclared reads of in-graph targets
-	configSuffix string // "" or e.g. "debug-asan"; partitions depfile and state paths
+	*execution
+	cache             *HashCache
+	graph             *Graph
+	state             *BuildState
+	vars              *Vars
+	configSuffix      string // "" or e.g. "debug-asan"; partitions depfile and state paths
+	checkpointMu      sync.Mutex
+	lastCheckpoint    time.Time // when the build database was last saved mid-run
+	checkpointPending bool      // a deferred save is already scheduled
+}
+
+// execution owns the invocation-wide scheduler. A configuration changes
+// the graph and checkpoint destination, never the job limit or job table.
+type execution struct {
+	views   map[*Graph]*Executor
+	verbose bool
+	force   bool // -B: unconditional rebuild
+	dryRun  bool // -n: print commands without executing
+	verify  bool // --verify: error on undeclared reads of in-graph targets
 
 	mu       sync.Mutex
 	building map[string]*buildResult // singleflight dedup
 	sem      chan struct{}           // recipe concurrency limiter; nil = unlimited
 	outputMu sync.Mutex              // serializes buffered output flushes
-	cache    *HashCache              // file content hash cache
 
 	priority    int // standing of this run's pool requests; higher goes first
 	poolOnce    sync.Once
@@ -44,10 +53,6 @@ type Executor struct {
 	capSource   CapacitySource  // live capacity signal (default loadmon)
 	capWarnOnce sync.Once       // warns at most once if loadmon is unavailable
 	warned      map[string]bool // undefined recipe variables already reported this run
-
-	checkpointMu      sync.Mutex
-	lastCheckpoint    time.Time // when the build database was last saved mid-run
-	checkpointPending bool      // a deferred save is already scheduled
 }
 
 // checkpointInterval bounds how much completed work a killed cv process can
@@ -93,23 +98,18 @@ func NewExecutor(graph *Graph, state *BuildState, vars *Vars, args *ExecutorArgs
 	}
 	// jobs == 0: sem stays nil → unlimited concurrency
 
-	return &Executor{
-		graph:        graph,
-		state:        state,
-		vars:         vars,
-		verbose:      args.Verbose,
-		force:        args.Force,
-		dryRun:       args.DryRun,
-		jobs:         jobs,
-		verify:       args.Verify,
-		configSuffix: args.ConfigSuffix,
-		priority:     args.Priority,
-		capSource:    args.CapacitySource,
-		building:     make(map[string]*buildResult),
-		sem:          sem,
-		cache:        NewHashCache(),
-		warned:       make(map[string]bool),
+	e := &Executor{
+		graph: graph, state: state, vars: vars, configSuffix: args.ConfigSuffix,
+		execution: &execution{
+			verbose: args.Verbose, force: args.Force, dryRun: args.DryRun, verify: args.Verify,
+			priority: args.Priority, capSource: args.CapacitySource,
+			building: make(map[string]*buildResult), sem: sem, warned: make(map[string]bool),
+		},
 	}
+	e.cache = NewHashCache()
+	e.cache.graph = graph
+	e.views = map[*Graph]*Executor{graph: e}
+	return e
 }
 
 // Build builds the given target and all its dependencies.
@@ -118,56 +118,57 @@ func (e *Executor) Build(target string) error {
 	return e.build(target, nil)
 }
 
-// buildUnder builds target with a different configuration than the one
-// this executor is using. It is how `test:dist` as a prerequisite works.
-func (e *Executor) buildUnder(target string, configs []string, path []string) error {
-	if e.graph.baseVars == nil || e.graph.source == nil {
-		return fmt.Errorf("no cvfile to build %q under %s", target, strings.Join(configs, "+"))
+// Save writes each configuration once after all builds have settled.
+func (e *Executor) Save() error {
+	if e.dryRun {
+		return nil
 	}
-	suffix := strings.Join(configs, "-")
-	state, err := ReadState(suffix)
-	if err != nil {
-		return err
+	var err error
+	for _, view := range e.views {
+		err = errors.Join(err, view.state.Save(view.configSuffix))
 	}
-	vars := e.graph.baseVars.Clone()
-	sub, err := BuildGraph(&File{Stmts: e.graph.source}, vars, state, configs)
-	if err != nil {
-		return err
-	}
-	subExec := NewExecutor(sub, state, vars, &ExecutorArgs{
-		Verbose:      e.verbose,
-		Force:        e.force,
-		DryRun:       e.dryRun,
-		Verify:       e.verify,
-		Jobs:         e.jobs,
-		ConfigSuffix: suffix,
-		Priority:     e.priority,
-	})
-	defer subExec.Close()
-	for _, req := range append(sub.ConfigRequires(), target) {
-		if err := subExec.build(req, path); err != nil {
-			return err
-		}
-	}
-	return state.Save(suffix)
+	return err
 }
 
-// build builds target on behalf of the chain of rules in path, the
-// targets whose builds are waiting on this one. A target already on that
-// chain is a dependency cycle: waiting for it would wait for ever (🎯T2.3).
-func (e *Executor) build(target string, path []string) error {
-	if slices.Contains(path, target) {
-		return fmt.Errorf("dependency cycle: %s -> %s", strings.Join(path, " -> "), target)
-	}
-	// A prerequisite written as test:dist is that target built under the
-	// named configuration, not a file called "test:dist".
-	if e.graph != nil {
-		if name, configs, ok := e.graph.configuredRequest(target); ok {
-			return e.buildUnder(name, configs, append(append([]string{}, path...), target))
-		}
+func (e *Executor) configured(configs []string) (*Executor, error) {
+	g, err := e.graph.configured(configs)
+	if err != nil {
+		return nil, err
 	}
 	e.mu.Lock()
-	if res, ok := e.building[target]; ok {
+	defer e.mu.Unlock()
+	if view := e.views[g]; view != nil {
+		return view, nil
+	}
+	view := &Executor{execution: e.execution, graph: g, vars: g.vars, state: g.state, configSuffix: strings.Join(configs, "-")}
+	view.cache = NewHashCache()
+	view.cache.graph = g
+	e.views[g] = view
+	return view, nil
+}
+
+// Include the configuration in both cycle checks and the shared result key.
+func (e *Executor) build(target string, path []string) error {
+	if name, configs, ok := e.graph.configuredRequest(target); ok {
+		view, err := e.configured(configs)
+		if err != nil {
+			return err
+		}
+		if view != e {
+			for _, req := range view.graph.ConfigRequires() {
+				if err := view.build(req, path); err != nil {
+					return err
+				}
+			}
+		}
+		e, target = view, name
+	}
+	id := e.graph.qualified(target)
+	if slices.Contains(path, id) {
+		return fmt.Errorf("dependency cycle: %s -> %s", strings.Join(path, " -> "), id)
+	}
+	e.mu.Lock()
+	if res, ok := e.building[id]; ok {
 		e.mu.Unlock()
 		<-res.done
 		return res.err
@@ -183,14 +184,14 @@ func (e *Executor) build(target string, path []string) error {
 
 	res := &buildResult{done: make(chan struct{})}
 	for _, t := range rule.targets {
-		e.building[t] = res
+		e.building[e.graph.qualified(t)] = res
 	}
 	e.mu.Unlock()
 
-	chain := append(slices.Clip(path), target)
+	chain := append(slices.Clip(path), id)
 	for _, t := range rule.targets {
 		if t != target {
-			chain = append(chain, t)
+			chain = append(chain, e.graph.qualified(t))
 		}
 	}
 	err = e.doBuild(target, rule, chain)

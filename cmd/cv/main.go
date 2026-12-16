@@ -970,26 +970,34 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 	vars := cv.NewVars()
 	var buildTargets []string
 	var activeConfigs []string
-	configSeen := map[string]bool{}
+	var goals []string
 
 	for _, arg := range args {
 		if name, value, ok := strings.Cut(arg, "="); ok {
 			vars.Set(name, value)
 			continue
 		}
-		// Check for target:config1+config2 syntax
-		if target, configStr, ok := strings.Cut(arg, ":"); ok {
-			buildTargets = append(buildTargets, target)
-			for _, c := range strings.Split(configStr, "+") {
-				c = strings.TrimSpace(c)
-				if c != "" && !configSeen[c] {
+		goals = append(goals, arg)
+	}
+	// A uniform command can start directly in its only configuration.
+	// Mixed goals keep their individual suffixes, like prerequisites do.
+	for i, arg := range goals {
+		name, spec, _ := strings.Cut(arg, ":")
+		if i > 0 {
+			_, first, _ := strings.Cut(goals[0], ":")
+			if spec != first {
+				buildTargets = goals
+				activeConfigs = nil
+				break
+			}
+		} else if spec != "" {
+			for _, c := range strings.Split(spec, "+") {
+				if c = strings.TrimSpace(c); c != "" && !slices.Contains(activeConfigs, c) {
 					activeConfigs = append(activeConfigs, c)
-					configSeen[c] = true
 				}
 			}
-		} else {
-			buildTargets = append(buildTargets, arg)
 		}
+		buildTargets = append(buildTargets, name)
 	}
 
 	// Config suffix for state file isolation
@@ -1029,7 +1037,15 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 			return fmt.Errorf("--state requires at least one target")
 		}
 		for _, t := range buildTargets {
-			ts := state.Targets[t]
+			db := state
+			if name, spec, ok := strings.Cut(t, ":"); ok {
+				db, err = cv.ReadState(strings.ReplaceAll(spec, "+", "-"))
+				if err != nil {
+					return err
+				}
+				t = name
+			}
+			ts := db.Targets[t]
 			if ts == nil {
 				fmt.Printf("no build state recorded for %q\n", t)
 				continue
@@ -1122,7 +1138,7 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		return buildErr
 	}
 	// Save even after a failure: the rules that did succeed stay done.
-	if err := state.Save(configSuffix); err != nil && buildErr == nil {
+	if err := exec.Save(); err != nil && buildErr == nil {
 		return err
 	}
 	return buildErr

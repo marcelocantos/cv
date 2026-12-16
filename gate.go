@@ -305,28 +305,36 @@ func (e *Executor) PlanGates(targets []string) {
 		return
 	}
 	seen := map[string]bool{}
-	var walk func(t string)
-	walk = func(t string) {
-		if seen[t] {
+	var walk func(e *Executor, t string)
+	walk = func(e *Executor, t string) {
+		if name, configs, ok := e.graph.configuredRequest(t); ok {
+			view, err := e.configured(configs)
+			if err != nil {
+				return
+			}
+			e, t = view, name
+		}
+		id := e.graph.qualified(t)
+		if seen[id] {
 			return
 		}
-		seen[t] = true
+		seen[id] = true
 		rule, err := e.graph.Resolve(t)
 		if err != nil {
 			return
 		}
 		for _, p := range rule.prereqs {
-			walk(p)
+			walk(e, p)
 		}
 		for _, p := range rule.orderOnlyPrereqs {
-			walk(p)
+			walk(e, p)
 		}
 		if rule.gate != "" {
 			e.logf("%s%s\n", planPrefix, gateStepText(rule.target, e.expandRuleText(rule, rule.gate)))
 		}
 	}
 	for _, t := range targets {
-		walk(t)
+		walk(e, t)
 	}
 }
 

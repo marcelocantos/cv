@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Graph represents the build dependency graph.
 type Graph struct {
+	family      *configurations
 	rules       []resolvedRule
 	patterns    []patternRule
 	vars        *Vars
@@ -69,6 +72,13 @@ func (r *resolvedRule) tracksState() bool {
 // WhyRebuild returns human-readable reasons why the target needs rebuilding,
 // or nil if it is up to date.
 func (g *Graph) WhyRebuild(target string) ([]string, error) {
+	if name, configs, ok := g.configuredRequest(target); ok {
+		view, err := g.configured(configs)
+		if err != nil {
+			return nil, err
+		}
+		return view.WhyRebuild(name)
+	}
 	rule, err := g.Resolve(target)
 	if err != nil {
 		return nil, err
@@ -84,7 +94,7 @@ func (g *Graph) WhyRebuild(target string) ([]string, error) {
 	if rule.isTask && !rule.once {
 		return []string{"task: always runs"}, nil
 	}
-	return g.state.WhyStale(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, NewHashCache()), nil
+	return g.state.WhyStale(rule.targets, rule.prereqs, recipeText, fingerprint, rule.once, exec.cache), nil
 }
 
 type patternRule struct {
@@ -119,6 +129,7 @@ func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []strin
 		activeConfigs: activeConfigs,
 	}
 
+	g.family = &configurations{bySuffix: map[string]*Graph{strings.Join(activeConfigs, "-"): g}}
 	g.baseVars = vars.Clone()
 	g.source = file.Stmts
 	if err := g.evaluate(file.Stmts); err != nil {
@@ -136,11 +147,48 @@ func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []strin
 	return g, nil
 }
 
+// All views of a cvfile share one graph and state database per suffix.
+type configurations struct {
+	mu       sync.Mutex
+	bySuffix map[string]*Graph
+}
+
+func (g *Graph) configured(configs []string) (*Graph, error) {
+	suffix := strings.Join(configs, "-")
+	family := g.family
+	family.mu.Lock()
+	defer family.mu.Unlock()
+	if existing := family.bySuffix[suffix]; existing != nil {
+		if !slices.Equal(existing.activeConfigs, configs) {
+			return nil, fmt.Errorf("configurations %v and %v share state suffix %q", existing.activeConfigs, configs, suffix)
+		}
+		return existing, nil
+	}
+	state, err := ReadState(suffix)
+	if err != nil {
+		return nil, err
+	}
+	view, err := BuildGraph(&File{Stmts: g.source}, g.baseVars.Clone(), state, configs)
+	if err != nil {
+		return nil, err
+	}
+	view.family = family
+	family.bySuffix[suffix] = view
+	return view, nil
+}
+
+func (g *Graph) qualified(name string) string {
+	if len(g.activeConfigs) == 0 {
+		return name
+	}
+	return name + ":" + strings.Join(g.activeConfigs, "+")
+}
+
 // configuredRequest reports whether target is written as name:config,
-// with every config one this file defines. A path is not a request.
+// with every config one this file defines. An unrecognised suffix stays literal.
 func (g *Graph) configuredRequest(target string) (string, []string, bool) {
 	name, spec, ok := strings.Cut(target, ":")
-	if !ok || name == "" || spec == "" || strings.Contains(name, "/") {
+	if !ok || name == "" || spec == "" {
 		return "", nil, false
 	}
 	var configs []string
@@ -896,26 +944,38 @@ func (g *Graph) PrintGraph(targets []string) error {
 }
 
 func (g *Graph) printGraph(target string, visited map[string]bool) error {
-	if visited[target] {
+	var requires []string
+	if name, configs, ok := g.configuredRequest(target); ok {
+		view, err := g.configured(configs)
+		if err != nil {
+			return err
+		}
+		g, target = view, name
+		requires = g.ConfigRequires()
+	}
+	id := g.qualified(target)
+	if visited[id] {
 		return nil
 	}
-	visited[target] = true
-
+	visited[id] = true
 	rule, err := g.Resolve(target)
 	if err != nil {
 		return err
 	}
-
 	if rule.isTask {
-		fmt.Printf("  %q [shape=box];\n", target)
+		fmt.Printf("  %q [shape=box];\n", id)
 	}
-
-	for _, p := range rule.prereqs {
-		fmt.Printf("  %q -> %q;\n", target, p)
+	for _, p := range append(requires, rule.prereqs...) {
+		child := g.qualified(p)
+		if _, _, ok := g.configuredRequest(p); ok {
+			child = p
+		}
+		fmt.Printf("  %q -> %q;\n", id, child)
 		if err := g.printGraph(p, visited); err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 
