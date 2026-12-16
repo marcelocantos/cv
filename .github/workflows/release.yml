@@ -29,6 +29,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # The comparison tests build their own v0.26.0 from its commit.
+      # The default shallow checkout contains only the release candidate.
+      - name: Fetch the comparison baseline
+        run: git fetch --no-tags --depth=1 origin refs/tags/v0.26.0
+
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod

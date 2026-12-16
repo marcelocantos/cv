@@ -1,4 +1,4 @@
-# Differences from installed cv v0.26.0 that this branch intends.
+# Differences from pinned cv v0.26.0 that this branch intends.
 # One fixture name per line. A difference not listed fails the test.
 fingerprint-input
 jobs-attached

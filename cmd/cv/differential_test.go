@@ -4,29 +4,56 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
-// A change to the build engine is checked against the installed release.
-// Every difference in exit status or files produced is named in
-// testdata/differential.txt. The test fails closed when that cv is absent.
+// v0.26.0 is an immutable input, independent of PATH and the current tag.
+// TestMain owns the temporary directory containing both binaries.
+const referenceCommit = "7c10eddc6e127d7c7a4b801e9809cc9b85680055"
+
+var buildReference = sync.OnceValues(func() (string, error) {
+	dir := filepath.Join(filepath.Dir(cvBin), "v0.26.0")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return "", err
+	}
+	src, err := exec.Command("git", "-C", "../..", "archive", "--format=tar", referenceCommit).Output()
+	if err != nil {
+		return "", fmt.Errorf("archive cv v0.26.0 at %s (fetch this commit in a shallow checkout): %w", referenceCommit, err)
+	}
+	unpack := exec.Command("tar", "-x", "-C", dir)
+	unpack.Stdin = bytes.NewReader(src)
+	if out, err := unpack.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("extract reference: %w: %s", err, out)
+	}
+	bin := filepath.Join(dir, "cv")
+	build := exec.Command("go", "build", "-mod=readonly", "-ldflags", "-X main.version=v0.26.0", "-o", bin, "./cmd/cv")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("build reference: %w: %s", err, out)
+	}
+	return bin, nil
+})
+
+func referenceBinary(t *testing.T) string {
+	t.Helper()
+	bin, err := buildReference()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
 
 func TestDifferentialAgainstRelease(t *testing.T) {
-	installed, err := exec.LookPath("cv")
-	if err != nil {
-		t.Fatal("installed cv is not on PATH; the differential test does not skip")
-	}
-	ver, _ := exec.Command(installed, "-version").Output()
-	if !strings.Contains(string(ver), "v0.26.0") {
-		t.Fatalf("differential baseline is %s (%q), want v0.26.0", installed, strings.TrimSpace(string(ver)))
-	}
-
+	reference := referenceBinary(t)
 	cases := []struct {
 		name string
 		run  func(bin, dir string) (int, string)
@@ -48,11 +75,11 @@ func TestDifferentialAgainstRelease(t *testing.T) {
 	for _, c := range cases {
 		aDir := t.TempDir()
 		bDir := t.TempDir()
-		aExit, aFiles := c.run(installed, aDir)
+		aExit, aFiles := c.run(reference, aDir)
 		bExit, bFiles := c.run(cvBin, bDir)
 		if aExit != bExit || aFiles != bFiles {
 			got = append(got, c.name)
-			t.Logf("%s: installed exit %d files %q\nbranch exit %d files %q", c.name, aExit, aFiles, bExit, bFiles)
+			t.Logf("%s: reference exit %d files %q\nbranch exit %d files %q", c.name, aExit, aFiles, bExit, bFiles)
 		}
 	}
 	sort.Strings(got)

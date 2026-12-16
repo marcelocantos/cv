@@ -51,14 +51,11 @@ func TestJobsFlagRespectsValuesAndTargets(t *testing.T) {
 }
 
 func TestOldDaemonAcceptsDetachedJobsFlag(t *testing.T) {
-	installed, err := exec.LookPath("cv")
-	if err != nil {
-		t.Fatal("installed cv is not on PATH")
-	}
+	reference := referenceBinary(t)
 	state := t.TempDir()
 	sock := filepath.Join("/tmp", "cvd-j8-"+strconv.FormatInt(int64(os.Getpid()), 10)+".sock")
 	t.Cleanup(func() { os.Remove(sock) })
-	daemon := exec.Command(installed, "-daemon")
+	daemon := exec.Command(reference, "-daemon")
 	daemon.Env = append(os.Environ(), "CV_STATE_HOME="+state, "CV_DAEMON_SOCKET="+sock, "CV_CONFIG_HOME="+state)
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
@@ -83,7 +80,7 @@ func TestOldDaemonAcceptsDetachedJobsFlag(t *testing.T) {
 	cmd.Env = append(cmd.Env, "CV_STATE_HOME="+state, "CV_DAEMON_SOCKET="+sock, "CV_CONFIG_HOME="+state)
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("detached -j8 via the installed daemon: %v\n%s", err, out)
+		t.Fatalf("detached -j8 via the reference daemon: %v\n%s", err, out)
 	}
 	id := strings.TrimSpace(string(out))
 	wait := runCV(dir, "-wait", id)
