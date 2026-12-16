@@ -486,7 +486,7 @@ gen.stamp [writes: manifest gen.manifest]: schema.idl
 
 	mustBuild(t, "gen.stamp")
 
-	state := LoadState("")
+	state := loadState(t, "")
 	ts := state.GetTarget("gen.stamp")
 	if ts == nil {
 		t.Fatal("no state for gen.stamp")
@@ -586,7 +586,7 @@ main.o [scan: $cc -MM -MG -I. $input]: main.c
 	}
 
 	// And it must show up in the discovered set for main.o.
-	state := LoadState("")
+	state := loadState(t, "")
 	ts := state.GetTarget("main.o")
 	if ts == nil {
 		t.Fatal("no state for main.o")
@@ -709,7 +709,7 @@ main.o [deps: gcc]: main.c
 	// First build records main.o with discovered prereq foo.h.
 	mustBuild(t, "main.o")
 
-	state := LoadState("")
+	state := loadState(t, "")
 	ts := state.GetTarget("main.o")
 	if ts == nil {
 		t.Fatal("no state recorded for main.o")
@@ -744,7 +744,7 @@ main.o [deps: gcc]: main.c
 `), 0o644)
 	mustBuild(t, "main.o")
 
-	state = LoadState("")
+	state = loadState(t, "")
 	ts = state.GetTarget("main.o")
 	if ts == nil {
 		t.Fatal("no state recorded for main.o after self-heal rebuild")
@@ -771,7 +771,7 @@ include std/c.cv
 
 	mustBuild(t, "hi.o")
 
-	state := LoadState("")
+	state := loadState(t, "")
 	ts := state.GetTarget("hi.o")
 	if ts == nil {
 		t.Fatal("no state for hi.o")
@@ -827,7 +827,7 @@ func loadGraphAndState(t *testing.T, cvfile, configSuffix string) (*Graph, *Buil
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := LoadState(configSuffix)
+	state := loadState(t, configSuffix)
 	vars := NewVars()
 	g, err := BuildGraph(ast, vars, state, nil)
 	if err != nil {

@@ -970,7 +970,10 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 
 	// --state only needs the build database
 	if showState {
-		state := cv.LoadState(configSuffix)
+		state, err := cv.LoadState(configSuffix)
+		if err != nil {
+			return err
+		}
 		if len(buildTargets) == 0 {
 			return fmt.Errorf("--state requires at least one target")
 		}
@@ -997,7 +1000,10 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		return err
 	}
 
-	state := cv.LoadState(configSuffix)
+	state, err := cv.LoadState(configSuffix)
+	if err != nil {
+		return err
+	}
 
 	g, err := cv.BuildGraph(ast, vars, state, activeConfigs)
 	if err != nil {

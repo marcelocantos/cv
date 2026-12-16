@@ -12,6 +12,15 @@ import (
 	"testing"
 )
 
+func loadState(t *testing.T, suffix string) *BuildState {
+	t.Helper()
+	s, err := LoadState(suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func TestParseVariables(t *testing.T) {
 	input := `
 cc = gcc
@@ -533,7 +542,7 @@ out.txt: a.txt b.txt
 
 	// Save and reload state
 	state.Save("")
-	state = LoadState("")
+	state = loadState(t, "")
 
 	// Modify only b.txt
 	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("bbb-modified"), 0o644)
@@ -772,7 +781,7 @@ out.txt: src.txt | order.txt
 	os.WriteFile(filepath.Join(dir, "order.txt"), []byte("order2-changed"), 0o644)
 
 	// Reload state and rebuild — recipe should NOT run
-	state = LoadState("")
+	state = loadState(t, "")
 	graph, err = BuildGraph(f, vars, state, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1342,8 +1351,9 @@ extracted/config.json [fingerprint: tar xf archive.tar.gz -O config.json]: archi
 	// Write a sentinel to detect if recipe re-runs
 	os.WriteFile(filepath.Join(dir, "extracted", "config.json"), []byte("sentinel"), 0o644)
 
-	// Reload state and rebuild — should NOT rebuild (fingerprint unchanged)
-	state = LoadState("")
+	// The archive is a prerequisite. A new tarball rebuilds even when the
+	// fingerprint command still prints the same config.json (🎯T47).
+	state = loadState(t, "")
 	graph, err = BuildGraph(f, vars, state, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1355,8 +1365,8 @@ extracted/config.json [fingerprint: tar xf archive.tar.gz -O config.json]: archi
 	}
 
 	got, _ = os.ReadFile(filepath.Join(dir, "extracted", "config.json"))
-	if string(got) != "sentinel" {
-		t.Errorf("recipe should NOT have re-run (fingerprint unchanged), but config = %q", string(got))
+	if string(got) != `{"version": 1}` {
+		t.Errorf("recipe should have re-run because archive.tar.gz changed, config = %q", string(got))
 	}
 
 	// --- Now modify config.json and recreate tarball ---
@@ -1364,7 +1374,7 @@ extracted/config.json [fingerprint: tar xf archive.tar.gz -O config.json]: archi
 	createTarball(t, dir, "archive.tar.gz", []string{"config.json", "other.txt"})
 
 	// Reload state and rebuild — SHOULD rebuild (fingerprint changed)
-	state = LoadState("")
+	state = loadState(t, "")
 	graph, err = BuildGraph(f, vars, state, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -74,17 +74,26 @@ type TargetState struct {
 	ScanResult      []string          `json:"scan_result,omitempty"`
 }
 
-func LoadState(configSuffix string) *BuildState {
+// LoadState reads the build database. A missing file is an empty database.
+// A file that is not the database is an error: cv does not delete it or
+// pretend the tree was never built (🎯T47).
+func LoadState(configSuffix string) (*BuildState, error) {
 	s := &BuildState{Targets: make(map[string]*TargetState)}
-	data, err := os.ReadFile(StateFile(configSuffix))
+	path := StateFile(configSuffix)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return s
+		if os.IsNotExist(err) {
+			return s, nil
+		}
+		return nil, fmt.Errorf("reading state file %s: %w", path, err)
 	}
-	_ = json.Unmarshal(data, s)
+	if err := json.Unmarshal(data, s); err != nil {
+		return nil, fmt.Errorf("corrupt state file %s: %w", path, err)
+	}
 	if s.Targets == nil {
 		s.Targets = make(map[string]*TargetState)
 	}
-	return s
+	return s, nil
 }
 
 // Save writes the build database. It is safe to call while recipes are
@@ -136,7 +145,7 @@ func (s *BuildState) GetTarget(name string) *TargetState {
 // IsStale determines if any of the targets need rebuilding.
 // Only normal prereqs (not order-only) affect staleness.
 // If fingerprint is non-empty, it is a shell command whose output replaces
-// the file-stat check for the target.
+// the file-stat check for the target. Prerequisite changes still rebuild.
 func (s *BuildState) IsStale(targets []string, prereqs []string, recipeText, fingerprint string, once bool, cache *HashCache) bool {
 	return len(s.staleness(targets, prereqs, recipeText, fingerprint, once, cache, false)) > 0
 }
@@ -180,8 +189,10 @@ func (s *BuildState) staleness(targets []string, prereqs []string, recipeText, f
 		}
 
 		if fingerprint != "" {
-			// Fingerprint mode: the fingerprint command output replaces
-			// both target-file and prerequisite-hash checks.
+			// The fingerprint is the output's identity (an image id, a
+			// schema version). It replaces the target-file check, not
+			// the prerequisite check: a changed input rebuilds even
+			// while the fingerprint is still the previous one (🎯T47).
 			fph, err := runFingerprint(fingerprint)
 			if err != nil {
 				if stale("%s: fingerprint command failed: %v", target, err) {
@@ -192,15 +203,13 @@ func (s *BuildState) staleness(targets []string, prereqs []string, recipeText, f
 					return reasons
 				}
 			}
-			continue
-		}
-
-		// File mode. A [once] task produces no file, so its record alone
-		// stands for it. A file target must exist and hold what the
-		// build wrote: one changed outside the build is rebuilt (🎯T2.1).
-		// A target with no recorded hash (a directory, or a record from
-		// before outputs were hashed) is checked for existence only.
-		if !once {
+		} else if !once {
+			// File mode. A [once] task produces no file, so its record
+			// alone stands for it. A file target must exist and hold
+			// what the build wrote: one changed outside the build is
+			// rebuilt (🎯T2.1). A target with no recorded hash (a
+			// directory, or a record from before outputs were hashed)
+			// is checked for existence only.
 			if _, err := os.Stat(target); os.IsNotExist(err) {
 				if stale("%s: target file does not exist", target) {
 					return reasons
