@@ -163,6 +163,136 @@ func TestDesignDockerExampleRebuildsWhenDockerfileChanges(t *testing.T) {
 	}
 }
 
+func TestSection16ConfigurationsBuildIntoTheirOwnDirectories(t *testing.T) {
+	src, err := designSection16()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stand-in for the compiler and the link: record the command line
+	// into the -o file so the test can see which objects were linked.
+	stub := "#!/bin/sh\nout=\nprev=\nfor a in \"$@\"; do\n  if [ \"$prev\" = -o ]; then out=$a; fi\n  prev=$a\ndone\nif [ -n \"$out\" ]; then printf '#!/bin/sh\\nexit 0\\n# %s\\n' \"$*\" > \"$out\"; chmod +x \"$out\"; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "c++"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, d := range []string{"src", "test", "bench", "include", "third_party", "scripts"} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"src/csp.cc", "src/channel.cc", "src/reactor.cc", "src/stack_pool.cc", "src/runtime.cpp", "test/main.cc", "bench/main.cc"} {
+		if err := os.WriteFile(name, []byte("void x() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(configs []string, target, dirName, flag string) {
+		t.Helper()
+		sub, err := os.MkdirTemp(dir, "tree")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Each configuration starts from a clean tree: copy sources.
+		for _, name := range []string{"src", "test", "bench", "include", "third_party", "scripts", "bin"} {
+			// bin is absolute; sources are read from dir via the cvfile's relative paths.
+			_ = name
+		}
+		old, _ := os.Getwd()
+		if err := os.Chdir(dir); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chdir(old)
+		os.RemoveAll(".cv")
+		os.RemoveAll("build")
+		os.RemoveAll("build-asan")
+		os.RemoveAll("build-debug-asan")
+		os.RemoveAll("build-dist")
+		os.RemoveAll("build-release")
+
+		f, err := Parse(strings.NewReader(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vars := NewVars()
+		state := &BuildState{Targets: make(map[string]*TargetState)}
+		graph, err := BuildGraph(f, vars, state, configs)
+		if err != nil {
+			t.Fatalf("configs %v: %v", configs, err)
+		}
+		exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1})
+		for _, req := range append(graph.ConfigRequires(), target) {
+			if err := exec.Build(req); err != nil {
+				t.Fatalf("configs %v building %s: %v", configs, req, err)
+			}
+		}
+		out := filepath.Join(dirName, "csp_tests")
+		if target == "bench" {
+			out = filepath.Join(dirName, "csp_bench")
+		}
+		body, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatalf("configs %v: %v", configs, err)
+		}
+		text := string(body)
+		if !strings.Contains(text, flag) {
+			t.Fatalf("configs %v link line missing %q:\n%s", configs, flag, text)
+		}
+		other := filepath.Join(dirName, "src/csp.o")
+		if !strings.Contains(text, other) {
+			t.Fatalf("configs %v linked something other than %s:\n%s", configs, other, text)
+		}
+		if strings.Contains(text, " build/src/") || strings.Contains(text, "\tbuild/src/") {
+			t.Fatalf("configs %v linked the unsanitised build/ objects:\n%s", configs, text)
+		}
+		_ = sub
+	}
+	check([]string{"asan"}, "test", "build-asan", "-fsanitize=address")
+	check([]string{"debug", "asan"}, "test", "build-debug-asan", "-fsanitize=address")
+	check([]string{"dist"}, "test", "build-dist", "build-dist/src/csp.o")
+	check([]string{"release"}, "bench", "build-release", "-DNDEBUG")
+
+	// !test-dist: test test:dist — the configured name is not a file.
+	os.RemoveAll(".cv")
+	for _, name := range []string{"build", "build-asan", "build-debug-asan", "build-dist", "build-release"} {
+		os.RemoveAll(name)
+	}
+	f, err := Parse(strings.NewReader(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1})
+	if err := exec.Build("test-dist"); err != nil {
+		t.Fatalf("test-dist: %v", err)
+	}
+	body, err := os.ReadFile("build-dist/csp_tests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "build-dist/src/csp.o") {
+		t.Fatalf("test-dist did not build the dist configuration:\n%s", body)
+	}
+}
+
 func fencedBlockContaining(t *testing.T, path, needle string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)

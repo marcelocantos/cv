@@ -20,8 +20,21 @@ type Graph struct {
 	scopePrefix string // current include scope path prefix (e.g., "lib/")
 
 	rawRules      []rawRuleEntry        // stored for re-expansion after config application
+	assignments   []recordedAssign      // immediate assignments, re-expanded after configs
 	configs       map[string]*ConfigDef // registered config definitions
 	activeConfigs []string              // configs requested via CLI
+	baseVars      *Vars                 // variables as passed in, before the file and configs
+	source        []Node                // the file, so a configured prerequisite can be built
+}
+
+// recordedAssign is one immediate assignment, kept so a configuration can
+// change builddir and the lists computed from it are computed again.
+type recordedAssign struct {
+	name    string
+	rawName string
+	expr    string
+	op      AssignOp
+	lazy    bool
 }
 
 // rawRuleEntry stores a Rule AST node with its scope context for re-expansion.
@@ -131,19 +144,43 @@ func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []strin
 		activeConfigs: activeConfigs,
 	}
 
+	g.baseVars = vars.Clone()
+	g.source = file.Stmts
 	if err := g.evaluate(file.Stmts); err != nil {
 		return nil, err
 	}
 
-	// Apply active configs after all statements are evaluated
+	// Apply active configs after all statements are evaluated.
+	// Lists such as object paths are computed again once builddir wears
+	// the configuration's suffix, so a config never links another
+	// configuration's objects.
 	if len(activeConfigs) > 0 {
 		if err := g.applyConfigs(); err != nil {
 			return nil, err
 		}
+		g.reexpandComputed()
 		g.reExpandRules()
 	}
 
 	return g, nil
+}
+
+// configuredRequest reports whether target is written as name:config,
+// with every config one this file defines. A path is not a request.
+func (g *Graph) configuredRequest(target string) (string, []string, bool) {
+	name, spec, ok := strings.Cut(target, ":")
+	if !ok || name == "" || spec == "" || strings.Contains(name, "/") {
+		return "", nil, false
+	}
+	var configs []string
+	for _, c := range strings.Split(spec, "+") {
+		c = strings.TrimSpace(c)
+		if _, defined := g.configs[c]; !defined {
+			return "", nil, false
+		}
+		configs = append(configs, c)
+	}
+	return name, configs, len(configs) > 0
 }
 
 // ConfigRequires returns the targets that active configs require to be built first.
@@ -203,6 +240,31 @@ func (g *Graph) applyConfigs() error {
 	return nil
 }
 
+// reexpandComputed evaluates immediate assignments that mention a variable
+// again, after a configuration has changed builddir. An assignment whose
+// name itself was computed (a loop) is left as the loop wrote it. A name a
+// configuration set outright is that configuration's value.
+func (g *Graph) reexpandComputed() {
+	setByConfig := map[string]bool{}
+	for _, name := range g.activeConfigs {
+		cfg := g.configs[name]
+		for _, va := range cfg.Vars {
+			if va.Op == OpSet {
+				setByConfig[va.Name] = true
+			}
+		}
+	}
+	for _, a := range g.assignments {
+		if a.lazy || a.op != OpSet || a.name == "builddir" || setByConfig[a.name] {
+			continue
+		}
+		if strings.Contains(a.rawName, "$") || !strings.Contains(a.expr, "$") {
+			continue
+		}
+		g.vars.Set(a.name, g.vars.Expand(a.expr))
+	}
+}
+
 func (g *Graph) reExpandRules() {
 	saved := g.rawRules
 	g.rules = nil
@@ -229,6 +291,7 @@ func (g *Graph) evalNode(node Node) error {
 	switch n := node.(type) {
 	case VarAssign:
 		name := g.vars.Expand(n.Name)
+		g.assignments = append(g.assignments, recordedAssign{name: name, rawName: n.Name, expr: n.Value, op: n.Op, lazy: n.Lazy})
 		value := n.Value
 		if !n.Lazy {
 			value = g.vars.Expand(value)

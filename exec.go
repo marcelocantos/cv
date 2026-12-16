@@ -116,12 +116,53 @@ func (e *Executor) Build(target string) error {
 	return e.build(target, nil)
 }
 
+// buildUnder builds target with a different configuration than the one
+// this executor is using. It is how `test:dist` as a prerequisite works.
+func (e *Executor) buildUnder(target string, configs []string, path []string) error {
+	if e.graph.baseVars == nil || e.graph.source == nil {
+		return fmt.Errorf("no cvfile to build %q under %s", target, strings.Join(configs, "+"))
+	}
+	suffix := strings.Join(configs, "-")
+	state, err := LoadState(suffix)
+	if err != nil {
+		return err
+	}
+	vars := e.graph.baseVars.Clone()
+	sub, err := BuildGraph(&File{Stmts: e.graph.source}, vars, state, configs)
+	if err != nil {
+		return err
+	}
+	subExec := NewExecutor(sub, state, vars, &ExecutorArgs{
+		Verbose:      e.verbose,
+		Force:        e.force,
+		DryRun:       e.dryRun,
+		Verify:       e.verify,
+		Jobs:         e.jobs,
+		ConfigSuffix: suffix,
+		Priority:     e.priority,
+	})
+	defer subExec.Close()
+	for _, req := range append(sub.ConfigRequires(), target) {
+		if err := subExec.build(req, path); err != nil {
+			return err
+		}
+	}
+	return state.Save(suffix)
+}
+
 // build builds target on behalf of the chain of rules in path, the
 // targets whose builds are waiting on this one. A target already on that
 // chain is a dependency cycle: waiting for it would wait for ever (🎯T2.3).
 func (e *Executor) build(target string, path []string) error {
 	if slices.Contains(path, target) {
 		return fmt.Errorf("dependency cycle: %s -> %s", strings.Join(path, " -> "), target)
+	}
+	// A prerequisite written as test:dist is that target built under the
+	// named configuration, not a file called "test:dist".
+	if e.graph != nil {
+		if name, configs, ok := e.graph.configuredRequest(target); ok {
+			return e.buildUnder(name, configs, append(append([]string{}, path...), target))
+		}
 	}
 	e.mu.Lock()
 	if res, ok := e.building[target]; ok {
