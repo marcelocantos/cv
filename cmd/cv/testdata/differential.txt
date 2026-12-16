@@ -1,0 +1,8 @@
+# Differences from installed cv v0.26.0 that this branch intends.
+# One fixture name per line. A difference not listed fails the test.
+fingerprint-input
+jobs-attached
+null-state
+one-source-pattern
+quoted-path
+reserved-capture
