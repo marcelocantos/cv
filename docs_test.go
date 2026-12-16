@@ -242,12 +242,23 @@ cflags += -Wall
 // example that the parser rejects. It parses every fenced block in the
 // docs that is a cvfile rather than a shell session or another format.
 func TestDocumentedCvfilesParse(t *testing.T) {
-	docs := []string{"DESIGN.md", "agents-guide.md", "README.md", "docs/why-cv.md"}
 	var checked int
-	for _, path := range docs {
+	err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path != "." && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.EqualFold(filepath.Ext(path), ".md") {
+			return nil
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		for _, block := range cvfileBlocks(string(data)) {
 			checked++
@@ -255,10 +266,15 @@ func TestDocumentedCvfilesParse(t *testing.T) {
 				t.Errorf("%s example starting %q: %v", path, firstLine(block), err)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if checked < 5 {
-		t.Fatalf("only %d cvfile examples found; the net is not looking at the docs", checked)
+	if checked == 0 {
+		t.Fatal("no cvfile examples found")
 	}
+	t.Logf("parsed %d cvfile examples", checked)
 }
 
 // cvfileBlocks returns fenced blocks that are cvfiles: they contain a
@@ -270,6 +286,7 @@ func cvfileBlocks(doc string) []string {
 		if !strings.HasPrefix(strings.TrimSpace(lines[i]), "```") {
 			continue
 		}
+		language := strings.TrimSpace(strings.TrimSpace(lines[i])[3:])
 		var body []string
 		for i++; i < len(lines); i++ {
 			if strings.TrimSpace(lines[i]) == "```" {
@@ -278,7 +295,7 @@ func cvfileBlocks(doc string) []string {
 			body = append(body, lines[i])
 		}
 		block := strings.Join(body, "\n")
-		if block == "" || shellTranscript(block) || !looksLikeCvfile(block) {
+		if language != "cv" && language != "cvfile" && (language != "" || !looksLikeCvfile(block)) {
 			continue
 		}
 		blocks = append(blocks, block+"\n")
@@ -286,45 +303,27 @@ func cvfileBlocks(doc string) []string {
 	return blocks
 }
 
-func shellTranscript(block string) bool {
-	for _, line := range strings.Split(block, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		return strings.HasPrefix(line, "$ ")
-	}
-	return false
-}
-
+// Untagged fences can contain single statements with no recipe. Classify
+// the opening statement independently of whether it parses successfully.
 func looksLikeCvfile(block string) bool {
-	// An indented line is a recipe or a config body. A one-line pattern
-	// illustration, a paragraph, and a JSON object are not cvfiles.
 	for _, line := range strings.Split(block, "\n") {
-		trim := strings.TrimSpace(line)
-		if trim == "" || strings.HasPrefix(trim, "#") {
+		line, _, _ = strings.Cut(line, "#")
+		line = strings.TrimSpace(line)
+		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "|") || strings.HasPrefix(trim, "-") || strings.HasPrefix(trim, "cv ") {
+		if strings.HasPrefix(line, "$ ") || strings.HasPrefix(line, "cv ") {
 			return false
 		}
-		break
-	}
-	indented := false
-	for _, line := range strings.Split(block, "\n") {
-		if line == "" || strings.TrimSpace(line) == "" {
-			continue
-		}
-		// Recipes in the docs are indented at least four spaces. Two
-		// spaces is a markdown list, and three is a wrapped command.
-		if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
-			trim := strings.TrimSpace(line)
-			if trim != "" && !strings.HasPrefix(trim, "#") && !strings.HasPrefix(trim, "|") {
-				indented = true
+		for _, prefix := range []string{"include ", "config ", "fn ", "if ", "for ", "lazy ", "!"} {
+			if strings.HasPrefix(line, prefix) {
+				return true
 			}
 		}
+		return strings.Contains(line, ": ") || strings.HasSuffix(line, ":") ||
+			strings.Contains(line, " = ") || strings.Contains(line, " += ") || strings.Contains(line, " ?= ")
 	}
-	return indented
+	return false
 }
 
 func firstLine(block string) string {
@@ -359,4 +358,12 @@ func designSection16() (string, error) {
 		return "", os.ErrNotExist
 	}
 	return rest[:end+1], nil
+}
+
+func TestFenceScannerFindsPatternsAndShortRules(t *testing.T) {
+	for _, src := range []string{"{name}.o: {name}.c\n    cc -o $target $input", "{name}.o: {name}.h", "!test-dist: test test:dist", "include lib/cvfile as lib", "cc = gcc"} {
+		if got := cvfileBlocks("```\n" + src + "\n```\n"); len(got) != 1 || got[0] != src+"\n" {
+			t.Errorf("missed %q: %q", src, got)
+		}
+	}
 }

@@ -455,7 +455,7 @@ lazy version = $[shell git describe]
 
 ```
 fn objpath(src):
-    return $src:src/%.c=build/%.o
+    return $[patsubst src/%.c,build/%.o,$src]
 ```
 
 Invoked as `$[objpath $src]`. Named parameters, no positional
@@ -1047,7 +1047,7 @@ cv [flags] [target...] [var=value...]
 Targets and variable assignments can be intermixed:
 
 ```
-$ cv cc=clang test:asan -j0
+$ cv -j0 cc=clang test:asan
 ```
 
 If no target is specified, cv builds the first non-task rule.
@@ -1335,7 +1335,7 @@ $ cv                     # build + run tests
 $ cv test:asan           # ASan + UBSan
 $ cv test:debug+asan     # debug + ASan
 $ cv test:dist           # test distribution build
-$ cv bench:release -j0   # release benchmarks, all cores
+$ cv -j0 bench:release   # release benchmarks, all cores
 $ cv clean               # remove everything
 $ cv --why build/src/csp.o # explain why it's stale
 ```
