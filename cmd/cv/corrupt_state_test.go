@@ -42,3 +42,22 @@ file.txt:
 		t.Fatalf("state file = %q, cv rewrote or deleted the corrupt database", got)
 	}
 }
+
+func TestUnreadableRecordNeverRepeatsOnce(t *testing.T) {
+	for _, record := range []string{"null", "{}", `{"recipe_hash":"not a digest"}`, `{"recipe_hash":"` + strings.Repeat("a", 64) + `","input_hashes":null}`} {
+		dir := project(t, "!deploy [once]:\n    echo ran >> log.txt\n")
+		if out, err := runCV(dir, "deploy").CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		path := filepath.Join(dir, ".cv", "state.json")
+		data := `{"targets":{"deploy":` + record + `}}`
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCV(dir, "deploy").CombinedOutput()
+		got, readErr := os.ReadFile(path)
+		if err == nil || !strings.Contains(string(out), "corrupt state file") || !strings.Contains(string(out), "deploy") || readErr != nil || string(got) != data || logCount(t, dir, "ran") != 1 {
+			t.Errorf("%s: %s, %v, state preserved %v", record, out, err, string(got) == data)
+		}
+	}
+}

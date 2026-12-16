@@ -123,6 +123,9 @@ type patternRule struct {
 // BuildGraph constructs a dependency graph from a parsed file.
 // activeConfigs specifies the configs requested via CLI (e.g., ["debug", "asan"]).
 func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []string) (*Graph, error) {
+	if state != nil && state.refused != nil {
+		return nil, state.refused
+	}
 	g := &Graph{
 		vars:          vars,
 		state:         state,

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,6 +34,7 @@ func StateFile(configSuffix string) string {
 
 // BuildState tracks build artifacts for content-based staleness detection.
 type BuildState struct {
+	refused error // preserved by the legacy single-return LoadState API
 	mu      sync.RWMutex
 	saveMu  sync.Mutex              // one writer of the state file at a time
 	Targets map[string]*TargetState `json:"targets"`
@@ -74,15 +76,12 @@ type TargetState struct {
 	ScanResult      []string          `json:"scan_result,omitempty"`
 }
 
-// LoadState reads the build database. Its signature is stable
-// (STABILITY.md): it returns a database and cannot report a refused
-// file. A missing file is an empty database. A file cv refuses is also
-// returned as an empty database; callers that must stop on a refused
-// file use ReadState.
+// LoadState retains its original signature. BuildGraph and Save return
+// any read error. New callers can handle it immediately with ReadState.
 func LoadState(configSuffix string) *BuildState {
 	s, err := ReadState(configSuffix)
-	if err != nil || s == nil {
-		return &BuildState{Targets: make(map[string]*TargetState)}
+	if err != nil {
+		return &BuildState{refused: err, Targets: make(map[string]*TargetState)}
 	}
 	return s
 }
@@ -100,41 +99,81 @@ func ReadState(configSuffix string) (*BuildState, error) {
 		}
 		return nil, fmt.Errorf("reading state file %s: %w", path, err)
 	}
-	if err := validStateShape(data); err != nil {
+	// Decode each entry separately so even a type error identifies the target.
+	var raw struct {
+		Targets map[string]json.RawMessage `json:"targets"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("corrupt state file %s: %w", path, err)
 	}
-	if err := json.Unmarshal(data, s); err != nil {
-		return nil, fmt.Errorf("corrupt state file %s: %w", path, err)
-	}
-	if s.Targets == nil {
+	if raw.Targets == nil {
 		return nil, fmt.Errorf("corrupt state file %s: targets must be an object", path)
+	}
+	for name, record := range raw.Targets {
+		ts, err := readTargetState(record)
+		if err != nil {
+			return nil, fmt.Errorf("corrupt state file %s: target %q: %w", path, name, err)
+		}
+		s.Targets[name] = ts
 	}
 	return s, nil
 }
 
-// validStateShape accepts only the JSON cv writes: an object whose
-// targets field is an object. null, {}, and {"targets":null} are not
-// an empty database; a missing file is the empty database.
-func validStateShape(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
-		if err == nil {
-			err = fmt.Errorf("not an object")
+// Even targets without a file have an output_hash (possibly empty) and
+// a prereqs field (possibly null). A missing record must not replay [once].
+func readTargetState(record []byte) (*TargetState, error) {
+	var data struct {
+		TargetState
+		Output *string         `json:"output_hash"`
+		Inputs json.RawMessage `json:"prereqs"`
+	}
+	if err := json.Unmarshal(record, &data); err != nil {
+		return nil, err
+	}
+	ts := &data.TargetState
+	if data.Output == nil || data.Inputs == nil || ts.InputHashes == nil {
+		return nil, fmt.Errorf("incomplete build record")
+	}
+	ts.OutputHash = *data.Output
+	if err := json.Unmarshal(data.Inputs, &ts.Prereqs); err != nil {
+		return nil, err
+	}
+	if !validDigest(ts.RecipeHash) {
+		return nil, fmt.Errorf("invalid recipe_hash")
+	}
+	for _, digest := range []string{ts.OutputHash, ts.FingerprintHash, ts.ScanHash} {
+		if digest != "" && !validDigest(digest) {
+			return nil, fmt.Errorf("invalid recorded hash")
 		}
-		return err
 	}
-	targets, ok := raw["targets"]
-	body := bytes.TrimSpace(targets)
-	if !ok || len(body) == 0 || body[0] != '{' {
-		return fmt.Errorf("targets must be an object")
+	for _, hashes := range []map[string]string{ts.InputHashes, ts.DiscoveredInputHashes, ts.DiscoveredOutputHashes, ts.ScanInputHashes} {
+		for path, h := range hashes {
+			if stamp, ok := strings.CutPrefix(h, "run:"); ok && stamp != "" {
+				continue
+			}
+			if !validDigest(strings.TrimPrefix(h, "fp:")) {
+				return nil, fmt.Errorf("invalid hash for %q", path)
+			}
+		}
 	}
-	return nil
+	return ts, nil
+}
+
+func validDigest(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 // Save writes the build database. It is safe to call while recipes are
 // still running, and it replaces the file by rename, so a cv process killed
 // mid-save leaves the previous database intact.
 func (s *BuildState) Save(configSuffix string) error {
+	if s.refused != nil {
+		return s.refused
+	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 

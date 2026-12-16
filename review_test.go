@@ -748,3 +748,25 @@ func containsStr(ss []string, want string) bool {
 	}
 	return false
 }
+
+func TestLoadStateRefusalSurvivesCompatibilityAPI(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(".cv", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := StateFile("")
+	if err := os.WriteFile(path, []byte(`{"targets":{"deploy":null}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state := LoadState("")
+	f, err := Parse(strings.NewReader("!deploy [once]:\n    echo ran > effect\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildGraph(f, NewVars(), state, nil); err == nil {
+		t.Error("built a graph on unreadable state")
+	}
+	if err := state.Save(""); err == nil {
+		t.Error("overwrote unreadable state")
+	}
+}
