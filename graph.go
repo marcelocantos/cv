@@ -37,23 +37,24 @@ type resolvedRule struct {
 	orderOnlyPrereqs []string
 	recipe           []string
 	isTask           bool
-	keep             bool          // [keep] annotation — don't delete on error
-	once             bool          // [once] annotation — task recorded as done per input state
-	fingerprint      string        // [fingerprint: command] for non-file artifacts
-	depsFormat       string        // [deps: <format>] — gcc, makefile, ...
-	scan             string        // [scan: <command>] — pre-pass producing schedulable soft edges
-	scanFormat       string        // [scan-format: <format>] — defaults to "gcc"
-	writes           string        // [writes: <spec>] — dynamic outputs (manifest path, trace, ...)
-	reads            string        // [reads: <glob>…] — declared read envelope
-	pool             string        // [pool: <name>] — slot held while the recipe runs
-	needs            CapacityNeeds // [needs: <spec>] — free machine capacity required
-	preempt          string        // [preempt: kill | pause | never] — default "never"
-	gate             string        // [gate: "<prompt>"] — the owner answers before the recipe runs
-	until            string        // [until: <check>] — passes the gate when it succeeds
-	gateTimeout      time.Duration // [gate-timeout: …] — an unresolved gate stops after this
-	key              string        // the rule's targets as written, which its baseline entry is named by
-	floor            *Floor        // the least the recipe needs, from the cvfile's baseline
-	stem             string        // first capture value from pattern match
+	keep             bool              // [keep] annotation — don't delete on error
+	once             bool              // [once] annotation — task recorded as done per input state
+	fingerprint      string            // [fingerprint: command] for non-file artifacts
+	depsFormat       string            // [deps: <format>] — gcc, makefile, ...
+	scan             string            // [scan: <command>] — pre-pass producing schedulable soft edges
+	scanFormat       string            // [scan-format: <format>] — defaults to "gcc"
+	writes           string            // [writes: <spec>] — dynamic outputs (manifest path, trace, ...)
+	reads            string            // [reads: <glob>…] — declared read envelope
+	pool             string            // [pool: <name>] — slot held while the recipe runs
+	needs            CapacityNeeds     // [needs: <spec>] — free machine capacity required
+	preempt          string            // [preempt: kill | pause | never] — default "never"
+	gate             string            // [gate: "<prompt>"] — the owner answers before the recipe runs
+	until            string            // [until: <check>] — passes the gate when it succeeds
+	gateTimeout      time.Duration     // [gate-timeout: …] — an unresolved gate stops after this
+	key              string            // the rule's targets as written, which its baseline entry is named by
+	floor            *Floor            // the least the recipe needs, from the cvfile's baseline
+	stem             string            // first capture value from pattern match
+	captures         map[string]string // every capture, bound as a recipe variable
 }
 
 // tracksState reports whether the rule's runs are recorded in the build
@@ -590,7 +591,31 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 		}
 	}
 
-	// Try pattern rules — collect ALL matches and merge
+	// Try pattern rules — collect ALL matches and merge.
+	// When at least one matching rule's prerequisites exist (or an
+	// explicit rule builds them), only those rules apply. That is how
+	// `{name}.o` from a .cc and from a .cpp are not both recipes for
+	// every object (🎯T48). When none of them can be supplied, every
+	// match stays a candidate, so a pattern whose source is not there
+	// yet is still the rule for that target.
+	supplied := false
+	for _, pr := range g.patterns {
+		for _, tp := range pr.targetPatterns {
+			captures, ok := tp.Match(target)
+			if !ok {
+				continue
+			}
+			var prereqs []string
+			for _, pp := range pr.prereqPatterns {
+				prereqs = append(prereqs, pp.Expand(captures))
+			}
+			if len(prereqs) > 0 && g.prereqsSupplied(prereqs) {
+				supplied = true
+			}
+			break
+		}
+	}
+
 	var merged *resolvedRule
 	recipeCount := 0
 	for _, pr := range g.patterns {
@@ -610,6 +635,10 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 			var orderOnly []string
 			for _, pp := range pr.orderOnlyPrereqPatterns {
 				orderOnly = append(orderOnly, pp.Expand(captures))
+			}
+
+			if supplied && !g.prereqsSupplied(prereqs) {
+				continue
 			}
 
 			if merged == nil {
@@ -690,6 +719,7 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 					merged.until = strings.ReplaceAll(merged.until, "{"+k+"}", v)
 				}
 				merged.stem = stem
+				merged.captures = copyCaptures(captures)
 			}
 
 			break // matched this pattern rule, move to next
@@ -729,6 +759,44 @@ func (g *Graph) HasRuleFor(path string) bool {
 		}
 	}
 	return false
+}
+
+// prereqsSupplied reports whether every prerequisite exists or an explicit
+// rule builds it. No prerequisites means the rule always applies, which is
+// how a pattern with only an order-only prerequisite adds that edge.
+func (g *Graph) prereqsSupplied(prereqs []string) bool {
+	if len(prereqs) == 0 {
+		return true
+	}
+	for _, p := range prereqs {
+		if fileExists(p) || g.hasExplicitRule(p) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (g *Graph) hasExplicitRule(target string) bool {
+	for i := range g.rules {
+		for _, t := range g.rules[i].targets {
+			if t == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func copyCaptures(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 // PrintGraph prints the dependency subgraph rooted at the given targets as DOT.

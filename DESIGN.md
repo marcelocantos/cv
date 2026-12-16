@@ -457,6 +457,7 @@ configs = debug release
 
 for config in $configs:
     cflags_$config = $cflags ${cflags_extra_$config}
+end
 ```
 
 ---

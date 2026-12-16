@@ -117,20 +117,23 @@ func (v *Vars) Expand(s string) string {
 			i++
 
 		case s[i] == '{':
-			// ${name}
-			end := strings.IndexByte(s[i:], '}')
+			// ${name}, or ${cc_$arch}: the name is expanded before lookup.
+			end := matchingBrace(s, i)
 			if end < 0 {
 				b.WriteByte('$')
 				b.WriteByte('{')
 				i++
 			} else {
-				name := s[i+1 : i+end]
+				name := s[i+1 : end]
+				if strings.Contains(name, "$") {
+					name = v.Expand(name)
+				}
 				val, ok := v.lookup(name)
 				if !ok {
 					v.noteUndefined(name)
 				}
 				b.WriteString(val)
-				i += end + 1
+				i = end + 1
 			}
 
 		case s[i] == '[':
@@ -387,9 +390,9 @@ func (v *Vars) funcPatsubst(args string) string {
 	if len(parts) != 3 {
 		return ""
 	}
-	pattern := strings.TrimSpace(parts[0])
-	replacement := strings.TrimSpace(parts[1])
-	text := strings.TrimSpace(v.Expand(parts[2]))
+	pattern := v.arg(parts[0])
+	replacement := v.arg(parts[1])
+	text := v.arg(parts[2])
 
 	words := strings.Fields(text)
 	var result []string
@@ -405,9 +408,9 @@ func (v *Vars) funcSubst(args string) string {
 	if len(parts) != 3 {
 		return ""
 	}
-	from := strings.TrimSpace(parts[0])
-	to := strings.TrimSpace(parts[1])
-	text := strings.TrimSpace(v.Expand(parts[2]))
+	from := v.arg(parts[0])
+	to := v.arg(parts[1])
+	text := v.arg(parts[2])
 	return strings.ReplaceAll(text, from, to)
 }
 
@@ -417,8 +420,8 @@ func (v *Vars) funcFilter(args string) string {
 	if len(parts) != 2 {
 		return ""
 	}
-	pattern := strings.TrimSpace(parts[0])
-	text := strings.TrimSpace(v.Expand(parts[1]))
+	pattern := v.arg(parts[0])
+	text := v.arg(parts[1])
 	var result []string
 	for _, w := range strings.Fields(text) {
 		if patsubstMatch(pattern, w) {
@@ -434,8 +437,8 @@ func (v *Vars) funcFilterOut(args string) string {
 	if len(parts) != 2 {
 		return ""
 	}
-	pattern := strings.TrimSpace(parts[0])
-	text := strings.TrimSpace(v.Expand(parts[1]))
+	pattern := v.arg(parts[0])
+	text := v.arg(parts[1])
 	var result []string
 	for _, w := range strings.Fields(text) {
 		if !patsubstMatch(pattern, w) {
@@ -504,8 +507,8 @@ func (v *Vars) funcAddprefix(args string) string {
 	if len(parts) != 2 {
 		return ""
 	}
-	prefix := strings.TrimSpace(parts[0])
-	text := strings.TrimSpace(v.Expand(parts[1]))
+	prefix := v.arg(parts[0])
+	text := v.arg(parts[1])
 	words := strings.Fields(text)
 	var result []string
 	for _, w := range words {
@@ -520,8 +523,8 @@ func (v *Vars) funcAddsuffix(args string) string {
 	if len(parts) != 2 {
 		return ""
 	}
-	suffix := strings.TrimSpace(parts[0])
-	text := strings.TrimSpace(v.Expand(parts[1]))
+	suffix := v.arg(parts[0])
+	text := v.arg(parts[1])
 	words := strings.Fields(text)
 	var result []string
 	for _, w := range words {
@@ -551,11 +554,11 @@ func (v *Vars) funcWord(args string) string {
 	if len(parts) != 2 {
 		return ""
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	n, err := strconv.Atoi(v.arg(parts[0]))
 	if err != nil || n < 1 {
 		return ""
 	}
-	text := strings.TrimSpace(v.Expand(parts[1]))
+	text := v.arg(parts[1])
 	words := strings.Fields(text)
 	if n > len(words) {
 		return ""
@@ -581,8 +584,8 @@ func (v *Vars) funcFindstring(args string) string {
 	if len(parts) != 2 {
 		return ""
 	}
-	find := strings.TrimSpace(parts[0])
-	text := strings.TrimSpace(v.Expand(parts[1]))
+	find := v.arg(parts[0])
+	text := v.arg(parts[1])
 	if strings.Contains(text, find) {
 		return find
 	}
@@ -628,6 +631,31 @@ func patsubstMatch(pattern, word string) bool {
 	}
 	prefix, suffix, _ := strings.Cut(pattern, "%")
 	return strings.HasPrefix(word, prefix) && strings.HasSuffix(word, suffix)
+}
+
+// arg expands one function argument. Every argument is cv text.
+func (v *Vars) arg(s string) string {
+	return strings.TrimSpace(v.Expand(s))
+}
+
+// matchingBrace returns the index of the } that closes the { at open.
+func matchingBrace(s string, open int) int {
+	if open >= len(s) || s[open] != '{' {
+		return -1
+	}
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func findMatchingBracket(s string) int {

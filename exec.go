@@ -544,14 +544,7 @@ type scanRecord struct {
 // its output format.
 func (e *Executor) scanCommand(rule *resolvedRule) (cmdText, hash string) {
 	vars := e.vars.Clone()
-	vars.Set("target", rule.target)
-	if len(rule.prereqs) > 0 {
-		vars.Set("input", rule.prereqs[0])
-	}
-	vars.Set("inputs", strings.Join(rule.prereqs, " "))
-	if rule.stem != "" {
-		vars.Set("stem", rule.stem)
-	}
+	bindRuleVars(vars, rule)
 	cmdText = vars.Expand(rule.scan)
 	return cmdText, hashString(cmdText + "\x00" + rule.scanFormat)
 }
@@ -1025,14 +1018,7 @@ func (e *Executor) expandFingerprint(rule *resolvedRule) string {
 		return ""
 	}
 	vars := e.vars.Clone()
-	vars.Set("target", rule.target)
-	if len(rule.prereqs) > 0 {
-		vars.Set("input", rule.prereqs[0])
-	}
-	vars.Set("inputs", strings.Join(rule.prereqs, " "))
-	if rule.stem != "" {
-		vars.Set("stem", rule.stem)
-	}
+	bindRuleVars(vars, rule)
 	return vars.Expand(rule.fingerprint)
 }
 
@@ -1057,6 +1043,23 @@ func (e *Executor) echoedRecipe(rule *resolvedRule) []string {
 	return shown
 }
 
+// bindRuleVars sets the automatic variables and the pattern captures.
+// Captures are variables in the recipe (DESIGN.md §4), not only {name}
+// text in the recipe lines.
+func bindRuleVars(vars *Vars, rule *resolvedRule) {
+	vars.Set("target", rule.target)
+	if len(rule.prereqs) > 0 {
+		vars.Set("input", rule.prereqs[0])
+	}
+	vars.Set("inputs", strings.Join(rule.prereqs, " "))
+	if rule.stem != "" {
+		vars.Set("stem", rule.stem)
+	}
+	for name, value := range rule.captures {
+		vars.Set(name, value)
+	}
+}
+
 // A recipeLine is one expanded line of a recipe, with its @ and -
 // prefixes applied: - becomes `|| true`, @ keeps it out of the echo.
 type recipeLine struct {
@@ -1066,16 +1069,7 @@ type recipeLine struct {
 
 func (e *Executor) recipeLines(rule *resolvedRule) []recipeLine {
 	vars := e.vars.Clone()
-	vars.Set("target", rule.target)
-	if len(rule.prereqs) > 0 {
-		vars.Set("input", rule.prereqs[0])
-	}
-	vars.Set("inputs", strings.Join(rule.prereqs, " "))
-
-	// Set stem if available from pattern match
-	if rule.stem != "" {
-		vars.Set("stem", rule.stem)
-	}
+	bindRuleVars(vars, rule)
 
 	// $depfile — set when the rule has a [deps: …] annotation so the recipe
 	// can hand the path to its compiler (e.g., gcc -MF $depfile). The path

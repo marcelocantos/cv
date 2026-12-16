@@ -1,0 +1,351 @@
+// Copyright 2026 The cv Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package cv
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// 🎯T48: what the documents promise. A pattern capture is a recipe
+// variable, and a pattern rule applies only when its prerequisites can
+// be supplied, so the documented examples are not ambiguous.
+
+func TestPatternCaptureIsARecipeVariable(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+
+	if err := os.Mkdir("src", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("src/foo.c", []byte("int foo;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// DESIGN.md §4: captures bind as variables, and ${cc_$arch} is the
+	// variable whose name is cc_ plus the capture.
+	cvfile := `
+cc_arm64 = clang
+build/{arch}/{name}.o: src/{name}.c
+    printf '%s %s\n' "$arch" "${cc_$arch}" > "$target"
+`
+	f, err := Parse(strings.NewReader(cvfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1})
+	if err := exec.Build("build/arm64/foo.o"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile("build/arm64/foo.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "arm64 clang\n" {
+		t.Fatalf("recipe saw %q, want %q", got, "arm64 clang\n")
+	}
+}
+
+func TestEitherSourceIsNotAnAmbiguousPattern(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+
+	if err := os.MkdirAll("src", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("src/csp.cc", []byte("void csp() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cvfile := `
+build/{name}.o: src/{name}.cc
+    printf cc > "$target"
+
+build/{name}.o: src/{name}.cpp
+    printf cpp > "$target"
+`
+	f, err := Parse(strings.NewReader(cvfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule, err := graph.Resolve("build/csp.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rule.prereqs) != 1 || rule.prereqs[0] != "src/csp.cc" {
+		t.Fatalf("prereqs = %#v, want src/csp.cc", rule.prereqs)
+	}
+	exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1})
+	if err := exec.Build("build/csp.o"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile("build/csp.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "cc" {
+		t.Fatalf("built with %q, want the .cc recipe", got)
+	}
+}
+
+func TestStdCAndCxxTogetherBuild(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+
+	if err := os.WriteFile("hello.c", []byte("int hello;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("greet.cc", []byte("int greet;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cvfile := `
+include std/c.cv
+include std/cxx.cv
+`
+	f, err := Parse(strings.NewReader(cvfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1})
+	if err := exec.Build("hello.o"); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Build("greet.o"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("hello.o"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("greet.o"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDesignSection16Builds(t *testing.T) {
+	src, err := designSection16()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+
+	for _, d := range []string{"src", "test", "include", "third_party"} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"src/csp.cc", "src/channel.cc", "src/reactor.cc", "src/stack_pool.cc", "src/runtime.cpp"} {
+		if err := os.WriteFile(name, []byte("void "+strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))+"() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile("test/main.cc", []byte("int main() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := Parse(strings.NewReader(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := graph.DefaultTarget()
+	if target == "" {
+		t.Fatal("section 16 has no default target")
+	}
+	exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1})
+	if err := exec.Build(target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfigEndClosesTheConfigAndNotAnOuterConditional(t *testing.T) {
+	file := `
+config debug:
+    cflags += -g
+end
+cflags += -Wall
+`
+	f, err := Parse(strings.NewReader(file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Stmts) != 2 {
+		t.Fatalf("file-scope end: %d statements, want config and the following assignment", len(f.Stmts))
+	}
+
+	nested := `
+if $cc == gcc
+config debug:
+    cflags += -g
+end
+cflags += -Wall
+`
+	f, err = Parse(strings.NewReader(nested))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Stmts) != 2 {
+		t.Fatalf("end closed the conditional: %d statements, want the conditional and the assignment after it", len(f.Stmts))
+	}
+	if _, ok := f.Stmts[0].(Conditional); !ok {
+		t.Fatalf("first statement is %T, want a conditional", f.Stmts[0])
+	}
+}
+
+// TestDocumentedCvfilesParse is the net for the class of fault: a document
+// example that the parser rejects. It parses every fenced block in the
+// docs that is a cvfile rather than a shell session or another format.
+func TestDocumentedCvfilesParse(t *testing.T) {
+	docs := []string{"DESIGN.md", "agents-guide.md", "README.md", "docs/why-cv.md"}
+	var checked int
+	for _, path := range docs {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, block := range cvfileBlocks(string(data)) {
+			checked++
+			if _, err := Parse(strings.NewReader(block)); err != nil {
+				t.Errorf("%s example starting %q: %v", path, firstLine(block), err)
+			}
+		}
+	}
+	if checked < 5 {
+		t.Fatalf("only %d cvfile examples found; the net is not looking at the docs", checked)
+	}
+}
+
+// cvfileBlocks returns fenced blocks that are cvfiles: they contain a
+// rule or an assignment, and they are not a shell transcript.
+func cvfileBlocks(doc string) []string {
+	var blocks []string
+	rest := doc
+	for {
+		start := strings.Index(rest, "```\n")
+		if start < 0 {
+			return blocks
+		}
+		rest = rest[start+4:]
+		end := strings.Index(rest, "\n```")
+		if end < 0 {
+			return blocks
+		}
+		block := rest[:end+1]
+		rest = rest[end+4:]
+		if shellTranscript(block) || !looksLikeCvfile(block) {
+			continue
+		}
+		blocks = append(blocks, block)
+	}
+}
+
+func shellTranscript(block string) bool {
+	for _, line := range strings.Split(block, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		return strings.HasPrefix(line, "$ ")
+	}
+	return false
+}
+
+func looksLikeCvfile(block string) bool {
+	// An indented line is a recipe or a config body. A one-line pattern
+	// illustration and a paragraph that mentions a colon are not cvfiles.
+	indented := false
+	for _, line := range strings.Split(block, "\n") {
+		if line == "" || strings.TrimSpace(line) == "" {
+			continue
+		}
+		// Recipes in the docs are indented at least four spaces. Two
+		// spaces is a markdown list, and three is a wrapped command.
+		if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+			trim := strings.TrimSpace(line)
+			if trim != "" && !strings.HasPrefix(trim, "#") && !strings.HasPrefix(trim, "|") {
+				indented = true
+			}
+		}
+	}
+	return indented
+}
+
+func firstLine(block string) string {
+	line, _, _ := strings.Cut(block, "\n")
+	if len(line) > 60 {
+		return line[:60]
+	}
+	return line
+}
+
+// designSection16 returns the cvfile in DESIGN.md section 16. The test
+// builds that text, so a broken example fails the suite.
+func designSection16() (string, error) {
+	data, err := os.ReadFile("DESIGN.md")
+	if err != nil {
+		return "", err
+	}
+	const heading = "## 16. Example: full project"
+	rest := string(data)
+	i := strings.Index(rest, heading)
+	if i < 0 {
+		return "", os.ErrNotExist
+	}
+	rest = rest[i:]
+	start := strings.Index(rest, "```\n")
+	if start < 0 {
+		return "", os.ErrNotExist
+	}
+	rest = rest[start+4:]
+	end := strings.Index(rest, "\n```")
+	if end < 0 {
+		return "", os.ErrNotExist
+	}
+	return rest[:end+1], nil
+}

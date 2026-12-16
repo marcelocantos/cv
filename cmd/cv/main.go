@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -91,7 +92,8 @@ func realMain() int {
 	var meta cv.JobMeta
 	flag.Var(&meta, "meta", "with -d, attach `KEY=VALUE` metadata to the job (repeatable; e.g. target=T12, pr=123); with -status, list only jobs that carry it")
 
-	flagPart, cmdArgv, hasCmd := splitDashDash(os.Args[1:])
+	// DESIGN.md writes -j8. The flag parser only accepts -j 8 and -j=8.
+	flagPart, cmdArgv, hasCmd := splitDashDash(attachJobsFlag(os.Args[1:]))
 	if err := flag.CommandLine.Parse(flagPart); err != nil {
 		return 2
 	}
@@ -433,6 +435,36 @@ func realMain() int {
 		return 1
 	}
 	return 0
+}
+
+// attachJobsFlag rewrites a leading -j8 into -j 8. It stops at --, so a
+// command's own -j8 is left alone. -json is not a job count.
+func attachJobsFlag(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			out = append(out, args[i:]...)
+			return out
+		}
+		if n, ok := attachedJobCount(a); ok {
+			out = append(out, "-j", n)
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func attachedJobCount(a string) (string, bool) {
+	if !strings.HasPrefix(a, "-j") || strings.HasPrefix(a, "-j=") || len(a) <= 2 {
+		return "", false
+	}
+	n := a[2:]
+	if _, err := strconv.Atoi(n); err != nil {
+		return "", false
+	}
+	return n, true
 }
 
 // splitDashDash separates flags before an explicit `--` from an ad-hoc

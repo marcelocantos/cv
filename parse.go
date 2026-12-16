@@ -98,7 +98,7 @@ func (p *parser) parseBlock(inConditional bool) ([]Node, error) {
 			}
 		}
 
-		node, err := p.parseStatement(trimmed)
+		node, err := p.parseStatement(trimmed, inConditional)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +109,7 @@ func (p *parser) parseBlock(inConditional bool) ([]Node, error) {
 	return stmts, nil
 }
 
-func (p *parser) parseStatement(trimmed string) (Node, error) {
+func (p *parser) parseStatement(trimmed string, inBlock bool) (Node, error) {
 	_, lineNum, _ := p.next() // consume the line
 
 	// Include
@@ -130,7 +130,7 @@ func (p *parser) parseStatement(trimmed string) (Node, error) {
 
 	// Config definition
 	if strings.HasPrefix(trimmed, "config ") && strings.HasSuffix(trimmed, ":") {
-		return p.parseConfigDef(trimmed, lineNum)
+		return p.parseConfigDef(trimmed, lineNum, !inBlock)
 	}
 
 	// Loop
@@ -255,7 +255,7 @@ func (p *parser) parseFuncDef(line string, lineNum int) (Node, error) {
 	return FuncDef{Name: name, Params: params, Body: body, Line: lineNum}, nil
 }
 
-func (p *parser) parseConfigDef(line string, lineNum int) (Node, error) {
+func (p *parser) parseConfigDef(line string, lineNum int, closeWithEnd bool) (Node, error) {
 	// config name:
 	name := strings.TrimSuffix(strings.TrimPrefix(line, "config "), ":")
 	name = strings.TrimSpace(name)
@@ -296,6 +296,16 @@ func (p *parser) parseConfigDef(line string, lineNum int) (Node, error) {
 			cfg.Vars = append(cfg.Vars, VarAssign{Name: vname, Op: OpCondSet, Value: value})
 		} else {
 			return nil, fmt.Errorf("line %d: unrecognized config property: %s", p.pos, trimmed)
+		}
+	}
+
+	// README and docs/why-cv.md close a config with end, the same word a
+	// conditional and a loop use. A config that ends at the next
+	// statement has no end, and that stays valid. Inside a conditional
+	// or a loop, end belongs to that block, so it is left for them.
+	if closeWithEnd {
+		if term, ok := p.peek(); ok && strings.TrimSpace(term) == "end" {
+			p.pos++
 		}
 	}
 
