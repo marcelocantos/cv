@@ -123,7 +123,7 @@ func (e *Executor) buildUnder(target string, configs []string, path []string) er
 		return fmt.Errorf("no cvfile to build %q under %s", target, strings.Join(configs, "+"))
 	}
 	suffix := strings.Join(configs, "-")
-	state, err := LoadState(suffix)
+	state, err := ReadState(suffix)
 	if err != nil {
 		return err
 	}

@@ -14,7 +14,7 @@ import (
 
 func loadState(t *testing.T, suffix string) *BuildState {
 	t.Helper()
-	s, err := LoadState(suffix)
+	s, err := ReadState(suffix)
 	if err != nil {
 		t.Fatal(err)
 	}

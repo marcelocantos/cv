@@ -74,10 +74,23 @@ type TargetState struct {
 	ScanResult      []string          `json:"scan_result,omitempty"`
 }
 
-// LoadState reads the build database. A missing file is an empty database.
-// A file that is not the database is an error: cv does not delete it or
-// pretend the tree was never built (🎯T47).
-func LoadState(configSuffix string) (*BuildState, error) {
+// LoadState reads the build database. Its signature is stable
+// (STABILITY.md): it returns a database and cannot report a refused
+// file. A missing file is an empty database. A file cv refuses is also
+// returned as an empty database; callers that must stop on a refused
+// file use ReadState.
+func LoadState(configSuffix string) *BuildState {
+	s, err := ReadState(configSuffix)
+	if err != nil || s == nil {
+		return &BuildState{Targets: make(map[string]*TargetState)}
+	}
+	return s
+}
+
+// ReadState reads the build database. A missing file is an empty
+// database. A file that exists and is not the shape cv writes is an
+// error, and the file is left in place.
+func ReadState(configSuffix string) (*BuildState, error) {
 	s := &BuildState{Targets: make(map[string]*TargetState)}
 	path := StateFile(configSuffix)
 	data, err := os.ReadFile(path)

@@ -1021,7 +1021,7 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 
 	// --state only needs the build database
 	if showState {
-		state, err := cv.LoadState(configSuffix)
+		state, err := cv.ReadState(configSuffix)
 		if err != nil {
 			return err
 		}
@@ -1051,7 +1051,7 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		return err
 	}
 
-	state, err := cv.LoadState(configSuffix)
+	state, err := cv.ReadState(configSuffix)
 	if err != nil {
 		return err
 	}

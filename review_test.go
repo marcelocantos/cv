@@ -323,6 +323,35 @@ func fencedBlockContaining(t *testing.T, path, needle string) string {
 	}
 }
 
+func TestLoadStateKeepsItsSignature(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+	s := LoadState("")
+	if s == nil || s.Targets == nil {
+		t.Fatal("a missing state file is an empty database")
+	}
+	if err := os.MkdirAll(".cv", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".cv/state.json", []byte("null"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if s = LoadState(""); s == nil {
+		t.Fatal("LoadState cannot report a refused file and must still return a database")
+	}
+	if _, err := ReadState(""); err == nil {
+		t.Fatal("ReadState accepted null")
+	}
+	got, _ := os.ReadFile(".cv/state.json")
+	if string(got) != "null" {
+		t.Fatalf("state file = %q, the wrapper rewrote it", got)
+	}
+}
+
 func TestStateFileMustHaveTheShapeCvWrites(t *testing.T) {
 	dir := t.TempDir()
 	old, _ := os.Getwd()
@@ -357,7 +386,7 @@ func TestStateFileMustHaveTheShapeCvWrites(t *testing.T) {
 	if err := os.WriteFile(".cv/state.json", raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadState(""); err != nil {
+	if _, err := ReadState(""); err != nil {
 		t.Fatalf("empty state cv writes was refused: %v", err)
 	}
 
@@ -365,7 +394,7 @@ func TestStateFileMustHaveTheShapeCvWrites(t *testing.T) {
 		if err := os.WriteFile(".cv/state.json", []byte(bad), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := LoadState(""); err == nil {
+		if _, err := ReadState(""); err == nil {
 			t.Errorf("%s was accepted as a build database", bad)
 		}
 		got, err := os.ReadFile(".cv/state.json")
@@ -377,7 +406,7 @@ func TestStateFileMustHaveTheShapeCvWrites(t *testing.T) {
 	if err := os.WriteFile(".cv/state.json", []byte("null"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadState(""); err == nil {
+	if _, err := ReadState(""); err == nil {
 		t.Fatal("null state was accepted")
 	}
 	runs, _ := os.ReadFile("runs")
