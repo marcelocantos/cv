@@ -145,7 +145,9 @@ func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []strin
 		if err := g.applyConfigs(); err != nil {
 			return nil, err
 		}
-		g.reExpandRules()
+		if err := g.reExpandRules(); err != nil {
+			return nil, err
+		}
 	}
 
 	return g, nil
@@ -263,7 +265,7 @@ func (g *Graph) applyConfigs() error {
 	return nil
 }
 
-func (g *Graph) reExpandRules() {
+func (g *Graph) reExpandRules() error {
 	saved := g.rawRules
 	g.rules = nil
 	g.patterns = nil
@@ -271,9 +273,13 @@ func (g *Graph) reExpandRules() {
 	for _, raw := range saved {
 		savedPrefix := g.scopePrefix
 		g.scopePrefix = raw.scopePrefix
-		g.addRule(raw.rule) //nolint:errcheck // re-expansion of previously valid rules
+		err := g.addRule(raw.rule)
 		g.scopePrefix = savedPrefix
+		if err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (g *Graph) evaluate(stmts []Node) error {

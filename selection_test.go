@@ -62,3 +62,13 @@ func TestAutomaticNamesCannotEnterViaExpansion(t *testing.T) {
 		t.Fatalf("expanded capture: %v", err)
 	}
 }
+
+func TestConfiguredCaptureCannotUseAnAutomaticName(t *testing.T) {
+	f, err := Parse(strings.NewReader("out = {name}.out\nconfig bad:\n    out = {target}.out\n$out: {name}.src\n    cp $input $target\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildGraph(f, NewVars(), &BuildState{}, []string{"bad"}); err == nil || !strings.Contains(err.Error(), "automatic variable") {
+		t.Fatalf("configured capture: %v", err)
+	}
+}
