@@ -915,7 +915,7 @@ func (g *Graph) PrintGraph(targets []string) error {
 	fmt.Println("  rankdir=LR;")
 	visited := map[string]bool{}
 	for _, t := range targets {
-		if err := g.printGraph(t, visited); err != nil {
+		if err := g.printGraph(t, visited, true); err != nil {
 			return err
 		}
 	}
@@ -923,15 +923,14 @@ func (g *Graph) PrintGraph(targets []string) error {
 	return nil
 }
 
-func (g *Graph) printGraph(target string, visited map[string]bool) error {
-	var requires []string
+func (g *Graph) printGraph(target string, visited map[string]bool, entering bool) error {
 	if name, configs, ok := g.configuredRequest(target); ok {
 		view, err := g.configured(configs)
 		if err != nil {
 			return err
 		}
+		entering = entering || view != g
 		g, target = view, name
-		requires = g.ConfigRequires()
 	}
 	id := g.qualified(target)
 	if visited[id] {
@@ -945,13 +944,19 @@ func (g *Graph) printGraph(target string, visited map[string]bool) error {
 	if rule.isTask {
 		fmt.Printf("  %q [shape=box];\n", id)
 	}
-	for _, p := range append(requires, rule.prereqs...) {
+	var deps []string
+	if entering {
+		deps = g.ConfigRequires()
+	}
+	deps = append(deps, rule.prereqs...)
+	deps = append(deps, rule.orderOnlyPrereqs...)
+	for _, p := range deps {
 		child := g.qualified(p)
 		if _, _, ok := g.configuredRequest(p); ok {
 			child = p
 		}
 		fmt.Printf("  %q -> %q;\n", id, child)
-		if err := g.printGraph(p, visited); err != nil {
+		if err := g.printGraph(p, visited, false); err != nil {
 			return err
 		}
 	}

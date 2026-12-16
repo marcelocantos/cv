@@ -148,3 +148,13 @@ config dbg:
 		}
 	}
 }
+
+func TestConfiguredOrderOnlyPlan(t *testing.T) {
+	dir := project(t, "config dbg:\n    requires setup\n!setup:\n    echo ready\n!all: | show:dbg\n!show:\n    echo ok\n")
+	for _, target := range []string{"all", "show:dbg"} {
+		out, err := runCV(dir, "-graph", target).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "show:dbg") || !strings.Contains(string(out), "setup:dbg") {
+			t.Errorf("%s: %v %s", target, err, out)
+		}
+	}
+}
