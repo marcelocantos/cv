@@ -1251,7 +1251,8 @@ running `cv --resume`. Without cvd, run `cv --resume` by hand.
 
 include std/cxx.cv
 
-cxx = c++ -std=c++17 -stdlib=libc++
+# The compiler's own default standard library: libc++ on clang, libstdc++ on g++.
+cxx = c++ -std=c++17
 cxxflags = -O2 -g -Wall -Wextra
 ldflags =
 ldlibs =

@@ -95,9 +95,11 @@ func TestOldDaemonAcceptsDetachedJobsFlag(t *testing.T) {
 }
 
 func TestAttachedJobsFlagRunsThatManyRecipes(t *testing.T) {
-	// Four recipes, two at a time. Each holds its slot long enough that
-	// the other of the pair is inside the recipe too, and records the
-	// high-water mark under a mkdir lock.
+	// Four recipes. Each records its own start and end. A short write
+	// appended to a file is atomic, so the log is the overlap: how many
+	// were inside the recipe at once, and whether any name ran twice.
+	// A mkdir lock is not: its rmdir can fail when the directory is
+	// already gone, which says nothing about how many cv started.
 	var b strings.Builder
 	b.WriteString("all:")
 	for i := 1; i <= 4; i++ {
@@ -107,39 +109,74 @@ func TestAttachedJobsFlagRunsThatManyRecipes(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		name := "t" + strconv.Itoa(i)
 		b.WriteString("!" + name + ":\n")
-		b.WriteString("    while ! mkdir lock 2>/dev/null; do :; done\n")
-		b.WriteString("    n=$$(cat n 2>/dev/null || echo 0); n=$$((n+1)); echo \"$$n\" > n\n")
-		b.WriteString("    m=$$(cat m 2>/dev/null || echo 0); if [ \"$$n\" -gt \"$$m\" ]; then echo \"$$n\" > m; fi\n")
-		b.WriteString("    rmdir lock\n")
+		b.WriteString("    echo start " + name + " >> events\n")
 		b.WriteString("    sleep 0.4\n")
-		b.WriteString("    while ! mkdir lock 2>/dev/null; do :; done\n")
-		b.WriteString("    n=$$(cat n); echo $$((n-1)) > n\n")
-		b.WriteString("    rmdir lock\n")
+		b.WriteString("    echo end " + name + " >> events\n")
 	}
-	dir := project(t, b.String())
+	cvfile := b.String()
 
+	dir := project(t, cvfile)
 	out, err := runCV(dir, "-j2", "all").CombinedOutput()
 	if err != nil {
 		t.Fatalf("cv -j2: %v\n%s", err, out)
 	}
-	m, err := os.ReadFile(filepath.Join(dir, "m"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(string(m)) != "2" {
-		t.Fatalf("high-water mark with -j2 = %q, want 2", m)
+	if max, once := recipeOverlap(t, dir); max != 2 || !once {
+		t.Fatalf("-j2 overlap = %d, each once = %v; want 2 and each recipe once", max, once)
 	}
 
-	dir = project(t, b.String())
+	dir = project(t, cvfile)
 	out, err = runCV(dir, "-j8", "all").CombinedOutput()
 	if err != nil {
 		t.Fatalf("cv -j8: %v\n%s", err, out)
 	}
-	m, err = os.ReadFile(filepath.Join(dir, "m"))
+	if max, once := recipeOverlap(t, dir); max != 4 || !once {
+		t.Fatalf("-j8 overlap = %d, each once = %v; want 4 (the flag was not accepted as 8) and each recipe once", max, once)
+	}
+}
+
+// recipeOverlap reads events written by TestAttachedJobsFlagRunsThatManyRecipes.
+// max is the most recipes inside the sleep at once. once is every t1..t4
+// starting exactly one time.
+func recipeOverlap(t *testing.T, dir string) (max int, once bool) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "events"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(m)) != "4" {
-		t.Fatalf("high-water mark with -j8 and 4 recipes = %q, want 4 (the flag was not accepted as 8)", m)
+	cur := 0
+	seen := map[string]int{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		kind, name, ok := strings.Cut(line, " ")
+		if !ok {
+			t.Fatalf("bad event %q\n%s", line, data)
+		}
+		switch kind {
+		case "start":
+			cur++
+			if cur > max {
+				max = cur
+			}
+			seen[name]++
+		case "end":
+			cur--
+			if cur < 0 {
+				t.Fatalf("end without start:\n%s", data)
+			}
+		default:
+			t.Fatalf("bad event %q\n%s", line, data)
+		}
 	}
+	if cur != 0 {
+		t.Fatalf("unbalanced events:\n%s", data)
+	}
+	once = true
+	for _, name := range []string{"t1", "t2", "t3", "t4"} {
+		if seen[name] != 1 {
+			once = false
+		}
+	}
+	if len(seen) != 4 {
+		once = false
+	}
+	return max, once
 }

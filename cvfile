@@ -60,6 +60,16 @@ GOWORK = off
     case "$version" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "release: pass version=vX.Y.Z" >&2; exit 2;; esac
     test -s "$notes" || { echo "release: pass notes=<file with the release notes>" >&2; exit 2; }
     git push origin master
+    # The push above starts Linux tests. The tag waits until they are green
+    # on this commit (v0.27.0 tagged first; its Linux jobs then failed).
+    sha=$$(git rev-parse HEAD)
+    i=0
+    while [ "$$i" -lt 80 ]; do
+        ./scripts/require-linux-tests.sh "$$sha" && break
+        i=$$((i+1))
+        sleep 15
+    done
+    ./scripts/require-linux-tests.sh "$$sha"
     gh release create $version --title $version --notes-file "$notes"
     run=""
     for i in $$(seq 1 60); do run=$$(gh run list --workflow=release.yml --limit 20 --json databaseId,headBranch -q '.[] | select(.headBranch=="$version") | .databaseId' | head -1); [ -n "$$run" ] && break; sleep 5; done

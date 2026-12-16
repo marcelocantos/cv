@@ -11,9 +11,13 @@ cd "$(git rev-parse --show-toplevel)"
 zero=0000000000000000000000000000000000000000
 # git sends one line per ref: <local ref> <local sha> <remote ref> <remote sha>.
 shas=""
-while read -r _ local_sha _ _; do
+tag_commits=""
+while read -r _ local_sha remote_ref _; do
     [ "$local_sha" = "$zero" ] && continue # a delete pushes no tree
     shas="$shas $local_sha"
+    case "$remote_ref" in
+        refs/tags/v*) tag_commits="$tag_commits $local_sha" ;;
+    esac
 done
 [ -z "$shas" ] && exit 0
 
@@ -41,3 +45,10 @@ for sha in $shas; do
     fi
 done
 echo "✓ gate attestation covers the pushed tree ($at)"
+
+# A version tag has to point at a commit whose Linux tests already passed.
+# gh's connection is already open; this asks about a finished run, it does
+# not start one.
+for sha in $tag_commits; do
+    scripts/require-linux-tests.sh "$sha"
+done
