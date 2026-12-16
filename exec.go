@@ -1049,9 +1049,25 @@ func (e *Executor) echoedRecipe(rule *resolvedRule) []string {
 	return shown
 }
 
+// automaticVars are the names bindRuleVars and recipeLines bind. A pattern
+// capture cannot take one of them: the capture would replace the path the
+// recipe is writing. The parser and the binder share this list.
+var automaticVars = []string{
+	"target", "input", "inputs", "changed", "stem", "depfile",
+}
+
+func isAutomatic(name string) bool {
+	for _, n := range automaticVars {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
 // bindRuleVars sets the automatic variables and the pattern captures.
 // Captures are variables in the recipe (DESIGN.md §4), not only {name}
-// text in the recipe lines.
+// text in the recipe lines. An automatic name is never taken from a capture.
 func bindRuleVars(vars *Vars, rule *resolvedRule) {
 	vars.Set("target", rule.target)
 	if len(rule.prereqs) > 0 {
@@ -1062,6 +1078,9 @@ func bindRuleVars(vars *Vars, rule *resolvedRule) {
 		vars.Set("stem", rule.stem)
 	}
 	for name, value := range rule.captures {
+		if isAutomatic(name) {
+			continue
+		}
 		vars.Set(name, value)
 	}
 }

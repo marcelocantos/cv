@@ -178,6 +178,12 @@ func (p *parser) parseStatement(trimmed string, inBlock bool) (Node, error) {
 				return nil, fmt.Errorf("line %d: unknown annotation %s (cv knows %s)", lineNum, t, knownAnnotations)
 			}
 		}
+		ruleLabel := strings.Join(targets, " ")
+		for _, pat := range append(append([]string{}, targets...), append(prereqs, orderOnly...)...) {
+			if err := reservedCapture(pat, ruleLabel); err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNum, err)
+			}
+		}
 		recipe := p.parseRecipe()
 		return Rule{
 			Gate:             gate.prompt,
@@ -804,6 +810,21 @@ func closingBracket(s string) int {
 		}
 	}
 	return -1
+}
+
+// reservedCapture rejects a pattern capture that uses a name the engine
+// binds itself. The error names the capture and the rule.
+func reservedCapture(pattern, rule string) error {
+	p, ok, err := ParsePattern(pattern)
+	if err != nil || !ok {
+		return err
+	}
+	for _, c := range p.Captures {
+		if isAutomatic(c) {
+			return fmt.Errorf("pattern capture %q on rule %q is an automatic variable", c, rule)
+		}
+	}
+	return nil
 }
 
 // splitRuleWords splits a target or prerequisite list on whitespace.

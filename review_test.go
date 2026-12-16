@@ -92,6 +92,16 @@ func TestGeneratedPatternPrerequisiteKeepsItsRecipe(t *testing.T) {
 	_ = filepath.Separator
 }
 
+func TestCaptureCannotTakeAnAutomaticName(t *testing.T) {
+	for _, name := range automaticVars {
+		cvfile := "{" + name + "}.copy: {" + name + "}.src\n    cp \"$input\" \"$target\"\n"
+		_, err := Parse(strings.NewReader(cvfile))
+		if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), ".copy") {
+			t.Errorf("capture %q: error = %v, want one that names the capture and the rule", name, err)
+		}
+	}
+}
+
 func containsStr(ss []string, want string) bool {
 	for _, s := range ss {
 		if s == want {
