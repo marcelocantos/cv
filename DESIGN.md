@@ -372,8 +372,7 @@ re-reads files whose metadata changed. Nearly as fast as `stat()`.
 Annotation for custom fingerprinting:
 
 ```
-app.img [fingerprint: docker inspect --format '{{.Id}}' myapp]:
-        build/app Dockerfile
+app.img [fingerprint: docker inspect --format '{{.Id}}' myapp]: build/app Dockerfile
     docker build -t myapp .
 
 db/schema [fingerprint: ./schema-version]:
