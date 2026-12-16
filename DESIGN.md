@@ -1284,9 +1284,9 @@ lib_srcs = src/csp.cc src/channel.cc src/runtime.cpp \
 test_srcs = test/main.cc $[wildcard test/*.test.cc]
 bench_srcs = $[wildcard bench/*.bench.cc]
 
-lib_objs = $[patsubst %.cc,$builddir/%.o,$[patsubst %.cpp,$builddir/%.o,$lib_srcs]]
-test_objs = $[patsubst %.cc,$builddir/%.o,$test_srcs]
-bench_objs = $[patsubst %.cc,$builddir/%.o,$bench_srcs]
+lib_objs = $[patsubst %.cc,%.o,$[patsubst %.cpp,%.o,$lib_srcs]]
+test_objs = $[patsubst %.cc,%.o,$test_srcs]
+bench_objs = $[patsubst %.cc,%.o,$bench_srcs]
 
 # --- Rules ---
 
@@ -1302,10 +1302,10 @@ $builddir/test/{name}.o: test/{name}.cc
 $builddir/bench/{name}.o: bench/{name}.cc
     $cxx $cxxflags $includes -c $input -o $target
 
-$builddir/csp_tests: $lib_objs $test_objs
+$builddir/csp_tests: $[addprefix $builddir/,$lib_objs] $[addprefix $builddir/,$test_objs]
     $cxx $cxxflags $ldflags -o $target $inputs $ldlibs
 
-$builddir/csp_bench: $lib_objs $bench_objs
+$builddir/csp_bench: $[addprefix $builddir/,$lib_objs] $[addprefix $builddir/,$bench_objs]
     $cxx $cxxflags $ldflags -o $target $inputs $ldlibs
 
 # --- Tasks ---
