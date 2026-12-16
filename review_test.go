@@ -14,6 +14,143 @@ import (
 
 // Review of engine-faults ca4ac7c. Each test failed on that commit.
 
+func TestDesignSection4StatesTheSelectionRule(t *testing.T) {
+	data, err := os.ReadFile("DESIGN.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	start := strings.Index(text, "### Multiple matching patterns")
+	end := strings.Index(text, "## 5. Multi-output")
+	if start < 0 || end < start {
+		t.Fatal("section 4 selection text not found")
+	}
+	section := text[start:end]
+	for _, phrase := range []string{"no recipe", "viable", "can build", "error"} {
+		if !strings.Contains(strings.ToLower(section), phrase) {
+			t.Errorf("selection section does not mention %q", phrase)
+		}
+	}
+}
+
+func TestFenceScannerKeepsItsPlace(t *testing.T) {
+	doc := "```sh\necho hi\n```\n\n```\napp: foo\n    echo x\n```\n"
+	var found bool
+	for _, block := range cvfileBlocks(doc) {
+		if _, err := Parse(strings.NewReader(block)); err != nil {
+			t.Errorf("block %q: %v", firstLine(block), err)
+			continue
+		}
+		if strings.Contains(block, "app:") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the cvfile after a language-tagged fence was not parsed")
+	}
+}
+
+func TestAgentGuideExamplesDoWhatTheySay(t *testing.T) {
+	guide, err := os.ReadFile("agents-guide.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(guide)
+
+	// C project: objects land where the pattern rule can build them.
+	cproj := fencedBlockContaining(t, "agents-guide.md", "wildcard src/*.c")
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(old)
+	if err := os.Mkdir("src", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("src/main.c", []byte("int main(){return 0;}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "bin")
+	os.Mkdir(bin, 0o755)
+	os.WriteFile(filepath.Join(bin, "clang"), []byte("#!/bin/sh\nout=\nprev=\nfor a in \"$@\"; do if [ \"$prev\" = -o ]; then out=$a; fi; prev=$a; done\nif [ -n \"$out\" ]; then echo ok > \"$out\"; fi\nexit 0\n"), 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f, err := Parse(strings.NewReader(cproj))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1}).Build("build/app"); err != nil {
+		t.Fatalf("C project: %v", err)
+	}
+
+	os.Chdir(old)
+	// objpath returns the object path, not the source path.
+	fn := fencedBlockContaining(t, "agents-guide.md", "fn objpath")
+	cvfile := fn + "src = src/main.c\nout = $[objpath $src]\n"
+	f, err = Parse(strings.NewReader(cvfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars = NewVars()
+	if _, err := BuildGraph(f, vars, &BuildState{Targets: map[string]*TargetState{}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := vars.Get("out"); got != "build/main.o" {
+		t.Fatalf("objpath = %q, want build/main.o", got)
+	}
+
+	// The multi-config commands name targets the cvfile defines.
+	multi := extractBetween(t, text, "### Multi-config project", "## Key differences")
+	var commands []string
+	for _, line := range strings.Split(multi, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "cv ") {
+			commands = append(commands, line)
+		}
+	}
+	mf := fencedBlockContaining(t, "agents-guide.md", "!test: $builddir/app")
+	f, err = Parse(strings.NewReader(mf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars = NewVars()
+	graph, err = BuildGraph(f, vars, &BuildState{Targets: map[string]*TargetState{}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range commands {
+		if i := strings.Index(cmd, "#"); i >= 0 {
+			cmd = cmd[:i]
+		}
+		fields := strings.Fields(cmd)
+		for _, arg := range fields[1:] {
+			if strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "#") {
+				continue
+			}
+			name, _, _ := strings.Cut(arg, ":")
+			if _, err := graph.Resolve(name); err != nil {
+				t.Errorf("command %q asks for %q: %v", cmd, name, err)
+			}
+		}
+	}
+}
+
+func extractBetween(t *testing.T, text, start, end string) string {
+	t.Helper()
+	i := strings.Index(text, start)
+	j := strings.Index(text, end)
+	if i < 0 || j < i {
+		t.Fatalf("missing %q .. %q", start, end)
+	}
+	return text[i:j]
+}
+
 func TestGeneratedPatternPrerequisiteKeepsItsRecipe(t *testing.T) {
 	dir := t.TempDir()
 	old, _ := os.Getwd()

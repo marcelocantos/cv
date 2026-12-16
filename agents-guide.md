@@ -237,8 +237,10 @@ build/{name/[a-z]\w+}.o: src/{name}.c # regex constraint
 
 ### Multiple matching patterns
 
-Prerequisites merge across all matching patterns. At most one may have a
-recipe:
+A rule with no recipe is always merged and never suppresses a producer.
+A recipe is viable when each prerequisite exists or some rule can build
+it. Two viable recipes is an error, and so is more than one recipe when
+none is viable:
 
 ```
 {name}.o: {name}.c
@@ -392,7 +394,7 @@ Config properties:
 
 ```
 fn objpath(src):
-    return $src:src/%.c=build/%.o
+    return $[patsubst src/%.c,build/%.o,$src]
 ```
 
 Invoked as `$[objpath $src]`. Named parameters, not positional.
@@ -893,12 +895,12 @@ cc = clang
 cflags = -Wall -O2
 
 src = $[wildcard src/*.c]
-obj = $src:.c=.o
+obj = $[patsubst src/%.c,build/%.o,$src]
 
 build/{name}.o: src/{name}.c
     $cc $cflags -c $input -o $target
 
-build/app: $[addprefix build/,$obj]
+build/app: $obj
     $cc $ldflags -o $target $inputs
 
 !clean:
@@ -975,7 +977,7 @@ $builddir/app: $builddir/main.o $builddir/lib.o
 
 ```
 cv test:debug+asan     # compose configs
-cv bench:release -j0   # no limit on parallel recipes
+cv -j0 test:release    # no limit on parallel recipes
 ```
 
 ## Key differences from Make

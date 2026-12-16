@@ -249,9 +249,18 @@ enforce the no-`/` rule. Unconstrained `{name}` is unchanged.
 
 ### Multiple matching patterns
 
-When multiple pattern rules match a target, cv merges their
-prerequisites. At most one matching rule may have a recipe;
-multiple recipes for the same target is an error.
+When several pattern rules match a target, every rule with no recipe
+is merged. It only adds prerequisites. It does not compete with a
+producer and it cannot suppress one.
+
+A rule with a recipe is viable when each prerequisite exists or some
+rule, explicit or pattern, can build it. That check follows
+prerequisites recursively. A cycle is not a way to build a file.
+
+Two viable recipes for one target is an error. More than one recipe
+when none of them is viable is an error too. A single recipe that is
+not yet viable is still used, so the build names the missing
+prerequisite.
 
 ```
 {name}.o: {name}.c

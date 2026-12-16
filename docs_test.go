@@ -264,25 +264,26 @@ func TestDocumentedCvfilesParse(t *testing.T) {
 // cvfileBlocks returns fenced blocks that are cvfiles: they contain a
 // rule or an assignment, and they are not a shell transcript.
 func cvfileBlocks(doc string) []string {
+	lines := strings.Split(doc, "\n")
 	var blocks []string
-	rest := doc
-	for {
-		start := strings.Index(rest, "```\n")
-		if start < 0 {
-			return blocks
-		}
-		rest = rest[start+4:]
-		end := strings.Index(rest, "\n```")
-		if end < 0 {
-			return blocks
-		}
-		block := rest[:end+1]
-		rest = rest[end+4:]
-		if shellTranscript(block) || !looksLikeCvfile(block) {
+	for i := 0; i < len(lines); i++ {
+		if !strings.HasPrefix(strings.TrimSpace(lines[i]), "```") {
 			continue
 		}
-		blocks = append(blocks, block)
+		var body []string
+		for i++; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "```" {
+				break
+			}
+			body = append(body, lines[i])
+		}
+		block := strings.Join(body, "\n")
+		if block == "" || shellTranscript(block) || !looksLikeCvfile(block) {
+			continue
+		}
+		blocks = append(blocks, block+"\n")
 	}
+	return blocks
 }
 
 func shellTranscript(block string) bool {
@@ -298,7 +299,17 @@ func shellTranscript(block string) bool {
 
 func looksLikeCvfile(block string) bool {
 	// An indented line is a recipe or a config body. A one-line pattern
-	// illustration and a paragraph that mentions a colon are not cvfiles.
+	// illustration, a paragraph, and a JSON object are not cvfiles.
+	for _, line := range strings.Split(block, "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") {
+			continue
+		}
+		if strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "|") || strings.HasPrefix(trim, "-") || strings.HasPrefix(trim, "cv ") {
+			return false
+		}
+		break
+	}
 	indented := false
 	for _, line := range strings.Split(block, "\n") {
 		if line == "" || strings.TrimSpace(line) == "" {
