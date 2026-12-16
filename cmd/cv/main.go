@@ -92,8 +92,11 @@ func realMain() int {
 	var meta cv.JobMeta
 	flag.Var(&meta, "meta", "with -d, attach `KEY=VALUE` metadata to the job (repeatable; e.g. target=T12, pr=123); with -status, list only jobs that carry it")
 
-	// DESIGN.md writes -j8. The flag parser only accepts -j 8 and -j=8.
-	flagPart, cmdArgv, hasCmd := splitDashDash(attachJobsFlag(os.Args[1:]))
+	// -j8 is the same flag as -j 8. Rewrite it only where it is a flag:
+	// not a flag's value, not a target, and not after --. The daemon is
+	// given this form, which a cv that only accepts -j N can run.
+	normalized := normalizeJobsArgs(os.Args[1:])
+	flagPart, cmdArgv, hasCmd := splitDashDash(normalized)
 	if err := flag.CommandLine.Parse(flagPart); err != nil {
 		return 2
 	}
@@ -361,7 +364,7 @@ func realMain() int {
 		startArgs := &cv.StartJobArgs{
 			Exe:    exe,
 			Dir:    startDir,
-			Args:   withoutDetach(os.Args[1:]),
+			Args:   withoutDetach(normalized),
 			Env:    cv.WithSubmitGroup(withoutNotifySecrets(os.Environ())),
 			Notify: notify,
 			Label:  *label,
@@ -437,13 +440,14 @@ func realMain() int {
 	return 0
 }
 
-// attachJobsFlag rewrites a leading -j8 into -j 8. It stops at --, so a
-// command's own -j8 is left alone. -json is not a job count.
-func attachJobsFlag(args []string) []string {
-	out := make([]string, 0, len(args))
+// normalizeJobsArgs rewrites -j8 into -j 8 only when that token is a flag.
+// A flag's value, a target after the first positional, and everything
+// after -- are left alone. -json is not a job count.
+func normalizeJobsArgs(args []string) []string {
+	var out []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--" {
+		if a == "--" || a == "-" || !strings.HasPrefix(a, "-") {
 			out = append(out, args[i:]...)
 			return out
 		}
@@ -452,6 +456,21 @@ func attachJobsFlag(args []string) []string {
 			continue
 		}
 		out = append(out, a)
+		name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if hasValue {
+			continue
+		}
+		f := flag.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			out = append(out, args[i])
+		}
 	}
 	return out
 }

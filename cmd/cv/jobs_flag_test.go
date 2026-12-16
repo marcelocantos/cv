@@ -5,14 +5,97 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // 🎯T48: DESIGN.md offers `cv -j8`. The attached form is the same flag as
 // `-j 8`, and that number is how many recipes run at once.
+
+func TestJobsFlagRespectsValuesAndTargets(t *testing.T) {
+	// -f takes the next argument, even when that argument looks like -j8.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "-j"), []byte("!all:\n    echo wrong > out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "-j8"), []byte("!all:\n    echo right > out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCV(dir, "-f", "-j8", "all").CombinedOutput()
+	if err != nil {
+		t.Fatalf("cv -f -j8: %v\n%s", err, out)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(got)) != "right" {
+		t.Fatalf("cv -f -j8 read %q, want the file named -j8", got)
+	}
+
+	// A -j after the first target is another target, as in v0.26.0.
+	// Rewriting it into -j made the failure name a different target.
+	dir = project(t, "!bench:\n    echo ok > bench\n")
+	out, err = runCV(dir, "bench", "-j0").CombinedOutput()
+	if err == nil {
+		t.Fatal("cv bench -j0 succeeded; -j0 is a target")
+	}
+	if !strings.Contains(string(out), "-j0") || strings.Contains(string(out), `"-j"`) {
+		t.Fatalf("cv bench -j0 error = %q, want the target -j0", out)
+	}
+}
+
+func TestOldDaemonAcceptsDetachedJobsFlag(t *testing.T) {
+	installed, err := exec.LookPath("cv")
+	if err != nil {
+		t.Fatal("installed cv is not on PATH")
+	}
+	state := t.TempDir()
+	sock := filepath.Join("/tmp", "cvd-j8-"+strconv.FormatInt(int64(os.Getpid()), 10)+".sock")
+	t.Cleanup(func() { os.Remove(sock) })
+	daemon := exec.Command(installed, "-daemon")
+	daemon.Env = append(os.Environ(), "CV_STATE_HOME="+state, "CV_DAEMON_SOCKET="+sock, "CV_CONFIG_HOME="+state)
+	if err := daemon.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = daemon.Process.Signal(syscall.SIGTERM)
+		_, _ = daemon.Process.Wait()
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(sock); err != nil {
+		t.Fatal("isolated daemon did not listen")
+	}
+
+	dir := project(t, "!all:\n    echo ok > out\n")
+	cmd := runCV(dir, "-d", "-no-notify", "-j8", "all")
+	cmd.Env = append(cmd.Env, "CV_STATE_HOME="+state, "CV_DAEMON_SOCKET="+sock, "CV_CONFIG_HOME="+state)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("detached -j8 via the installed daemon: %v\n%s", err, out)
+	}
+	id := strings.TrimSpace(string(out))
+	wait := runCV(dir, "-wait", id)
+	wait.Env = cmd.Env
+	if out, err = wait.CombinedOutput(); err != nil {
+		t.Fatalf("job %s: %v\n%s", id, err, out)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "out"))
+	if err != nil || strings.TrimSpace(string(got)) != "ok" {
+		t.Fatalf("job output %q, %v", got, err)
+	}
+}
 
 func TestAttachedJobsFlagRunsThatManyRecipes(t *testing.T) {
 	// Four recipes, two at a time. Each holds its slot long enough that
