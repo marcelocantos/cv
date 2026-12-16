@@ -52,3 +52,13 @@ func TestCheckOnlySelectedFileOutputs(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticNamesCannotEnterViaExpansion(t *testing.T) {
+	f, err := Parse(strings.NewReader("output = {target}.copy\n$output: {name}.src\n    cp $input $target\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = BuildGraph(f, NewVars(), &BuildState{}, nil); err == nil || !strings.Contains(err.Error(), "automatic variable") {
+		t.Fatalf("expanded capture: %v", err)
+	}
+}

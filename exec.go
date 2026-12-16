@@ -588,7 +588,7 @@ type scanRecord struct {
 // its output format.
 func (e *Executor) scanCommand(rule *resolvedRule) (cmdText, hash string) {
 	vars := e.vars.Clone()
-	bindRuleVars(vars, rule)
+	ruleValues{resolvedRule: rule}.bind(vars)
 	cmdText = vars.Expand(rule.scan)
 	return cmdText, hashString(cmdText + "\x00" + rule.scanFormat)
 }
@@ -1071,7 +1071,7 @@ func (e *Executor) expandFingerprint(rule *resolvedRule) string {
 		return ""
 	}
 	vars := e.vars.Clone()
-	bindRuleVars(vars, rule)
+	ruleValues{resolvedRule: rule}.bind(vars)
 	return vars.Expand(rule.fingerprint)
 }
 
@@ -1096,39 +1096,38 @@ func (e *Executor) echoedRecipe(rule *resolvedRule) []string {
 	return shown
 }
 
-// automaticVars are the names bindRuleVars and recipeLines bind. A pattern
-// capture cannot take one of them: the capture would replace the path the
-// recipe is writing. The parser and the binder share this list.
-var automaticVars = []string{
-	"target", "input", "inputs", "changed", "stem", "depfile",
+// The names reserved by the parser are the keys that actually bind
+// automatic values. Only recipes have a change list and a depfile.
+type ruleValues struct {
+	*resolvedRule
+	recipeContext    bool
+	depfile, changed string
 }
 
-func isAutomatic(name string) bool {
-	for _, n := range automaticVars {
-		if n == name {
-			return true
+var automaticVars = map[string]func(ruleValues) (string, bool){
+	"target": func(v ruleValues) (string, bool) { return v.target, true },
+	"input": func(v ruleValues) (string, bool) {
+		if len(v.prereqs) == 0 {
+			return "", false
 		}
-	}
-	return false
+		return v.prereqs[0], true
+	},
+	"inputs":  func(v ruleValues) (string, bool) { return strings.Join(v.prereqs, " "), true },
+	"stem":    func(v ruleValues) (string, bool) { return v.stem, v.stem != "" },
+	"changed": func(v ruleValues) (string, bool) { return v.changed, v.recipeContext },
+	"depfile": func(v ruleValues) (string, bool) { return v.depfile, v.depfile != "" },
 }
 
-// bindRuleVars sets the automatic variables and the pattern captures.
-// Captures are variables in the recipe (DESIGN.md §4), not only {name}
-// text in the recipe lines. An automatic name is never taken from a capture.
-func bindRuleVars(vars *Vars, rule *resolvedRule) {
-	vars.Set("target", rule.target)
-	if len(rule.prereqs) > 0 {
-		vars.Set("input", rule.prereqs[0])
-	}
-	vars.Set("inputs", strings.Join(rule.prereqs, " "))
-	if rule.stem != "" {
-		vars.Set("stem", rule.stem)
-	}
-	for name, value := range rule.captures {
-		if isAutomatic(name) {
-			continue
+func (values ruleValues) bind(vars *Vars) {
+	for name, get := range automaticVars {
+		if value, ok := get(values); ok {
+			vars.Set(name, value)
 		}
-		vars.Set(name, value)
+	}
+	for name, value := range values.captures {
+		if _, reserved := automaticVars[name]; !reserved {
+			vars.Set(name, value)
+		}
 	}
 }
 
@@ -1141,15 +1140,6 @@ type recipeLine struct {
 
 func (e *Executor) recipeLines(rule *resolvedRule) []recipeLine {
 	vars := e.vars.Clone()
-	bindRuleVars(vars, rule)
-
-	// $depfile — set when the rule has a [deps: …] annotation so the recipe
-	// can hand the path to its compiler (e.g., gcc -MF $depfile). The path
-	// is partitioned by config to match the state file (DESIGN.md §11).
-	if depfile := e.depfilePathFor(rule); depfile != "" {
-		vars.Set("depfile", depfile)
-	}
-
 	// Find changed prerequisites (only normal prereqs)
 	var changed []string
 	ts := e.state.GetTarget(rule.target)
@@ -1163,7 +1153,7 @@ func (e *Executor) recipeLines(rule *resolvedRule) []recipeLine {
 			changed = append(changed, p)
 		}
 	}
-	vars.Set("changed", strings.Join(changed, " "))
+	ruleValues{resolvedRule: rule, recipeContext: true, depfile: e.depfilePathFor(rule), changed: strings.Join(changed, " ")}.bind(vars)
 
 	// A name that was never set used to vanish. Report it once per rule
 	// per run, including a cached build and a dry run, and still expand

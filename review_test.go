@@ -336,7 +336,7 @@ build/{name}.o: {name}.c
 }
 
 func TestCaptureCannotTakeAnAutomaticName(t *testing.T) {
-	for _, name := range automaticVars {
+	for name := range automaticVars {
 		cvfile := "{" + name + "}.copy: {" + name + "}.src\n    cp \"$input\" \"$target\"\n"
 		_, err := Parse(strings.NewReader(cvfile))
 		if err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), ".copy") {

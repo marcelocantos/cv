@@ -456,6 +456,11 @@ func (g *Graph) addRule(r Rule) error {
 			if err != nil {
 				return err
 			}
+			for _, name := range p.Captures {
+				if _, reserved := automaticVars[name]; reserved {
+					return fmt.Errorf("line %d: pattern capture %q on rule %q is an automatic variable", r.Line, name, key)
+				}
+			}
 			pr.targetPatterns = append(pr.targetPatterns, p)
 		}
 		for _, p := range expandedPrereqs {

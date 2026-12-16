@@ -281,14 +281,7 @@ func gatePageURL(jobID, rule, id string) string {
 // recipe's are, with $target, $input, $inputs and $stem set.
 func (e *Executor) expandRuleText(rule *resolvedRule, s string) string {
 	vars := e.vars.Clone()
-	vars.Set("target", rule.target)
-	if len(rule.prereqs) > 0 {
-		vars.Set("input", rule.prereqs[0])
-	}
-	vars.Set("inputs", strings.Join(rule.prereqs, " "))
-	if rule.stem != "" {
-		vars.Set("stem", rule.stem)
-	}
+	ruleValues{resolvedRule: rule}.bind(vars)
 	return vars.Expand(s)
 }
 

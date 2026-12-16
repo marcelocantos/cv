@@ -823,7 +823,7 @@ func reservedCapture(pattern, rule string) error {
 		return err
 	}
 	for _, c := range p.Captures {
-		if isAutomatic(c) {
+		if _, reserved := automaticVars[c]; reserved {
 			return fmt.Errorf("pattern capture %q on rule %q is an automatic variable", c, rule)
 		}
 	}
