@@ -355,6 +355,13 @@ func (s *BuildState) Record(targets []string, prereqs []string, recipeText, fing
 // no file, the stamp of its last successful run. A plain task has neither,
 // so anything downstream of it is always stale.
 func (s *BuildState) inputHash(p string, cache *HashCache) (string, error) {
+	// A prerequisite that records a fingerprint is that fingerprint,
+	// whether or not a file of the same name exists. A placeholder file
+	// must not hide a changed image id, and a missing file must not make
+	// every downstream rule look stale.
+	if ts := s.GetTarget(p); ts != nil && ts.FingerprintHash != "" {
+		return "fp:" + ts.FingerprintHash, nil
+	}
 	h, err := cache.Hash(p)
 	if err == nil {
 		return h, nil

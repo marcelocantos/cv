@@ -323,6 +323,62 @@ func fencedBlockContaining(t *testing.T, path, needle string) string {
 	}
 }
 
+func TestPrerequisiteFingerprintIsItsIdentity(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+	if err := os.WriteFile("stamp", []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cvfile := `
+image [fingerprint: cat stamp]:
+    echo img >> image-runs
+app: image
+    echo app >> app-runs
+    echo ok > app
+`
+	f, err := Parse(strings.NewReader(cvfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func() {
+		t.Helper()
+		state := loadState(t, "")
+		graph, err := BuildGraph(f, NewVars(), state, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec := NewExecutor(graph, state, NewVars(), &ExecutorArgs{Jobs: 1})
+		if err := exec.Build("app"); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save(""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	build()
+	build()
+	app, _ := os.ReadFile("app-runs")
+	if string(app) != "app\n" {
+		t.Fatalf("unchanged image rebuilt the deployment: %q", app)
+	}
+	// A same-named file must not hide a fingerprint change.
+	if err := os.WriteFile("image", []byte("placeholder\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("stamp", []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	build()
+	app, _ = os.ReadFile("app-runs")
+	if string(app) != "app\napp\n" {
+		t.Fatalf("changed image fingerprint did not rebuild the deployment: %q", app)
+	}
+}
+
 func TestQuotedExpansionStaysOneWord(t *testing.T) {
 	cvfile := `
 dir = a path
