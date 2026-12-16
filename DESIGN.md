@@ -253,9 +253,14 @@ When several pattern rules match a target, every rule with no recipe
 is merged. It only adds prerequisites. It does not compete with a
 producer and it cannot suppress one.
 
-A rule with a recipe is viable when each prerequisite exists or some
-rule, explicit or pattern, can build it. That check follows
-prerequisites recursively. A cycle is not a way to build a file.
+An explicit rule always wins over patterns. A recipe is viable when cv
+can build all its prerequisites, including order-only ones. The same
+selection applies recursively, with existing files as leaves. A cycle
+cannot supply a file.
+
+After a file recipe runs, every declared output must exist or the build
+fails. Tasks and recipe-free aliases need no file. A custom fingerprint
+identifies a non-file output (§7).
 
 Two viable recipes for one target is an error. More than one recipe
 when none of them is viable is an error too. A single recipe that is

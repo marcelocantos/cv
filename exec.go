@@ -229,12 +229,6 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 	// gate, and a [once] task with no recipe (an alias) is recorded, so
 	// that its dependents see the same run stamp until its inputs change.
 	if len(rule.recipe) == 0 && rule.gate == "" && !rule.once {
-		// A requested target that matches a recipe and is left unbuilt
-		// is a failed build, not a success (a selection fault used to
-		// drop the only recipe and exit 0).
-		if e.graph != nil && !fileExists(target) && e.graph.hasRecipePattern(target) {
-			return fmt.Errorf("%q matches a rule with a recipe but was not built", target)
-		}
 		return nil
 	}
 
@@ -820,6 +814,15 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 		discoveredOutputs, werr = readWrites(rule)
 		if werr != nil {
 			return fmt.Errorf("reading writes manifest for %q: %w", rule.target, werr)
+		}
+	}
+
+	// A successful command is not sufficient evidence for a file rule.
+	if !rule.isTask && fingerprint == "" {
+		for _, name := range rule.targets {
+			if _, err := os.Stat(name); err != nil {
+				return fmt.Errorf("recipe for %q did not produce %q: %w", rule.target, name, err)
+			}
 		}
 	}
 

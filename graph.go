@@ -98,6 +98,7 @@ func (g *Graph) WhyRebuild(target string) ([]string, error) {
 }
 
 type patternRule struct {
+	isTask, once            bool
 	targetPatterns          []Pattern
 	prereqPatterns          []Pattern
 	orderOnlyPrereqPatterns []Pattern
@@ -430,6 +431,7 @@ func (g *Graph) addRule(r Rule) error {
 
 	if isPattern {
 		pr := patternRule{
+			isTask: r.IsTask, once: r.Once,
 			recipe:      r.Recipe,
 			keep:        r.Keep,
 			fingerprint: r.Fingerprint,
@@ -638,6 +640,10 @@ func (g *Graph) evalScopedInclude(path, alias string, ast *File) error {
 
 // Resolve finds the rule for a given target, including pattern matching.
 func (g *Graph) Resolve(target string) (*resolvedRule, error) {
+	return g.resolve(target, map[string]bool{g.qualified(target): true})
+}
+
+func (g *Graph) resolve(target string, stack map[string]bool) (*resolvedRule, error) {
 	// Check explicit rules first (match against any target in the group)
 	for i := range g.rules {
 		for _, t := range g.rules[i].targets {
@@ -653,123 +659,95 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 	// suppresses a producer. Two viable recipes is an error, and so is
 	// more than one recipe when none of them can be supplied.
 	hits := g.patternMatches(target)
-	stack := map[string]bool{target: true}
-	var viable, producers []int
+	var producers []patternMatch
 	for _, h := range hits {
-		if len(g.patterns[h.index].recipe) == 0 {
-			continue
-		}
-		producers = append(producers, h.index)
-		if prereqsProducible(g, h.prereqs, stack) {
-			viable = append(viable, h.index)
+		if len(g.patterns[h.index].recipe) > 0 {
+			producers = append(producers, h)
 		}
 	}
-	chosen := map[int]bool{}
-	switch {
-	case len(viable) > 1:
-		return nil, fmt.Errorf("ambiguous pattern rules for %q: multiple rules have recipes", target)
-	case len(viable) == 1:
-		chosen[viable[0]] = true
-	case len(producers) > 1:
-		return nil, fmt.Errorf("ambiguous pattern rules for %q: multiple rules have recipes", target)
-	case len(producers) == 1:
-		chosen[producers[0]] = true
+	// A sole producer must run even when it has a missing input. Let the
+	// normal build identify that input instead of hiding the producer.
+	chosen := -1
+	if len(producers) == 1 {
+		chosen = producers[0].index
 	}
-
+	if len(producers) > 1 {
+		var viable []int
+		for _, h := range producers {
+			if g.canBuildAll(h.prereqs, h.orderOnly, stack) {
+				viable = append(viable, h.index)
+			}
+		}
+		if len(viable) != 1 {
+			return nil, fmt.Errorf("ambiguous pattern rules for %q: multiple rules have recipes", target)
+		}
+		chosen = viable[0]
+	}
 	var merged *resolvedRule
-	recipeCount := 0
-	for i := range g.patterns {
-		pr := g.patterns[i]
-		if len(pr.recipe) > 0 && !chosen[i] {
+	for _, h := range hits {
+		pr := &g.patterns[h.index]
+		if len(pr.recipe) > 0 && h.index != chosen {
 			continue
 		}
-		for _, tp := range pr.targetPatterns {
-			captures, ok := tp.Match(target)
-			if !ok {
-				continue
+		captures, prereqs, orderOnly := h.captures, h.prereqs, h.orderOnly
+		if merged == nil {
+			// First match — initialise with targets
+			var targets []string
+			for _, tp2 := range pr.targetPatterns {
+				targets = append(targets, tp2.Expand(captures))
 			}
-
-			// Expand prerequisite patterns with captures
-			var prereqs []string
-			for _, pp := range pr.prereqPatterns {
-				prereqs = append(prereqs, pp.Expand(captures))
+			merged = &resolvedRule{
+				target:           targets[0],
+				targets:          targets,
+				prereqs:          prereqs,
+				orderOnlyPrereqs: orderOnly,
 			}
-
-			// Expand order-only prerequisite patterns with captures
-			var orderOnly []string
-			for _, pp := range pr.orderOnlyPrereqPatterns {
-				orderOnly = append(orderOnly, pp.Expand(captures))
-			}
-
-			if merged == nil {
-				// First match — initialise with targets
-				var targets []string
-				for _, tp2 := range pr.targetPatterns {
-					targets = append(targets, tp2.Expand(captures))
-				}
-				merged = &resolvedRule{
-					target:           targets[0],
-					targets:          targets,
-					prereqs:          prereqs,
-					orderOnlyPrereqs: orderOnly,
-				}
-			} else {
-				// Subsequent match — merge prerequisites
-				merged.prereqs = append(merged.prereqs, prereqs...)
-				merged.orderOnlyPrereqs = append(merged.orderOnlyPrereqs, orderOnly...)
-			}
-
-			if len(pr.recipe) > 0 {
-				recipeCount++
-				if recipeCount > 1 {
-					return nil, fmt.Errorf("ambiguous pattern rules for %q: multiple rules have recipes", target)
-				}
-
-				// Expand captures in recipe
-				var recipe []string
-				for _, line := range pr.recipe {
-					recipe = append(recipe, substituteCaptures(line, captures))
-				}
-
-				// Expand captures in fingerprint command
-				fp := substituteCaptures(pr.fingerprint, captures)
-
-				// Use the first capture value as stem
-				var stem string
-				if len(tp.Captures) > 0 {
-					stem = captures[tp.Captures[0]]
-				}
-
-				// Expand captures in scan command too.
-				scanCmd := substituteCaptures(pr.scan, captures)
-
-				// Expand captures in writes spec.
-				writes := substituteCaptures(pr.writes, captures)
-
-				merged.recipe = recipe
-				merged.keep = pr.keep
-				merged.fingerprint = fp
-				merged.depsFormat = pr.depsFormat
-				merged.scan = scanCmd
-				merged.scanFormat = pr.scanFormat
-				merged.writes = writes
-				merged.reads = pr.reads
-				merged.pool = pr.pool
-				merged.needs = pr.needs
-				merged.preempt = pr.preempt
-				merged.gate = pr.gate
-				merged.until = pr.until
-				merged.gateTimeout = pr.gateTimeout
-				merged.floor = pr.floor
-				merged.gate = substituteCaptures(pr.gate, captures)
-				merged.until = substituteCaptures(pr.until, captures)
-				merged.stem = stem
-				merged.captures = copyCaptures(captures)
-				merged.key = pr.key
-			}
-
-			break // matched this pattern rule, move to next
+		} else {
+			// Subsequent match — merge prerequisites
+			merged.prereqs = append(merged.prereqs, prereqs...)
+			merged.orderOnlyPrereqs = append(merged.orderOnlyPrereqs, orderOnly...)
 		}
+
+		if len(pr.recipe) > 0 {
+			merged.isTask = pr.isTask
+			merged.once = pr.once
+			// Expand captures in recipe
+			var recipe []string
+			for _, line := range pr.recipe {
+				recipe = append(recipe, substituteCaptures(line, captures))
+			}
+
+			// Expand captures in fingerprint command
+			fp := substituteCaptures(pr.fingerprint, captures)
+
+			// Expand captures in scan command too.
+			scanCmd := substituteCaptures(pr.scan, captures)
+
+			// Expand captures in writes spec.
+			writes := substituteCaptures(pr.writes, captures)
+
+			merged.recipe = recipe
+			merged.keep = pr.keep
+			merged.fingerprint = fp
+			merged.depsFormat = pr.depsFormat
+			merged.scan = scanCmd
+			merged.scanFormat = pr.scanFormat
+			merged.writes = writes
+			merged.reads = pr.reads
+			merged.pool = pr.pool
+			merged.needs = pr.needs
+			merged.preempt = pr.preempt
+			merged.gate = pr.gate
+			merged.until = pr.until
+			merged.gateTimeout = pr.gateTimeout
+			merged.floor = pr.floor
+			merged.gate = substituteCaptures(pr.gate, captures)
+			merged.until = substituteCaptures(pr.until, captures)
+			merged.stem = h.stem
+			merged.captures = copyCaptures(captures)
+			merged.key = pr.key
+		}
+
 	}
 	if merged != nil {
 		return merged, nil
@@ -809,6 +787,7 @@ func (g *Graph) HasRuleFor(path string) bool {
 
 // patternMatch is one pattern rule whose target pattern matches a path.
 type patternMatch struct {
+	stem      string
 	index     int
 	captures  map[string]string
 	prereqs   []string
@@ -832,63 +811,50 @@ func (g *Graph) patternMatches(target string) []patternMatch {
 			for _, pp := range pr.orderOnlyPrereqPatterns {
 				orderOnly = append(orderOnly, pp.Expand(captures))
 			}
-			hits = append(hits, patternMatch{i, captures, prereqs, orderOnly})
+			h := patternMatch{index: i, captures: captures, prereqs: prereqs, orderOnly: orderOnly}
+			if len(tp.Captures) > 0 {
+				h.stem = captures[tp.Captures[0]]
+			}
+			hits = append(hits, h)
 			break
 		}
 	}
 	return hits
 }
 
-// canProduce reports whether target exists or some rule can build it.
-// stack is the chain of targets already being asked, so a cycle is not
-// a way to produce a file.
-func (g *Graph) canProduce(target string, stack map[string]bool) bool {
-	if stack[target] {
-		return false
-	}
-	if fileExists(target) || g.hasExplicitRule(target) {
-		return true
-	}
-	stack[target] = true
-	defer delete(stack, target)
-	for _, h := range g.patternMatches(target) {
-		if len(g.patterns[h.index].recipe) == 0 {
-			continue
-		}
-		if prereqsProducible(g, h.prereqs, stack) {
-			return true
-		}
-	}
-	return false
-}
-
-func prereqsProducible(g *Graph, prereqs []string, stack map[string]bool) bool {
-	for _, p := range prereqs {
-		if !g.canProduce(p, stack) {
-			return false
+// Check candidates with the same resolution as execution, including
+// explicit rules, merged edges, ordering constraints and configurations.
+func (g *Graph) canBuildAll(normal, orderOnly []string, stack map[string]bool) bool {
+	for _, list := range [][]string{normal, orderOnly} {
+		for _, p := range list {
+			if !g.canProduce(p, stack) {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-func (g *Graph) hasRecipePattern(target string) bool {
-	for _, h := range g.patternMatches(target) {
-		if len(g.patterns[h.index].recipe) > 0 {
-			return true
+func (g *Graph) canProduce(target string, stack map[string]bool) bool {
+	var requires []string
+	if name, configs, ok := g.configuredRequest(target); ok {
+		view, err := g.configured(configs)
+		if err != nil {
+			return false
 		}
-	}
-	return false
-}
-
-func (g *Graph) hasExplicitRule(target string) bool {
-	for i := range g.rules {
-		for _, t := range g.rules[i].targets {
-			if t == target {
-				return true
-			}
+		if view != g {
+			requires = view.ConfigRequires()
 		}
+		g, target = view, name
 	}
-	return false
+	id := g.qualified(target)
+	if stack[id] {
+		return false
+	}
+	stack[id] = true
+	defer delete(stack, id)
+	r, err := g.resolve(target, stack)
+	return err == nil && g.canBuildAll(append(requires, r.prereqs...), r.orderOnlyPrereqs, stack)
 }
 
 // substituteCaptures replaces {name} with the capture. ${name} is left
