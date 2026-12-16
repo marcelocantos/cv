@@ -1099,6 +1099,18 @@ func (e *Executor) recipeLines(rule *resolvedRule) []recipeLine {
 	}
 	vars.Set("changed", strings.Join(changed, " "))
 
+	// A name that was never set used to vanish. Report it once per recipe
+	// and still expand it empty, so a cvfile that relied on that keeps
+	// building. A variable set to "" is defined and stays quiet.
+	seen := map[string]bool{}
+	vars.undefined = func(name string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		fmt.Fprintf(os.Stderr, "cv: warning: recipe for %q uses undefined variable $%s\n", rule.target, name)
+	}
+
 	var lines []recipeLine
 	for _, line := range rule.recipe {
 		ignoreErr, silent := false, false

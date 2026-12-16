@@ -271,7 +271,7 @@ func (g *Graph) evalNode(node Node) error {
 
 func (g *Graph) evalLoop(loop Loop) error {
 	listStr := g.vars.Expand(loop.List)
-	items := strings.Fields(listStr)
+	items := splitRuleWords(listStr)
 	for _, item := range items {
 		g.vars.Set(loop.Var, item)
 		if err := g.evaluate(loop.Body); err != nil {
@@ -290,7 +290,7 @@ func (g *Graph) addRule(r Rule) error {
 	// target expands to whitespace-separated paths, as a prerequisite does.
 	var expandedTargets []string
 	for _, t := range r.Targets {
-		expandedTargets = append(expandedTargets, strings.Fields(g.vars.Expand(t))...)
+		expandedTargets = append(expandedTargets, expandRuleWord(g.vars, t)...)
 	}
 	if len(expandedTargets) == 0 {
 		return fmt.Errorf("line %d: the rule's targets %q expand to nothing", r.Line, strings.Join(r.Targets, " "))
@@ -298,14 +298,12 @@ func (g *Graph) addRule(r Rule) error {
 
 	var expandedPrereqs []string
 	for _, p := range r.Prereqs {
-		expanded := g.vars.Expand(p)
-		expandedPrereqs = append(expandedPrereqs, strings.Fields(expanded)...)
+		expandedPrereqs = append(expandedPrereqs, expandRuleWord(g.vars, p)...)
 	}
 
 	var expandedOrderOnly []string
 	for _, p := range r.OrderOnlyPrereqs {
-		expanded := g.vars.Expand(p)
-		expandedOrderOnly = append(expandedOrderOnly, strings.Fields(expanded)...)
+		expandedOrderOnly = append(expandedOrderOnly, expandRuleWord(g.vars, p)...)
 	}
 
 	// Rebase paths under scope prefix

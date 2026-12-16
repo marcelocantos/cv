@@ -582,23 +582,20 @@ found:
 		targetStr = strings.TrimSpace(targetStr[:idx] + targetStr[idx+len("[once]"):])
 	}
 
-	targets = strings.Fields(targetStr)
+	targets = splitRuleWords(targetStr)
 
-	// Split prereqs on | for order-only prerequisites
-	normalStr, orderOnlyStr, _ := strings.Cut(prereqStr, "|")
-	if s := strings.TrimSpace(normalStr); s != "" {
-		prereqs = strings.Fields(s)
-	}
-	if s := strings.TrimSpace(orderOnlyStr); s != "" {
-		orderOnlyPrereqs = strings.Fields(s)
-	}
+	// A top-level | separates order-only prerequisites. A | inside quotes
+	// or a $[function] is part of that word.
+	normalStr, orderOnlyStr := cutOrderOnly(prereqStr)
+	prereqs = splitRuleWords(normalStr)
+	orderOnlyPrereqs = splitRuleWords(orderOnlyStr)
 
 	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnlyPrereqs, true
 }
 
 func parseInclude(line string, lineNum int) (Node, error) {
 	rest := strings.TrimPrefix(line, "include ")
-	parts := strings.Fields(rest)
+	parts := splitRuleWords(rest)
 	if len(parts) == 0 {
 		return nil, fmt.Errorf("line %d: include requires a path", lineNum)
 	}
@@ -797,6 +794,106 @@ func closingBracket(s string) int {
 		}
 	}
 	return -1
+}
+
+// splitRuleWords splits a target or prerequisite list on whitespace.
+// A quoted string is one path, spaces included, and a $[function call]
+// is one word even when its arguments contain spaces. Quotes are syntax,
+// not part of the word. The same rules apply after a variable expands to
+// a list, so one splitter covers the rule header and the expanded list.
+func splitRuleWords(s string) []string {
+	var words []string
+	var b strings.Builder
+	var quote byte
+	depth := 0
+	flush := func() {
+		if b.Len() == 0 {
+			return
+		}
+		words = append(words, b.String())
+		b.Reset()
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+				if depth > 0 {
+					b.WriteByte(c)
+				}
+			} else {
+				b.WriteByte(c)
+			}
+		case depth > 0:
+			b.WriteByte(c)
+			switch c {
+			case '"', '\'':
+				quote = c
+			case '$':
+				if i+1 < len(s) && s[i+1] == '[' {
+					depth++
+					b.WriteByte('[')
+					i++
+				}
+			case ']':
+				depth--
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '$' && i+1 < len(s) && s[i+1] == '[':
+			depth++
+			b.WriteByte('$')
+			b.WriteByte('[')
+			i++
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			flush()
+		default:
+			b.WriteByte(c)
+		}
+	}
+	flush()
+	return words
+}
+
+// cutOrderOnly splits prerequisites from order-only prerequisites at a
+// top-level |. A bar inside quotes or a $[function] stays in the word.
+func cutOrderOnly(s string) (normal, orderOnly string) {
+	var quote byte
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '$' && i+1 < len(s) && s[i+1] == '[':
+			depth++
+			i++
+		case c == ']' && depth > 0:
+			depth--
+		case c == '|' && depth == 0:
+			return s[:i], s[i+1:]
+		}
+	}
+	return s, ""
+}
+
+// expandRuleWord expands one target or prerequisite. A word with no
+// variable reference is one path, spaces included. A variable or function
+// expands to a word list, split by splitRuleWords.
+func expandRuleWord(v *Vars, token string) []string {
+	expanded := v.Expand(token)
+	if !strings.Contains(token, "$") {
+		if expanded == "" {
+			return nil
+		}
+		return []string{expanded}
+	}
+	return splitRuleWords(expanded)
 }
 
 // unquote strips one pair of matching surrounding quotes.

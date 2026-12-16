@@ -13,9 +13,10 @@ import (
 
 // Vars is a variable store. All variables are also environment variables.
 type Vars struct {
-	vals  map[string]string
-	lazy  map[string]string   // unevaluated lazy expressions
-	funcs map[string]*FuncDef // user-defined functions
+	vals      map[string]string
+	lazy      map[string]string   // unevaluated lazy expressions
+	funcs     map[string]*FuncDef // user-defined functions
+	undefined func(name string)   // recipe expansion reports a name that was never set; nil stays quiet
 }
 
 func NewVars() *Vars {
@@ -62,14 +63,30 @@ func (v *Vars) Append(name, value string) {
 }
 
 // Get retrieves a variable's value, evaluating lazy variables on demand.
+// A name that was never set is empty. Recipe expansion uses lookup so it
+// can tell that from a variable set to the empty string.
 func (v *Vars) Get(name string) string {
+	val, _ := v.lookup(name)
+	return val
+}
+
+// lookup reports whether name was set. A lazy variable is evaluated and
+// counts as set.
+func (v *Vars) lookup(name string) (string, bool) {
 	if expr, ok := v.lazy[name]; ok {
 		val := v.Expand(expr)
 		v.vals[name] = val
 		delete(v.lazy, name)
-		return val
+		return val, true
 	}
-	return v.vals[name]
+	val, ok := v.vals[name]
+	return val, ok
+}
+
+func (v *Vars) noteUndefined(name string) {
+	if name != "" && v.undefined != nil {
+		v.undefined(name)
+	}
 }
 
 // Expand expands variable references in a string.
@@ -108,7 +125,11 @@ func (v *Vars) Expand(s string) string {
 				i++
 			} else {
 				name := s[i+1 : i+end]
-				b.WriteString(v.Get(name))
+				val, ok := v.lookup(name)
+				if !ok {
+					v.noteUndefined(name)
+				}
+				b.WriteString(val)
 				i += end + 1
 			}
 
@@ -132,7 +153,7 @@ func (v *Vars) Expand(s string) string {
 				i++
 			}
 			name := s[start:i]
-			val := v.Get(name)
+			val, nameOK := v.lookup(name)
 
 			// Check for dot: could be scoped variable ($lib.src) or property ($target.dir)
 			if i < len(s) && s[i] == '.' {
@@ -144,7 +165,7 @@ func (v *Vars) Expand(s string) string {
 					member := s[propStart : i+1]
 					// Try scoped variable first (e.g., lib.src)
 					scopedName := name + "." + member
-					if scopedVal := v.Get(scopedName); scopedVal != "" {
+					if scopedVal, ok := v.lookup(scopedName); ok && scopedVal != "" {
 						i++ // consume past member
 						val = scopedVal
 						// Check for further property access ($lib.src.dir)
@@ -163,11 +184,18 @@ func (v *Vars) Expand(s string) string {
 						continue
 					}
 					// Fall back to property access (e.g., target.dir)
+					if !nameOK {
+						v.noteUndefined(name)
+					}
 					i++ // consume past property
 					val = varProperty(val, member)
 					b.WriteString(val)
 					continue
 				}
+			}
+
+			if !nameOK {
+				v.noteUndefined(name)
 			}
 
 			// Check for substitution reference: $name:old=new
@@ -256,6 +284,7 @@ func (v *Vars) Clone() *Vars {
 	for k, val := range v.funcs {
 		c.funcs[k] = val
 	}
+	c.undefined = v.undefined
 	return c
 }
 
