@@ -3,8 +3,8 @@ name: Release
 # Every push, not only tags. v0.27.0's Linux tests first ran after the
 # tag existed, and both Linux jobs failed. A branch push runs the Linux
 # jobs; scripts/require-linux-tests.sh refuses the tag until those jobs
-# are green on that commit. The tag push still builds every platform
-# and is what uploads. A manual dispatch is a dry run of every platform.
+# are green on that commit. The tag push is what uploads. A manual
+# dispatch builds every platform and uploads nothing unless it is a tag.
 on: [push, workflow_dispatch]
 
 permissions:
@@ -15,9 +15,9 @@ jobs:
   # cross-compile cgo without a C toolchain for the target. So each
   # platform is built, and tested, on a runner of its own kind.
   release:
-    # Branch pushes prove Linux only. Tag pushes and a manual dispatch
-    # build every platform. Upload stays limited to tags, below.
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || matrix.os == 'linux'
+    # Runs on every push. A branch push is what proves the commit before
+    # a tag; upload stays limited to tags, below. The job-level if cannot
+    # see matrix, so a branch push builds every platform too.
     strategy:
       fail-fast: false
       matrix:
