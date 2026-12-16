@@ -300,10 +300,14 @@ func (e *Executor) PlanGates(targets []string) {
 	seen := map[string]bool{}
 	var walk func(e *Executor, t string)
 	walk = func(e *Executor, t string) {
+		var requires []string
 		if name, configs, ok := e.graph.configuredRequest(t); ok {
 			view, err := e.configured(configs)
 			if err != nil {
 				return
+			}
+			if view != e {
+				requires = view.graph.requirementsBefore(name)
 			}
 			e, t = view, name
 		}
@@ -316,7 +320,7 @@ func (e *Executor) PlanGates(targets []string) {
 		if err != nil {
 			return
 		}
-		for _, p := range rule.prereqs {
+		for _, p := range append(requires, rule.prereqs...) {
 			walk(e, p)
 		}
 		for _, p := range rule.orderOnlyPrereqs {

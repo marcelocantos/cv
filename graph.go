@@ -229,6 +229,14 @@ func (g *Graph) ConfigRequires() []string {
 	return requires
 }
 
+// A goal can itself be a setup target. Entering the configuration
+// must not turn that into a dependency on itself.
+func (g *Graph) requirementsBefore(name string) []string {
+	return slices.DeleteFunc(g.ConfigRequires(), func(req string) bool {
+		return req == name || req == g.qualified(name)
+	})
+}
+
 func (g *Graph) applyConfigs() error {
 	// Validate all active configs are defined
 	for _, name := range g.activeConfigs {
@@ -867,7 +875,7 @@ func (g *Graph) canProduce(target string, stack map[string]bool) bool {
 			return false
 		}
 		if view != g {
-			requires = view.ConfigRequires()
+			requires = view.requirementsBefore(name)
 		}
 		g, target = view, name
 	}
@@ -956,7 +964,7 @@ func (g *Graph) printGraph(target string, visited map[string]bool, entering bool
 	}
 	var deps []string
 	if entering {
-		deps = g.ConfigRequires()
+		deps = g.requirementsBefore(target)
 	}
 	deps = append(deps, rule.prereqs...)
 	deps = append(deps, rule.orderOnlyPrereqs...)

@@ -149,23 +149,26 @@ func (e *Executor) configured(configs []string) (*Executor, error) {
 
 // Include the configuration in both cycle checks and the shared result key.
 func (e *Executor) build(target string, path []string) error {
+	var requires []string
 	if name, configs, ok := e.graph.configuredRequest(target); ok {
 		view, err := e.configured(configs)
 		if err != nil {
 			return err
 		}
 		if view != e {
-			for _, req := range view.graph.ConfigRequires() {
-				if err := view.build(req, path); err != nil {
-					return err
-				}
-			}
+			requires = view.graph.requirementsBefore(name)
 		}
 		e, target = view, name
 	}
 	id := e.graph.qualified(target)
 	if slices.Contains(path, id) {
 		return fmt.Errorf("dependency cycle: %s -> %s", strings.Join(path, " -> "), id)
+	}
+	chain := append(slices.Clip(path), id)
+	for _, req := range requires {
+		if err := e.build(req, chain); err != nil {
+			return err
+		}
 	}
 	e.mu.Lock()
 	if res, ok := e.building[id]; ok {
@@ -188,7 +191,6 @@ func (e *Executor) build(target string, path []string) error {
 	}
 	e.mu.Unlock()
 
-	chain := append(slices.Clip(path), id)
 	for _, t := range rule.targets {
 		if t != target {
 			chain = append(chain, e.graph.qualified(t))

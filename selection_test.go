@@ -72,3 +72,10 @@ func TestConfiguredCaptureCannotUseAnAutomaticName(t *testing.T) {
 		t.Fatalf("configured capture: %v", err)
 	}
 }
+
+func TestSetupCanBeRequestedInItsOwnConfiguration(t *testing.T) {
+	err := buildCvfile(t, "config dbg:\n    requires setup\n!setup:\n    true\n{n}.o: setup:dbg\n    touch $target\n{n}.o: missing\n    false\n", "x.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+}
