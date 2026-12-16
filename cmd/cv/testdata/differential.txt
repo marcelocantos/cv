@@ -1,8 +1,30 @@
 # Differences from pinned cv v0.26.0 that this branch intends.
 # One fixture name per line. A difference not listed fails the test.
-fingerprint-input
-jobs-attached
+
+# Expand each assignment once and preserve the configuration of each goal.
+append-shell-once
+config-end
+configured-dry-run
+configured-graph
+configured-prerequisite
+mixed-goals
+
+# Require a readable state record and check a file recipe's outputs.
+missing-output
+null-record
 null-state
+
+# Resolve patterns, preserve quoted words, and bind captures safely.
+capture-braces
 one-source-pattern
+order-only
+quoted-expansion
 quoted-path
 reserved-capture
+
+# A fingerprint replaces the target file, and identifies it to dependents.
+chained-fingerprint
+fingerprint-input
+
+jobs-attached
+warning-count
