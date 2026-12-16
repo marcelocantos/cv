@@ -4,6 +4,8 @@
 package cv
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,6 +92,110 @@ func TestGeneratedPatternPrerequisiteKeepsItsRecipe(t *testing.T) {
 		t.Fatalf("prereqs = %#v, want the generated header merged in", rule.prereqs)
 	}
 	_ = filepath.Separator
+}
+
+func TestUndefinedWarningOncePerRule(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+	var b strings.Builder
+	b.WriteString("{n}.o: {n}.c\n    echo $missing > $target\nall:")
+	for i := 0; i < 60; i++ {
+		name := fmt.Sprintf("f%02d", i)
+		if err := os.WriteFile(name+".c", []byte("c\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		b.WriteString(" " + name + ".o")
+	}
+	b.WriteString("\n    echo done > all\n")
+	f, err := Parse(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func(dry bool) int {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldErr := os.Stderr
+		os.Stderr = w
+		vars := NewVars()
+		state := loadState(t, "")
+		graph, err := BuildGraph(f, vars, state, nil)
+		if err != nil {
+			os.Stderr = oldErr
+			t.Fatal(err)
+		}
+		exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1, DryRun: dry})
+		err = exec.Build("all")
+		w.Close()
+		os.Stderr = oldErr
+		out, _ := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dry {
+			_ = state.Save("")
+		}
+		return strings.Count(string(out), "undefined variable")
+	}
+	if n := count(false); n != 1 {
+		t.Fatalf("build warned %d times, want 1", n)
+	}
+	if n := count(false); n != 1 {
+		t.Fatalf("cached build warned %d times, want 1", n)
+	}
+	if n := count(true); n != 1 {
+		t.Fatalf("dry run warned %d times, want 1", n)
+	}
+}
+
+func TestCaptureBraceAndWhyAgree(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+	if err := os.WriteFile("foo.c", []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cvfile := `
+build/{name}.o: {name}.c
+    printf '%s\n' "$name" "${name}" > "$target"
+`
+	f, err := Parse(strings.NewReader(cvfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1}).Build("build/foo.o"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile("build/foo.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "foo\nfoo\n" {
+		t.Fatalf("recipe saw %q, want both capture forms to be foo", got)
+	}
+	reasons, err := graph.WhyRebuild("build/foo.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reasons) != 0 {
+		t.Fatalf("--why after a successful build: %v", reasons)
+	}
 }
 
 func TestCaptureCannotTakeAnAutomaticName(t *testing.T) {

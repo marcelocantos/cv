@@ -87,25 +87,11 @@ func (g *Graph) WhyRebuild(target string) ([]string, error) {
 	if len(rule.recipe) == 0 {
 		return nil, nil
 	}
-	vars := g.vars.Clone()
-	vars.Set("target", rule.target)
-	if len(rule.prereqs) > 0 {
-		vars.Set("input", rule.prereqs[0])
-	}
-	vars.Set("inputs", strings.Join(rule.prereqs, " "))
-	var lines []string
-	for _, line := range rule.recipe {
-		l := line
-		for len(l) > 0 && (l[0] == '@' || l[0] == '-') {
-			l = l[1:]
-		}
-		lines = append(lines, vars.Expand(l))
-	}
-	recipeText := strings.Join(lines, "\n")
-	fingerprint := rule.fingerprint
-	if fingerprint != "" {
-		fingerprint = vars.Expand(fingerprint)
-	}
+	// The same expansion the executor hashes, so --why cannot disagree
+	// with a build that just succeeded.
+	exec := NewExecutor(g, g.state, g.vars, &ExecutorArgs{Jobs: 1})
+	recipeText := exec.expandRecipe(rule)
+	fingerprint := exec.expandFingerprint(rule)
 	if rule.isTask && !rule.once {
 		return []string{"task: always runs"}, nil
 	}
@@ -735,18 +721,11 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				// Expand captures in recipe
 				var recipe []string
 				for _, line := range pr.recipe {
-					expanded := line
-					for k, v := range captures {
-						expanded = strings.ReplaceAll(expanded, "{"+k+"}", v)
-					}
-					recipe = append(recipe, expanded)
+					recipe = append(recipe, substituteCaptures(line, captures))
 				}
 
 				// Expand captures in fingerprint command
-				fp := pr.fingerprint
-				for k, v := range captures {
-					fp = strings.ReplaceAll(fp, "{"+k+"}", v)
-				}
+				fp := substituteCaptures(pr.fingerprint, captures)
 
 				// Use the first capture value as stem
 				var stem string
@@ -755,16 +734,10 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				}
 
 				// Expand captures in scan command too.
-				scanCmd := pr.scan
-				for k, v := range captures {
-					scanCmd = strings.ReplaceAll(scanCmd, "{"+k+"}", v)
-				}
+				scanCmd := substituteCaptures(pr.scan, captures)
 
 				// Expand captures in writes spec.
-				writes := pr.writes
-				for k, v := range captures {
-					writes = strings.ReplaceAll(writes, "{"+k+"}", v)
-				}
+				writes := substituteCaptures(pr.writes, captures)
 
 				merged.recipe = recipe
 				merged.keep = pr.keep
@@ -781,10 +754,8 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				merged.until = pr.until
 				merged.gateTimeout = pr.gateTimeout
 				merged.floor = pr.floor
-				for k, v := range captures {
-					merged.gate = strings.ReplaceAll(merged.gate, "{"+k+"}", v)
-					merged.until = strings.ReplaceAll(merged.until, "{"+k+"}", v)
-				}
+				merged.gate = substituteCaptures(pr.gate, captures)
+				merged.until = substituteCaptures(pr.until, captures)
 				merged.stem = stem
 				merged.captures = copyCaptures(captures)
 				merged.key = pr.key
@@ -911,6 +882,33 @@ func (g *Graph) hasExplicitRule(target string) bool {
 		}
 	}
 	return false
+}
+
+// substituteCaptures replaces {name} with the capture. ${name} is left
+// alone so it expands as the variable, the same as $name.
+func substituteCaptures(s string, captures map[string]string) string {
+	for k, v := range captures {
+		needle := "{" + k + "}"
+		var b strings.Builder
+		rest := s
+		for {
+			i := strings.Index(rest, needle)
+			if i < 0 {
+				b.WriteString(rest)
+				break
+			}
+			if i > 0 && rest[i-1] == '$' {
+				b.WriteString(rest[:i+len(needle)])
+				rest = rest[i+len(needle):]
+				continue
+			}
+			b.WriteString(rest[:i])
+			b.WriteString(v)
+			rest = rest[i+len(needle):]
+		}
+		s = b.String()
+	}
+	return s
 }
 
 func copyCaptures(in map[string]string) map[string]string {
