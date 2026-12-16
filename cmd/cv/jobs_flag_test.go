@@ -106,7 +106,7 @@ func TestAttachedJobsFlagRunsThatManyRecipes(t *testing.T) {
 	b.WriteString("\n    echo done > all\n\n")
 	for i := 1; i <= 4; i++ {
 		name := "t" + strconv.Itoa(i)
-		b.WriteString(name + ":\n")
+		b.WriteString("!" + name + ":\n")
 		b.WriteString("    while ! mkdir lock 2>/dev/null; do :; done\n")
 		b.WriteString("    n=$$(cat n 2>/dev/null || echo 0); n=$$((n+1)); echo \"$$n\" > n\n")
 		b.WriteString("    m=$$(cat m 2>/dev/null || echo 0); if [ \"$$n\" -gt \"$$m\" ]; then echo \"$$n\" > m; fi\n")

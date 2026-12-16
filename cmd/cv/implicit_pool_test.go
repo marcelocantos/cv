@@ -219,7 +219,7 @@ func TestCvfileJobsAreUnchanged(t *testing.T) {
 	m.pools("default: 1\n")
 	m.admission(implicitOn)
 	m.holder(nil, nil, "held")
-	dir := m.project("all:\n    touch SHARED/cvfile-ran\n")
+	dir := m.project("!all:\n    touch SHARED/cvfile-ran\n")
 	id := m.detach(dir, "all")
 	waitFor(t, "a cvfile job to run while default is full", func() bool { return m.exists("cvfile-ran") })
 	if code, _ := m.wait(dir, id); code != 0 {
