@@ -190,6 +190,18 @@ func (g *Graph) qualified(name string) string {
 	return name + ":" + strings.Join(g.activeConfigs, "+")
 }
 
+// SplitConfigs returns the distinct configurations of a + separated
+// suffix in application order. Each override applies once per goal.
+func SplitConfigs(spec string) []string {
+	var configs []string
+	for c := range strings.SplitSeq(spec, "+") {
+		if c = strings.TrimSpace(c); c != "" && !slices.Contains(configs, c) {
+			configs = append(configs, c)
+		}
+	}
+	return configs
+}
+
 // configuredRequest reports whether target is written as name:config,
 // with every config one this file defines. An unrecognised suffix stays literal.
 func (g *Graph) configuredRequest(target string) (string, []string, bool) {
@@ -197,13 +209,11 @@ func (g *Graph) configuredRequest(target string) (string, []string, bool) {
 	if !ok || name == "" || spec == "" {
 		return "", nil, false
 	}
-	var configs []string
-	for _, c := range strings.Split(spec, "+") {
-		c = strings.TrimSpace(c)
+	configs := SplitConfigs(spec)
+	for _, c := range configs {
 		if _, defined := g.configs[c]; !defined {
 			return "", nil, false
 		}
-		configs = append(configs, c)
 	}
 	return name, configs, len(configs) > 0
 }
@@ -952,8 +962,8 @@ func (g *Graph) printGraph(target string, visited map[string]bool, entering bool
 	deps = append(deps, rule.orderOnlyPrereqs...)
 	for _, p := range deps {
 		child := g.qualified(p)
-		if _, _, ok := g.configuredRequest(p); ok {
-			child = p
+		if name, configs, ok := g.configuredRequest(p); ok {
+			child = name + ":" + strings.Join(configs, "+")
 		}
 		fmt.Printf("  %q -> %q;\n", id, child)
 		if err := g.printGraph(p, visited, false); err != nil {

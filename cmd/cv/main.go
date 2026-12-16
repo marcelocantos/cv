@@ -983,20 +983,13 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 	// Mixed goals keep their individual suffixes, like prerequisites do.
 	for i, arg := range goals {
 		name, spec, _ := strings.Cut(arg, ":")
-		if i > 0 {
-			_, first, _ := strings.Cut(goals[0], ":")
-			if spec != first {
-				buildTargets = goals
-				activeConfigs = nil
-				break
-			}
-		} else if spec != "" {
-			for _, c := range strings.Split(spec, "+") {
-				if c = strings.TrimSpace(c); c != "" && !slices.Contains(activeConfigs, c) {
-					activeConfigs = append(activeConfigs, c)
-				}
-			}
+		configs := cv.SplitConfigs(spec)
+		if i > 0 && !slices.Equal(activeConfigs, configs) {
+			buildTargets = goals
+			activeConfigs = nil
+			break
 		}
+		activeConfigs = configs
 		buildTargets = append(buildTargets, name)
 	}
 
@@ -1039,7 +1032,7 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		for _, t := range buildTargets {
 			db := state
 			if name, spec, ok := strings.Cut(t, ":"); ok {
-				db, err = cv.ReadState(strings.ReplaceAll(spec, "+", "-"))
+				db, err = cv.ReadState(strings.Join(cv.SplitConfigs(spec), "-"))
 				if err != nil {
 					return err
 				}

@@ -158,3 +158,13 @@ func TestConfiguredOrderOnlyPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatedConfigNamesShareOneState(t *testing.T) {
+	dir := project(t, "config dbg:\n    flags += -g\n!all: deploy:dbg deploy:dbg+dbg\n!deploy [once]:\n    echo $flags >> log.txt\n")
+	if out, err := runCV(dir, "all").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "log.txt")); err != nil || string(b) != "-g\n" {
+		t.Fatalf("deployments %q: %v", b, err)
+	}
+}
