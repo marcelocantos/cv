@@ -591,34 +591,42 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 		}
 	}
 
-	// Try pattern rules — collect ALL matches and merge.
-	// When at least one matching rule's prerequisites exist (or an
-	// explicit rule builds them), only those rules apply. That is how
-	// `{name}.o` from a .cc and from a .cpp are not both recipes for
-	// every object (🎯T48). When none of them can be supplied, every
-	// match stays a candidate, so a pattern whose source is not there
-	// yet is still the rule for that target.
-	supplied := false
-	for _, pr := range g.patterns {
-		for _, tp := range pr.targetPatterns {
-			captures, ok := tp.Match(target)
-			if !ok {
-				continue
-			}
-			var prereqs []string
-			for _, pp := range pr.prereqPatterns {
-				prereqs = append(prereqs, pp.Expand(captures))
-			}
-			if len(prereqs) > 0 && g.prereqsSupplied(prereqs) {
-				supplied = true
-			}
-			break
+	// A recipe pattern applies when each prerequisite exists or some
+	// rule, explicit or pattern, can build it. A pattern with no recipe
+	// is only extra prerequisites: it is always merged and never
+	// suppresses a producer. Two viable recipes is an error, and so is
+	// more than one recipe when none of them can be supplied.
+	hits := g.patternMatches(target)
+	stack := map[string]bool{target: true}
+	var viable, producers []int
+	for _, h := range hits {
+		if len(g.patterns[h.index].recipe) == 0 {
+			continue
 		}
+		producers = append(producers, h.index)
+		if prereqsProducible(g, h.prereqs, stack) {
+			viable = append(viable, h.index)
+		}
+	}
+	chosen := map[int]bool{}
+	switch {
+	case len(viable) > 1:
+		return nil, fmt.Errorf("ambiguous pattern rules for %q: multiple rules have recipes", target)
+	case len(viable) == 1:
+		chosen[viable[0]] = true
+	case len(producers) > 1:
+		return nil, fmt.Errorf("ambiguous pattern rules for %q: multiple rules have recipes", target)
+	case len(producers) == 1:
+		chosen[producers[0]] = true
 	}
 
 	var merged *resolvedRule
 	recipeCount := 0
-	for _, pr := range g.patterns {
+	for i := range g.patterns {
+		pr := g.patterns[i]
+		if len(pr.recipe) > 0 && !chosen[i] {
+			continue
+		}
 		for _, tp := range pr.targetPatterns {
 			captures, ok := tp.Match(target)
 			if !ok {
@@ -635,10 +643,6 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 			var orderOnly []string
 			for _, pp := range pr.orderOnlyPrereqPatterns {
 				orderOnly = append(orderOnly, pp.Expand(captures))
-			}
-
-			if supplied && !g.prereqsSupplied(prereqs) {
-				continue
 			}
 
 			if merged == nil {
@@ -720,6 +724,7 @@ func (g *Graph) Resolve(target string) (*resolvedRule, error) {
 				}
 				merged.stem = stem
 				merged.captures = copyCaptures(captures)
+				merged.key = pr.key
 			}
 
 			break // matched this pattern rule, move to next
@@ -761,20 +766,77 @@ func (g *Graph) HasRuleFor(path string) bool {
 	return false
 }
 
-// prereqsSupplied reports whether every prerequisite exists or an explicit
-// rule builds it. No prerequisites means the rule always applies, which is
-// how a pattern with only an order-only prerequisite adds that edge.
-func (g *Graph) prereqsSupplied(prereqs []string) bool {
-	if len(prereqs) == 0 {
-		return true
-	}
-	for _, p := range prereqs {
-		if fileExists(p) || g.hasExplicitRule(p) {
-			continue
+// patternMatch is one pattern rule whose target pattern matches a path.
+type patternMatch struct {
+	index     int
+	captures  map[string]string
+	prereqs   []string
+	orderOnly []string
+}
+
+func (g *Graph) patternMatches(target string) []patternMatch {
+	var hits []patternMatch
+	for i := range g.patterns {
+		pr := &g.patterns[i]
+		for _, tp := range pr.targetPatterns {
+			captures, ok := tp.Match(target)
+			if !ok {
+				continue
+			}
+			var prereqs []string
+			for _, pp := range pr.prereqPatterns {
+				prereqs = append(prereqs, pp.Expand(captures))
+			}
+			var orderOnly []string
+			for _, pp := range pr.orderOnlyPrereqPatterns {
+				orderOnly = append(orderOnly, pp.Expand(captures))
+			}
+			hits = append(hits, patternMatch{i, captures, prereqs, orderOnly})
+			break
 		}
+	}
+	return hits
+}
+
+// canProduce reports whether target exists or some rule can build it.
+// stack is the chain of targets already being asked, so a cycle is not
+// a way to produce a file.
+func (g *Graph) canProduce(target string, stack map[string]bool) bool {
+	if stack[target] {
 		return false
 	}
+	if fileExists(target) || g.hasExplicitRule(target) {
+		return true
+	}
+	stack[target] = true
+	defer delete(stack, target)
+	for _, h := range g.patternMatches(target) {
+		if len(g.patterns[h.index].recipe) == 0 {
+			continue
+		}
+		if prereqsProducible(g, h.prereqs, stack) {
+			return true
+		}
+	}
+	return false
+}
+
+func prereqsProducible(g *Graph, prereqs []string, stack map[string]bool) bool {
+	for _, p := range prereqs {
+		if !g.canProduce(p, stack) {
+			return false
+		}
+	}
 	return true
+}
+
+func (g *Graph) hasRecipePattern(target string) bool {
+	for _, h := range g.patternMatches(target) {
+		if len(g.patterns[h.index].recipe) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Graph) hasExplicitRule(target string) bool {

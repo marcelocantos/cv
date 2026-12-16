@@ -185,6 +185,12 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 	// gate, and a [once] task with no recipe (an alias) is recorded, so
 	// that its dependents see the same run stamp until its inputs change.
 	if len(rule.recipe) == 0 && rule.gate == "" && !rule.once {
+		// A requested target that matches a recipe and is left unbuilt
+		// is a failed build, not a success (a selection fault used to
+		// drop the only recipe and exit 0).
+		if e.graph != nil && !fileExists(target) && e.graph.hasRecipePattern(target) {
+			return fmt.Errorf("%q matches a rule with a recipe but was not built", target)
+		}
 		return nil
 	}
 
