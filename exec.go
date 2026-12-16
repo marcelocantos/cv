@@ -41,8 +41,9 @@ type Executor struct {
 	poolSizes   map[string]int // machine-wide pool sizes, read on first use
 	ledger      *Ledger        // the machine's ledger, opened on first use
 	poolErr     error
-	capSource   CapacitySource // live capacity signal (default loadmon)
-	capWarnOnce sync.Once      // warns at most once if loadmon is unavailable
+	capSource   CapacitySource  // live capacity signal (default loadmon)
+	capWarnOnce sync.Once       // warns at most once if loadmon is unavailable
+	warned      map[string]bool // undefined recipe variables already reported this run
 
 	checkpointMu      sync.Mutex
 	lastCheckpoint    time.Time // when the build database was last saved mid-run
@@ -107,6 +108,7 @@ func NewExecutor(graph *Graph, state *BuildState, vars *Vars, args *ExecutorArgs
 		building:     make(map[string]*buildResult),
 		sem:          sem,
 		cache:        NewHashCache(),
+		warned:       make(map[string]bool),
 	}
 }
 
@@ -1159,16 +1161,23 @@ func (e *Executor) recipeLines(rule *resolvedRule) []recipeLine {
 	}
 	vars.Set("changed", strings.Join(changed, " "))
 
-	// A name that was never set used to vanish. Report it once per recipe
-	// and still expand it empty, so a cvfile that relied on that keeps
-	// building. A variable set to "" is defined and stays quiet.
-	seen := map[string]bool{}
+	// A name that was never set used to vanish. Report it once per rule
+	// per run, including a cached build and a dry run, and still expand
+	// it empty. A variable set to "" is defined and stays quiet.
 	vars.undefined = func(name string) {
-		if seen[name] {
+		id := rule.key
+		if id == "" {
+			id = strings.Join(rule.targets, " ")
+		}
+		token := id + "\x00" + name
+		e.mu.Lock()
+		if e.warned[token] {
+			e.mu.Unlock()
 			return
 		}
-		seen[name] = true
-		fmt.Fprintf(os.Stderr, "cv: warning: recipe for %q uses undefined variable $%s\n", rule.target, name)
+		e.warned[token] = true
+		e.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "cv: warning: recipe for %q uses undefined variable $%s\n", id, name)
 	}
 
 	var lines []recipeLine
