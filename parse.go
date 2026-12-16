@@ -169,7 +169,7 @@ func (p *parser) parseStatement(trimmed string, inBlock bool) (Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("line %d: %w", lineNum, err)
 	}
-	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, ok := parseRuleHeader(header); ok {
+	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, targetQ, prereqQ, orderQ, ok := parseRuleHeader(header); ok {
 		// Every annotation cv knows has been taken out of the targets by
 		// now; a bracket left over is one it does not, and would
 		// otherwise become a target of that name (🎯T2.7).
@@ -192,6 +192,9 @@ func (p *parser) parseStatement(trimmed string, inBlock bool) (Node, error) {
 			Targets:          targets,
 			Prereqs:          prereqs,
 			OrderOnlyPrereqs: orderOnly,
+			TargetQuoted:     targetQ,
+			PrereqQuoted:     prereqQ,
+			OrderQuoted:      orderQ,
 			Recipe:           recipe,
 			IsTask:           isTask,
 			Keep:             keep,
@@ -465,7 +468,7 @@ func parseAppend(line string) (string, string, bool) {
 // the error that names one it does not.
 const knownAnnotations = "[fingerprint:], [deps:], [scan:], [scan-format:], [writes:], [reads:], [pool:], [needs:], [preempt:], [keep], [once], [gate:], [until:] and [gate-timeout:]"
 
-func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt string, targets, prereqs, orderOnlyPrereqs []string, ok bool) {
+func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt string, targets, prereqs, orderOnlyPrereqs []string, targetQuoted, prereqQuoted, orderQuoted []bool, ok bool) {
 	if strings.HasPrefix(line, "!") {
 		isTask = true
 		line = line[1:]
@@ -489,14 +492,14 @@ func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFor
 	}
 found:
 	if colonIdx < 0 {
-		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, nil, nil, nil, false
 	}
 
 	targetStr := strings.TrimSpace(line[:colonIdx])
 	prereqStr := strings.TrimSpace(line[colonIdx+1:])
 
 	if targetStr == "" {
-		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, nil, nil, nil, false
 	}
 
 	// Extract [fingerprint: ...] annotation
@@ -598,15 +601,15 @@ found:
 		targetStr = strings.TrimSpace(targetStr[:idx] + targetStr[idx+len("[once]"):])
 	}
 
-	targets = splitRuleWords(targetStr)
+	targets, targetQuoted = scannedTexts(scanWords(targetStr))
 
-	// A top-level | separates order-only prerequisites. A | inside quotes
-	// or a $[function] is part of that word.
+	// A top-level | separates order-only prerequisites. A | inside double
+	// quotes or a $[function] is part of that word. An apostrophe is not a quote.
 	normalStr, orderOnlyStr := cutOrderOnly(prereqStr)
-	prereqs = splitRuleWords(normalStr)
-	orderOnlyPrereqs = splitRuleWords(orderOnlyStr)
+	prereqs, prereqQuoted = scannedTexts(scanWords(normalStr))
+	orderOnlyPrereqs, orderQuoted = scannedTexts(scanWords(orderOnlyStr))
 
-	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnlyPrereqs, true
+	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnlyPrereqs, targetQuoted, prereqQuoted, orderQuoted, true
 }
 
 func parseInclude(line string, lineNum int) (Node, error) {
@@ -827,40 +830,42 @@ func reservedCapture(pattern, rule string) error {
 	return nil
 }
 
-// splitRuleWords splits a target or prerequisite list on whitespace.
-// A quoted string is one path, spaces included, and a $[function call]
-// is one word even when its arguments contain spaces. Quotes are syntax,
-// not part of the word. The same rules apply after a variable expands to
-// a list, so one splitter covers the rule header and the expanded list.
-func splitRuleWords(s string) []string {
-	var words []string
+// scannedWord is one word of a rule header. quoted is decided here, before
+// any variable expands: a double-quoted word stays one word afterwards.
+// An apostrophe is a character, as it was in v0.26.0.
+type scannedWord struct {
+	text   string
+	quoted bool
+}
+
+func scanWords(s string) []scannedWord {
+	var words []scannedWord
 	var b strings.Builder
-	var quote byte
+	quoted := false
+	inQuote := false
 	depth := 0
 	flush := func() {
-		if b.Len() == 0 {
+		if b.Len() == 0 && !quoted {
 			return
 		}
-		words = append(words, b.String())
+		words = append(words, scannedWord{b.String(), quoted})
 		b.Reset()
+		quoted = false
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case quote != 0:
-			if c == quote {
-				quote = 0
-				if depth > 0 {
-					b.WriteByte(c)
-				}
+		case inQuote:
+			if c == '"' {
+				inQuote = false
 			} else {
 				b.WriteByte(c)
 			}
 		case depth > 0:
 			b.WriteByte(c)
 			switch c {
-			case '"', '\'':
-				quote = c
+			case '"':
+				inQuote = true
 			case '$':
 				if i+1 < len(s) && s[i+1] == '[' {
 					depth++
@@ -870,8 +875,9 @@ func splitRuleWords(s string) []string {
 			case ']':
 				depth--
 			}
-		case c == '"' || c == '\'':
-			quote = c
+		case c == '"':
+			inQuote = true
+			quoted = true
 		case c == '$' && i+1 < len(s) && s[i+1] == '[':
 			depth++
 			b.WriteByte('$')
@@ -887,6 +893,25 @@ func splitRuleWords(s string) []string {
 	return words
 }
 
+func scannedTexts(ws []scannedWord) (texts []string, quoted []bool) {
+	for _, w := range ws {
+		texts = append(texts, w.text)
+		quoted = append(quoted, w.quoted)
+	}
+	return texts, quoted
+}
+
+func quotedAt(flags []bool, i int) bool {
+	return i < len(flags) && flags[i]
+}
+
+// splitRuleWords splits a list on whitespace. A double-quoted string is one
+// path, and a $[function call] is one word. An apostrophe does not quote.
+func splitRuleWords(s string) []string {
+	texts, _ := scannedTexts(scanWords(s))
+	return texts
+}
+
 // cutOrderOnly splits prerequisites from order-only prerequisites at a
 // top-level |. A bar inside quotes or a $[function] stays in the word.
 func cutOrderOnly(s string) (normal, orderOnly string) {
@@ -899,7 +924,7 @@ func cutOrderOnly(s string) (normal, orderOnly string) {
 			if c == quote {
 				quote = 0
 			}
-		case c == '"' || c == '\'':
+		case c == '"':
 			quote = c
 		case c == '$' && i+1 < len(s) && s[i+1] == '[':
 			depth++
@@ -913,18 +938,18 @@ func cutOrderOnly(s string) (normal, orderOnly string) {
 	return s, ""
 }
 
-// expandRuleWord expands one target or prerequisite. A word with no
-// variable reference is one path, spaces included. A variable or function
-// expands to a word list, split by splitRuleWords.
-func expandRuleWord(v *Vars, token string) []string {
+// expandRuleWord expands one target or prerequisite. A word that was
+// quoted in the cvfile stays one word. An unquoted word that expands is
+// split on whitespace the way v0.26.0 did, apostrophes included.
+func expandRuleWord(v *Vars, token string, quoted bool) []string {
 	expanded := v.Expand(token)
-	if !strings.Contains(token, "$") {
-		if expanded == "" {
-			return nil
-		}
+	if expanded == "" {
+		return nil
+	}
+	if quoted || !strings.Contains(token, "$") {
 		return []string{expanded}
 	}
-	return splitRuleWords(expanded)
+	return strings.Fields(expanded)
 }
 
 // unquote strips one pair of matching surrounding quotes.

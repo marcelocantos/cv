@@ -323,6 +323,32 @@ func fencedBlockContaining(t *testing.T, path, needle string) string {
 	}
 }
 
+func TestQuotedExpansionStaysOneWord(t *testing.T) {
+	cvfile := `
+dir = a path
+app: "$dir/one" O'Brien foo.c
+    echo $inputs
+`
+	f, err := Parse(strings.NewReader(cvfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := NewVars()
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, vars, state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule, err := graph.Resolve("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a path/one", "O'Brien", "foo.c"}
+	if strings.Join(rule.prereqs, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("prereqs = %#v, want %#v", rule.prereqs, want)
+	}
+}
+
 func containsStr(ss []string, want string) bool {
 	for _, s := range ss {
 		if s == want {

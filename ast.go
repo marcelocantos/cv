@@ -35,23 +35,28 @@ type Rule struct {
 	Targets          []string
 	Prereqs          []string
 	OrderOnlyPrereqs []string // after |
-	Recipe           []string
-	IsTask           bool   // ! prefix
-	Keep             bool   // [keep] annotation
-	Once             bool   // [once] annotation — a task that is done once per input state
-	Pool             string // [pool: <name>] annotation — machine-wide concurrency limit
-	Needs            string // [needs: <spec>] annotation — required free machine capacity (e.g. mem=8G cpu=4)
-	Preempt          string // [preempt: kill | pause | never] annotation — default "never"
-	Fingerprint      string // [fingerprint: command] for non-file artifacts
-	DepsFormat       string // [deps: <format>] — gcc, makefile, etc.
-	Scan             string // [scan: <command>] — cheap pre-pass producing schedulable soft edges
-	ScanFormat       string // [scan-format: <format>] — defaults to "gcc"
-	Writes           string // [writes: <spec>] — e.g. "manifest path/to/manifest" or "trace"
-	Reads            string // [reads: <glob>...] — declared read envelope (whitespace-separated globs)
-	Gate             string // [gate: "<prompt>"] — the owner answers before the recipe runs
-	Until            string // [until: <check>] — passes the gate when the check succeeds
-	GateTimeout      string // [gate-timeout: <duration>] — an unanswered gate stops after this
-	Line             int
+	// Parallel to the path lists. A word quoted in the cvfile stays one
+	// word after it expands. An unquoted word is split as in v0.26.0.
+	TargetQuoted []bool
+	PrereqQuoted []bool
+	OrderQuoted  []bool
+	Recipe       []string
+	IsTask       bool   // ! prefix
+	Keep         bool   // [keep] annotation
+	Once         bool   // [once] annotation — a task that is done once per input state
+	Pool         string // [pool: <name>] annotation — machine-wide concurrency limit
+	Needs        string // [needs: <spec>] annotation — required free machine capacity (e.g. mem=8G cpu=4)
+	Preempt      string // [preempt: kill | pause | never] annotation — default "never"
+	Fingerprint  string // [fingerprint: command] for non-file artifacts
+	DepsFormat   string // [deps: <format>] — gcc, makefile, etc.
+	Scan         string // [scan: <command>] — cheap pre-pass producing schedulable soft edges
+	ScanFormat   string // [scan-format: <format>] — defaults to "gcc"
+	Writes       string // [writes: <spec>] — e.g. "manifest path/to/manifest" or "trace"
+	Reads        string // [reads: <glob>...] — declared read envelope (whitespace-separated globs)
+	Gate         string // [gate: "<prompt>"] — the owner answers before the recipe runs
+	Until        string // [until: <check>] — passes the gate when the check succeeds
+	GateTimeout  string // [gate-timeout: <duration>] — an unanswered gate stops after this
+	Line         int
 }
 
 // Include represents an include directive.

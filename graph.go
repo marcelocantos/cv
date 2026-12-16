@@ -353,21 +353,21 @@ func (g *Graph) addRule(r Rule) error {
 	// A variable can hold several outputs ("outputs = one/a two/b"), so a
 	// target expands to whitespace-separated paths, as a prerequisite does.
 	var expandedTargets []string
-	for _, t := range r.Targets {
-		expandedTargets = append(expandedTargets, expandRuleWord(g.vars, t)...)
+	for i, t := range r.Targets {
+		expandedTargets = append(expandedTargets, expandRuleWord(g.vars, t, quotedAt(r.TargetQuoted, i))...)
 	}
 	if len(expandedTargets) == 0 {
 		return fmt.Errorf("line %d: the rule's targets %q expand to nothing", r.Line, strings.Join(r.Targets, " "))
 	}
 
 	var expandedPrereqs []string
-	for _, p := range r.Prereqs {
-		expandedPrereqs = append(expandedPrereqs, expandRuleWord(g.vars, p)...)
+	for i, p := range r.Prereqs {
+		expandedPrereqs = append(expandedPrereqs, expandRuleWord(g.vars, p, quotedAt(r.PrereqQuoted, i))...)
 	}
 
 	var expandedOrderOnly []string
-	for _, p := range r.OrderOnlyPrereqs {
-		expandedOrderOnly = append(expandedOrderOnly, expandRuleWord(g.vars, p)...)
+	for i, p := range r.OrderOnlyPrereqs {
+		expandedOrderOnly = append(expandedOrderOnly, expandRuleWord(g.vars, p, quotedAt(r.OrderQuoted, i))...)
 	}
 
 	// Rebase paths under scope prefix
