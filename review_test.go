@@ -323,6 +323,69 @@ func fencedBlockContaining(t *testing.T, path, needle string) string {
 	}
 }
 
+func TestStateFileMustHaveTheShapeCvWrites(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+	f, err := Parse(strings.NewReader("!deploy [once]:\n    echo ran >> runs\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &BuildState{Targets: make(map[string]*TargetState)}
+	graph, err := BuildGraph(f, NewVars(), state, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := NewExecutor(graph, state, NewVars(), &ExecutorArgs{Jobs: 1}).Build("deploy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(""); err != nil {
+		t.Fatal(err)
+	}
+	// What cv itself writes for an empty database is accepted.
+	probe := &BuildState{Targets: map[string]*TargetState{}}
+	if err := probe.Save("probe"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(StateFile("probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".cv/state.json", raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadState(""); err != nil {
+		t.Fatalf("empty state cv writes was refused: %v", err)
+	}
+
+	for _, bad := range []string{"null", "{}", `{"targets":null}`} {
+		if err := os.WriteFile(".cv/state.json", []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadState(""); err == nil {
+			t.Errorf("%s was accepted as a build database", bad)
+		}
+		got, err := os.ReadFile(".cv/state.json")
+		if err != nil || string(got) != bad {
+			t.Errorf("%s was rewritten or deleted: %q %v", bad, got, err)
+		}
+	}
+	// A completed deployment must not run again because the file was replaced with null.
+	if err := os.WriteFile(".cv/state.json", []byte("null"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadState(""); err == nil {
+		t.Fatal("null state was accepted")
+	}
+	runs, _ := os.ReadFile("runs")
+	if string(runs) != "ran\n" {
+		t.Fatalf("deploy ran again: %q", runs)
+	}
+}
+
 func TestPrerequisiteFingerprintIsItsIdentity(t *testing.T) {
 	dir := t.TempDir()
 	old, _ := os.Getwd()

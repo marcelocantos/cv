@@ -87,13 +87,35 @@ func LoadState(configSuffix string) (*BuildState, error) {
 		}
 		return nil, fmt.Errorf("reading state file %s: %w", path, err)
 	}
+	if err := validStateShape(data); err != nil {
+		return nil, fmt.Errorf("corrupt state file %s: %w", path, err)
+	}
 	if err := json.Unmarshal(data, s); err != nil {
 		return nil, fmt.Errorf("corrupt state file %s: %w", path, err)
 	}
 	if s.Targets == nil {
-		s.Targets = make(map[string]*TargetState)
+		return nil, fmt.Errorf("corrupt state file %s: targets must be an object", path)
 	}
 	return s, nil
+}
+
+// validStateShape accepts only the JSON cv writes: an object whose
+// targets field is an object. null, {}, and {"targets":null} are not
+// an empty database; a missing file is the empty database.
+func validStateShape(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		if err == nil {
+			err = fmt.Errorf("not an object")
+		}
+		return err
+	}
+	targets, ok := raw["targets"]
+	body := bytes.TrimSpace(targets)
+	if !ok || len(body) == 0 || body[0] != '{' {
+		return fmt.Errorf("targets must be an object")
+	}
+	return nil
 }
 
 // Save writes the build database. It is safe to call while recipes are
