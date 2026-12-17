@@ -4,12 +4,38 @@
 package cv
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// These builds write recipe banners as well as warnings. A pipe read only
+// after Build returns can fill up and block the build itself.
+func captureBuildStderr(t *testing.T, build func() error) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stderr")
+	w, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	defer func() {
+		os.Stderr = old
+		if err := w.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := build(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
 
 // 🎯T46: an undefined recipe variable is reported, a path with a space is
 // one path, and a function call with spaces is one prerequisite.
@@ -40,22 +66,8 @@ empty =
 		t.Fatal(err)
 	}
 
-	var warn bytes.Buffer
-	oldErr := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stderr = w
 	exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1})
-	buildErr := exec.Build("show")
-	w.Close()
-	os.Stderr = oldErr
-	_, _ = warn.ReadFrom(r)
-	r.Close()
-	if buildErr != nil {
-		t.Fatal(buildErr)
-	}
+	msg := captureBuildStderr(t, func() error { return exec.Build("show") })
 
 	got, err := os.ReadFile(filepath.Join(dir, "dollars"))
 	if err != nil {
@@ -66,7 +78,6 @@ empty =
 	if string(got) != "$\n\n\n" {
 		t.Fatalf("recipe output = %q, want %q", got, "$\n\n\n")
 	}
-	msg := warn.String()
 	if !strings.Contains(msg, "missing") || !strings.Contains(strings.ToLower(msg), "undefined") {
 		t.Fatalf("stderr = %q, want a warning that $missing is undefined", msg)
 	}

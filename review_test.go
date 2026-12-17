@@ -5,7 +5,6 @@ package cv
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -239,7 +238,8 @@ func TestUndefinedWarningOncePerRule(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chdir(old) })
 	var b strings.Builder
-	b.WriteString("{n}.o: {n}.c\n    echo $missing > $target\nall:")
+	// Exercise capture beyond the 16 KiB pipe that blocked gate 5397.
+	fmt.Fprintf(&b, "{n}.o: {n}.c\n    echo $missing > $target\n    echo %s >&2\nall:", strings.Repeat("x", 1024))
 	for i := 0; i < 60; i++ {
 		name := fmt.Sprintf("f%02d", i)
 		if err := os.WriteFile(name+".c", []byte("c\n"), 0o644); err != nil {
@@ -254,32 +254,20 @@ func TestUndefinedWarningOncePerRule(t *testing.T) {
 	}
 	count := func(dry bool) int {
 		t.Helper()
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		oldErr := os.Stderr
-		os.Stderr = w
 		vars := NewVars()
 		state := loadState(t, "")
-		graph, err := BuildGraph(f, vars, state, nil)
-		if err != nil {
-			os.Stderr = oldErr
-			t.Fatal(err)
-		}
-		exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1, DryRun: dry})
-		err = exec.Build("all")
-		w.Close()
-		os.Stderr = oldErr
-		out, _ := io.ReadAll(r)
-		r.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+		out := captureBuildStderr(t, func() error {
+			graph, err := BuildGraph(f, vars, state, nil)
+			if err != nil {
+				return err
+			}
+			exec := NewExecutor(graph, state, vars, &ExecutorArgs{Jobs: 1, DryRun: dry})
+			return exec.Build("all")
+		})
 		if !dry {
 			_ = state.Save("")
 		}
-		return strings.Count(string(out), "undefined variable")
+		return strings.Count(out, "undefined variable")
 	}
 	if n := count(false); n != 1 {
 		t.Fatalf("build warned %d times, want 1", n)
