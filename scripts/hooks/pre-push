@@ -13,6 +13,8 @@ zero=0000000000000000000000000000000000000000
 shas=""
 tag_commits=""
 while read -r _ local_sha remote_ref _; do
+    # WIP backups under refs/backup/ are not releases; no gate attestation needed.
+    case "$remote_ref" in refs/backup/*) continue ;; esac
     [ "$local_sha" = "$zero" ] && continue # a delete pushes no tree
     shas="$shas $local_sha"
     case "$remote_ref" in
