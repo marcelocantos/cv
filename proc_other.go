@@ -7,11 +7,15 @@ package cv
 
 import (
 	"errors"
+	"os"
 	"syscall"
 	"time"
 )
 
 var errJobsUnsupported = errors.New("detached jobs are not supported on this platform")
+
+func joinNoticeWaiters(*os.File) error        { return errJobsUnsupported }
+func lastNoticeWaiter(*os.File) (bool, error) { return false, errJobsUnsupported }
 
 func detachedProcAttr() *syscall.SysProcAttr { return nil }
 func recipeProcAttr() *syscall.SysProcAttr   { return nil }

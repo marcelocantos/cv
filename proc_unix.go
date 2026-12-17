@@ -7,9 +7,30 @@ package cv
 
 import (
 	"errors"
+	"os"
 	"syscall"
 	"time"
 )
+
+// Waiters share the lock on the job directory. Upgrade without blocking
+// to find out whether this is the last waiter. Both operations run inside
+// a ledger write transaction, so concurrent departures are serialized.
+func joinNoticeWaiters(dir *os.File) error {
+	return syscall.Flock(int(dir.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+}
+
+func lastNoticeWaiter(dir *os.File) (bool, error) {
+	fd := int(dir.Fd())
+	err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	// Drop either lock before the transaction lets the next waiter in.
+	if unlockErr := syscall.Flock(fd, syscall.LOCK_UN); unlockErr != nil {
+		return false, unlockErr
+	}
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return false, nil
+	}
+	return err == nil, err
+}
 
 // detachedProcAttr puts a detached job in a new session: no controlling
 // terminal, and a process group of its own that the caller's signals do

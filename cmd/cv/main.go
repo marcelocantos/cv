@@ -86,9 +86,8 @@ func realMain() int {
 	)
 	flag.BoolVar(detach, "d", false, "shorthand for -detach")
 	var wait waitFlag
-	flag.Var(&wait, "wait", "cv -wait ID waits for detached job ID and exits with its exit status. "+
-		"With -d, start the job, print its id, wait for it, and exit with its status; "+
-		"the job notifies only if this cv stops waiting before it ends")
+	flag.Var(&wait, "wait", "cv -wait ID waits for a detached job and exits with its status. "+
+		"With -d, start the job and print its id first. Reporting the result collects this T3 thread's pending completion notice")
 	var meta cv.JobMeta
 	flag.Var(&meta, "meta", "with -d, attach `KEY=VALUE` metadata to the job (repeatable; e.g. target=T12, pr=123); with -status, list only jobs that carry it")
 
@@ -386,6 +385,12 @@ func realMain() int {
 			// A cvd older than this cv drops fields it does not know.
 			fmt.Fprintf(os.Stderr, "cv: cvd did not keep job %s's -about/-meta; it is older than this cv (svc restart cvd)\n", job.ID)
 		}
+		var hold *cv.NoticeHold
+		if notify != nil && notify.Held {
+			if hold, err = cv.HoldNotice(job.ID); err != nil {
+				fmt.Fprintf(os.Stderr, "cv: %s; job %s will notify when it ends\n", err, job.ID)
+			}
+		}
 		// The id alone on stdout, so id=$(cv -d target) works, and a
 		// caller whose cv -d -wait is cut short still has it.
 		fmt.Println(job.ID)
@@ -395,12 +400,6 @@ func realMain() int {
 		}
 		if !wait.set {
 			return 0
-		}
-		var hold *cv.NoticeHold
-		if notify != nil && notify.Held {
-			if hold, err = cv.HoldNotice(job.ID); err != nil {
-				fmt.Fprintf(os.Stderr, "cv: %s; job %s will notify when it ends\n", err, job.ID)
-			}
 		}
 		code, err := waitForJob(exe, job.ID, hold, sigs)
 		if err != nil {
@@ -821,9 +820,18 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 		if err != nil {
 			return 1, err
 		}
-		// A wait on a job that is already running never touches its
-		// notice (🎯T21).
-		return waitForJob(exe, waitID, nil, nil)
+		thread := os.Getenv("T3CODE_THREAD_ID")
+		if thread == "" {
+			return waitForJob(exe, waitID, nil, nil)
+		}
+		sigs := make(chan os.Signal, 1)
+		signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		defer signal.Stop(sigs)
+		hold, err := cv.HoldThreadNotice(waitID, thread)
+		if err != nil {
+			return 1, fmt.Errorf("holding job %s's notice: %w", waitID, err)
+		}
+		return waitForJob(exe, waitID, hold, sigs)
 	}
 	return 0, nil
 }
@@ -835,11 +843,17 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 // signal on sigs before that releases the hold, so the job notifies when
 // it ends, and exits.
 func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, error) {
+	reporting := make(chan struct{})
+	stopped := make(chan struct{})
 	if sigs != nil {
 		go func() {
-			sig := <-sigs
-			hold.Release()
-			os.Exit(128 + int(sig.(syscall.Signal)))
+			defer close(stopped)
+			select {
+			case sig := <-sigs:
+				hold.Release()
+				os.Exit(128 + int(sig.(syscall.Signal)))
+			case <-reporting:
+			}
 		}()
 	}
 	// Say once if the job queues for a pool, so a caller whose own timeout
@@ -869,12 +883,20 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 	close(stopNudges)
 	<-nudgesDone
 	nudges.announce()
+	// Keep handling interrupts through the write: stderr can block. Only
+	// a successful report takes the notice away from the safety path.
+	if err == nil {
+		_, err = fmt.Fprintf(os.Stderr, "cv: job %s %s\n", st.ID, st.State)
+	}
+	if sigs != nil {
+		close(reporting)
+		<-stopped
+	}
 	if err != nil {
 		hold.Release()
 		return 1, err
 	}
-	fmt.Fprintf(os.Stderr, "cv: job %s %s\n", st.ID, st.State)
-	if err := hold.Collect(st.State); err != nil {
+	if err := hold.CollectResult(st); err != nil {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 	}
 	switch st.State {

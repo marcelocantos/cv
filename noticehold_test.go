@@ -47,7 +47,7 @@ func TestAHeldNoticeIsCollectedNotSent(t *testing.T) {
 		t.Fatalf("held notice sent %d times", n)
 	}
 
-	if err := l.collectNotice("1", JobDone, 4242); err != nil {
+	if _, err := l.collectNotice("1", JobDone, 4242, 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	sentAt, state, by := noticeRow(t, l)
@@ -105,13 +105,12 @@ func TestAReleasedHoldSendsTheNotice(t *testing.T) {
 	}
 }
 
-// Only a held notice can be collected: a plain cv -d job's notice is
-// never taken by a waiter.
+// Collection requires a hold, even for the target thread.
 func TestAnUnheldNoticeCannotBeCollected(t *testing.T) {
 	t3, record := fakeT3(t, 0, 0)
 	l := endedJobWithT3Notice(t, t3)
 
-	if err := l.collectNotice("1", JobDone, os.Getpid()); err != nil {
+	if _, err := l.collectNotice("1", JobDone, os.Getpid(), 0, "thread-1"); err != nil {
 		t.Fatal(err)
 	}
 	if sentAt, _, by := noticeRow(t, l); sentAt != "" || by.Valid {
@@ -136,11 +135,99 @@ func TestACollectLeavesAClaimedNoticeToItsSender(t *testing.T) {
 	if err != nil || p == nil {
 		t.Fatalf("claimNotice: %v, %v", p, err)
 	}
-	if err := l.collectNotice("1", JobDone, os.Getpid()); err != nil {
+	if _, err := l.collectNotice("1", JobDone, os.Getpid(), 0, "thread-1"); err != nil {
 		t.Fatal(err)
 	}
 	if sentAt, _, by := noticeRow(t, l); sentAt != "" || by.Valid {
 		t.Fatalf("collect took a claimed notice: sent_at=%q collected_by=%v", sentAt, by)
+	}
+}
+
+func TestLaterWaitCannotTakeASentOrClaimedNotice(t *testing.T) {
+	t3, _ := fakeT3(t, 0, 0)
+	l := endedJobWithT3Notice(t, t3)
+	if p, err := l.claimNotice("1", nil); err != nil || p == nil {
+		t.Fatalf("claimNotice: %v, %v", p, err)
+	}
+	for _, state := range []string{"claimed", "sent"} {
+		if state == "sent" {
+			if err := l.finishNotice("1", NotifyT3, "thread-1", JobDone, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if h, err := HoldThreadNotice("1", "thread-1"); err != nil || h != nil {
+			t.Fatalf("hold on %s notice: %v, %v", state, h, err)
+		}
+	}
+}
+
+func TestOverlappingWaitsKeepTheNoticeUntilTheLastWaiterLeaves(t *testing.T) {
+	for _, collect := range []bool{false, true} {
+		t3, record := fakeT3(t, 0, 0)
+		l := endedJobWithT3Notice(t, t3)
+		holdJobNotice(t, l, t3)
+		starter, err := HoldNotice("1")
+		if err != nil || starter == nil {
+			t.Fatalf("starter hold: %v, %v", starter, err)
+		}
+		t.Cleanup(starter.Release)
+		later, err := HoldThreadNotice("1", "thread-1")
+		if err != nil || later == nil {
+			t.Fatalf("later hold: %v, %v", later, err)
+		}
+		t.Cleanup(later.Release)
+		starter.Release()
+		l.SweepJobNotices()
+		if n := sends(t, record); n != 0 {
+			t.Fatalf("one waiter left and the notice was sent %d times", n)
+		}
+		if collect {
+			if err := later.Collect(JobDone); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			later.Release()
+		}
+		l.SweepJobNotices()
+		sent, _, by := noticeRow(t, l)
+		want := 1
+		if collect {
+			want = 0
+		}
+		if sent == "" || by.Valid != collect || sends(t, record) != want {
+			t.Fatalf("collect=%t, sent_at=%q collected_by=%v calls=%d", collect, sent, by, sends(t, record))
+		}
+	}
+}
+
+func TestLaterWaitCannotCollectAResumedAttempt(t *testing.T) {
+	t3, record := fakeT3(t, 0, 0)
+	l := endedJobWithT3Notice(t, t3)
+	h, err := HoldThreadNotice("1", "thread-1")
+	if err != nil || h == nil {
+		t.Fatalf("hold: %v, %v", h, err)
+	}
+	defer h.Release()
+	st := &JobStatus{Job: Job{ID: "1"}, State: JobFailed}
+	if err := l.db.QueryRow("SELECT lease_id FROM job_notify WHERE job_id = '1'").Scan(&st.LeaseID); err != nil {
+		t.Fatal(err)
+	}
+	next, err := l.ClaimImmediate(&LeaseRequest{Pool: jobPool("1"), Owner: "resume", JobID: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.UpdateJobNoticeLease("1", next); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.CollectResult(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.End(next); err != nil {
+		t.Fatal(err)
+	}
+	l.DeliverJobNotice("1")
+	if _, _, by := noticeRow(t, l); by.Valid || sends(t, record) != 1 {
+		t.Fatalf("resumed notice: collected_by=%v, calls=%d", by, sends(t, record))
 	}
 }
 

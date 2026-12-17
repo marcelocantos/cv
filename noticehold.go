@@ -22,13 +22,15 @@ import (
 // sent. A cv stopped by a signal releases the hold and delivers the
 // notice itself. One killed outright stops renewing, the hold lapses
 // within leaseTTL, and the next sweep sends the notice. A later cv -wait
-// ID does not touch the hold.
+// in the target thread can take the hold again before delivery (🎯T51).
 
 // NoticeHold is the waiting cv's hold on its job's notice. A nil
 // *NoticeHold is valid and does nothing.
 type NoticeHold struct {
-	l     *Ledger
-	jobID string
+	l      *Ledger
+	jobID  string
+	thread string
+	dir    *os.File
 
 	stop chan struct{}
 	kept chan struct{}
@@ -41,11 +43,61 @@ type NoticeHold struct {
 // Collect or Release. The hold itself was set when the notice was
 // registered.
 func HoldNotice(jobID string) (*NoticeHold, error) {
-	l, err := OpenLedger("")
+	return holdNotice(jobID, "")
+}
+
+// HoldThreadNotice holds only a pending T3 notice addressed to thread.
+// A delivery already in progress belongs to its sender.
+func HoldThreadNotice(jobID, thread string) (*NoticeHold, error) {
+	if thread == "" {
+		return nil, nil
+	}
+	return holdNotice(jobID, thread)
+}
+
+func holdNotice(jobID, thread string) (*NoticeHold, error) {
+	path, err := jobDir(jobID)
 	if err != nil {
 		return nil, err
 	}
-	h := &NoticeHold{l: l, jobID: jobID, stop: make(chan struct{}), kept: make(chan struct{})}
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	l, err := OpenLedger("")
+	if err != nil {
+		dir.Close()
+		return nil, err
+	}
+	// Waiters share the notice's existing renewable hold. A shared lock
+	// lets a departing waiter tell whether it is the last one, even if a
+	// peer was killed. Take it under the same SQLite write transaction
+	// as the hold so acquisition and release cannot cross.
+	var held bool
+	err = l.write(l.patience(), func(tx *sql.Tx) error {
+		now, boot := l.uptimeMS(), l.clock.BootID()
+		res, err := tx.Exec(`
+			UPDATE job_notify SET held_boot_id = ?, held_up_ms = ?
+			WHERE job_id = ? AND kind = ? AND sent_at IS NULL
+			  AND (claim_boot_id <> ? OR claim_up_ms <= ?)
+			  AND ((? <> '' AND target = ?) OR (? = '' AND held_boot_id <> ''))`,
+			boot, now+leaseTTL.Milliseconds(), jobID, NotifyT3, boot, now, thread, thread, thread)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		held = n == 1
+		if err != nil || !held {
+			return err
+		}
+		return joinNoticeWaiters(dir)
+	})
+	if err != nil || !held {
+		dir.Close()
+		l.Close()
+		return nil, err
+	}
+	h := &NoticeHold{l: l, jobID: jobID, thread: thread, dir: dir, stop: make(chan struct{}), kept: make(chan struct{})}
 	go h.keep(l.clock.Uptime() + leaseTTL)
 	return h, nil
 }
@@ -133,28 +185,59 @@ func (h *NoticeHold) finish() bool {
 // collected instead of being sent, unless it has already gone out or a
 // delivery has claimed it.
 func (h *NoticeHold) Collect(state JobState) error {
+	return h.collect(state, 0)
+}
+
+// CollectResult collects only the attempt the caller reported. A resume
+// may already have moved the pending notice to a new lease.
+func (h *NoticeHold) CollectResult(st *JobStatus) error {
+	if h == nil {
+		return nil
+	}
+	if st.ID != h.jobID || st.State == JobRunning || st.LeaseID == 0 {
+		h.Release()
+		return fmt.Errorf("no final result for job %s", h.jobID)
+	}
+	return h.collect(st.State, st.LeaseID)
+}
+
+func (h *NoticeHold) collect(state JobState, leaseID int64) error {
 	if h == nil || !h.finish() {
 		return nil
 	}
 	defer h.l.Close()
-	return h.l.collectNotice(h.jobID, state, os.Getpid())
+	defer h.dir.Close()
+	collected, err := h.l.collectNotice(h.jobID, state, os.Getpid(), leaseID, h.thread)
+	if err == nil && !collected {
+		// A resumed attempt still needs its notice. Give it back now,
+		// even on a machine with no daemon to sweep lapsed holds.
+		h.giveBack()
+	}
+	return err
 }
 
-func (l *Ledger) collectNotice(jobID string, state JobState, pid int) error {
+func (l *Ledger) collectNotice(jobID string, state JobState, pid int, leaseID int64, thread string) (bool, error) {
+	var collected bool
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
-		_, err := tx.Exec(`
+		res, err := tx.Exec(`
 			UPDATE job_notify
 			SET sent_at = ?, sent_state = ?, collected_by = ?, last_error = '', token = '',
 			    held_up_ms = 0, held_boot_id = '', claim_up_ms = 0, claim_boot_id = ''
-			WHERE job_id = ? AND sent_at IS NULL AND held_boot_id <> ''
+			WHERE job_id = ? AND kind = ? AND sent_at IS NULL AND held_boot_id <> ''
+			  AND (? = 0 OR lease_id = ?) AND (? = '' OR target = ?)
 			  AND (claim_boot_id <> ? OR claim_up_ms <= ?)`,
-			l.wallText(), string(state), pid, jobID, l.clock.BootID(), l.uptimeMS())
+			l.wallText(), string(state), pid, jobID, NotifyT3, leaseID, leaseID, thread, thread, l.clock.BootID(), l.uptimeMS())
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		collected = n == 1
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("ledger: collecting job %s's notice: %w", jobID, err)
+		return false, fmt.Errorf("ledger: collecting job %s's notice: %w", jobID, err)
 	}
-	return nil
+	return collected, nil
 }
 
 // Release gives the notice back without collecting it, and delivers it
@@ -164,13 +247,19 @@ func (h *NoticeHold) Release() {
 		return
 	}
 	defer h.l.Close()
-	_ = h.l.releaseNoticeHold(h.jobID)
-	h.l.DeliverJobNotice(h.jobID)
+	defer h.dir.Close()
+	h.giveBack()
 }
 
-func (l *Ledger) releaseNoticeHold(jobID string) error {
-	return l.write(l.patience(), func(tx *sql.Tx) error {
-		_, err := tx.Exec(`UPDATE job_notify SET held_up_ms = 0, held_boot_id = '' WHERE job_id = ? AND sent_at IS NULL`, jobID)
+func (h *NoticeHold) giveBack() {
+	// A failure leaves the hold to expire, as for a killed waiter.
+	_ = h.l.write(h.l.patience(), func(tx *sql.Tx) error {
+		last, err := lastNoticeWaiter(h.dir)
+		if err != nil || !last {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE job_notify SET held_up_ms = 0, held_boot_id = '' WHERE job_id = ? AND sent_at IS NULL`, h.jobID)
 		return err
 	})
+	h.l.DeliverJobNotice(h.jobID)
 }

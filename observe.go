@@ -160,9 +160,8 @@ type noticeRecord struct {
 	SentAt    string
 	SentState string
 	LastError string
-	// Collected is set when the cv -d -wait that started the job reported
-	// its end, so no notice was sent (🎯T21; in v0.19.0, a cv -wait from
-	// the job's own thread, 🎯T20).
+	// Collected means a wait in the target thread reported the job's
+	// end, so no notice was sent (🎯T21, 🎯T51).
 	Collected bool
 }
 

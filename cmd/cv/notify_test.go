@@ -5,13 +5,16 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,8 +76,10 @@ func TestWebhookDeliveredOnJobDoneAndSecretsScrubbed(t *testing.T) {
 		t.Fatalf("cv -d: %v", err)
 	}
 	id := strings.TrimSpace(string(out))
-	if code := waitJob(t, dir, id); code != 0 {
-		t.Fatalf("cv -wait exited %d\n%s", code, jobLog(t, dir, id))
+	wait := runCV(dir, "-wait", id)
+	wait.Env = append(wait.Env, "T3CODE_THREAD_ID=thread-A")
+	if err := wait.Run(); err != nil {
+		t.Fatalf("cv -wait: %v\n%s", err, jobLog(t, dir, id))
 	}
 
 	waitFor(t, "webhook delivery", func() bool {
@@ -507,9 +512,8 @@ func TestADetachedWaitThatIsStoppedFallsBackToANotice(t *testing.T) {
 	}
 }
 
-// A cv -wait on a job that is already running never affects its notice,
-// even from the thread the notice goes to.
-func TestAWaitOnARunningJobLeavesItsNoticeAlone(t *testing.T) {
+// Another thread cannot take the original thread's notice.
+func TestAnotherThreadsWaitLeavesTheNoticeAlone(t *testing.T) {
 	fakeT3, calls := fakeT3Logger(t)
 	dir := project(t, "!slow:\n    sleep 1\n")
 	thread := []string{"T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH=" + fakeT3}
@@ -523,7 +527,7 @@ func TestAWaitOnARunningJobLeavesItsNoticeAlone(t *testing.T) {
 	id := strings.TrimSpace(string(out))
 
 	wait := runCV(dir, "-wait="+id)
-	wait.Env = append(wait.Env, thread...)
+	wait.Env = append(wait.Env, "T3CODE_THREAD_ID=thread-B", "T3CODE_CLI_PATH="+fakeT3)
 	if err := wait.Run(); err != nil {
 		t.Fatalf("cv -wait=%s: %v", id, err)
 	}
@@ -533,6 +537,155 @@ func TestAWaitOnARunningJobLeavesItsNoticeAlone(t *testing.T) {
 	})
 	if by := collectedBy(t, dir, id); by.Valid {
 		t.Fatalf("cv -wait collected the notice (%d)", by.Int64)
+	}
+}
+
+// 🎯T51: after the starter times out, a later wait in the same thread
+// reports the result itself. If it too stops early, keep the safety notice.
+func TestLaterWaitInOriginalThread(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exit int
+		stop bool
+	}{
+		{"success", 0, false},
+		{"failure", 7, false},
+		{"interrupted", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMachine(t)
+			_, sock := m.startDaemon()
+			fakeT3, calls := fakeT3Logger(t)
+			thread := []string{"T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH=" + fakeT3}
+			dir := m.project("")
+			start := m.cvWithSock(dir, sock, "-d", "-wait", "--", "sh", "-c",
+				"while [ ! -f go ]; do sleep 0.05; done; exit "+strconv.Itoa(tc.exit))
+			start.Env = append(start.Env, thread...)
+			out, err := start.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := start.Start(); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(out).ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := strings.TrimSpace(line)
+			t.Cleanup(func() { m.cvWithSock(dir, sock, "-cancel", id).Run() })
+			stop := func(cmd *exec.Cmd) {
+				t.Helper()
+				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+				_ = cmd.Wait()
+				if code := cmd.ProcessState.ExitCode(); code != 128+int(syscall.SIGTERM) {
+					t.Fatalf("stopped wait exited %d", code)
+				}
+			}
+			stop(start)
+			db, err := sql.Open("sqlite3", filepath.Join(m.root, "state", "ledger.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			held := func() bool {
+				var until int64
+				return db.QueryRow("SELECT held_up_ms FROM job_notify WHERE job_id = ?", id).Scan(&until) == nil && until > 0
+			}
+			if held() {
+				t.Fatal("starter left its hold behind")
+			}
+			wait := m.cvWithSock(dir, sock, "-wait", id)
+			wait.Env = append(wait.Env, thread...)
+			var stderr bytes.Buffer
+			wait.Stderr = &stderr
+			if err := wait.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "later wait to hold the pending notice", held)
+			if tc.stop {
+				stop(wait)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.stop {
+				_ = wait.Wait()
+				state := "done"
+				if tc.exit != 0 {
+					state = "failed"
+				}
+				if wait.ProcessState.ExitCode() != tc.exit || !strings.Contains(stderr.String(), "cv: job "+id+" "+state+"\n") {
+					t.Fatalf("wait exited %d, stderr %q", wait.ProcessState.ExitCode(), stderr.String())
+				}
+			}
+			var by sql.NullInt64
+			waitFor(t, "notice to be handled", func() bool {
+				return db.QueryRow("SELECT collected_by FROM job_notify WHERE job_id = ? AND sent_at IS NOT NULL", id).Scan(&by) == nil
+			})
+			data, err := os.ReadFile(calls)
+			if tc.stop {
+				if by.Valid || err != nil || strings.Count(string(data), "thread send thread-A") != 1 || !strings.Contains(string(data), "cv job "+id+" done") {
+					t.Fatalf("lost safety notice: collected_by=%v calls=%q err=%v", by, data, err)
+				}
+			} else if !by.Valid || by.Int64 != int64(wait.Process.Pid) || !os.IsNotExist(err) {
+				t.Fatalf("wanted collection by %d, got %v, calls=%q err=%v", wait.Process.Pid, by, data, err)
+			}
+		})
+	}
+}
+
+// Without cvd the wait itself tries to deliver before returning. Even a
+// finished job's pending notice must stay held until the final write.
+func TestLaterWaitReportsBeforeCollecting(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		t3, calls := fakeT3Logger(t)
+		dir := project(t, "!work:\n    while [ ! -f go ]; do sleep 0.05; done\n")
+		start := runCV(dir, "-d", "work")
+		start.Env = append(start.Env, "T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH="+t3)
+		out, err := start.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := strings.TrimSpace(string(out))
+		t.Cleanup(func() { runCV(dir, "-cancel", id).Run() })
+		wait := runCV(dir, "-wait="+id)
+		wait.Env = append(wait.Env, "T3CODE_THREAD_ID=thread-A")
+		if broken {
+			readOnly, err := os.Open(os.DevNull)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer readOnly.Close()
+			wait.Stderr = readOnly
+		}
+		if err := wait.Start(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite3", filepath.Join(dir, ".registry", "ledger.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		waitFor(t, "wait to hold the notice", func() bool {
+			var held int64
+			return db.QueryRow("SELECT held_up_ms FROM job_notify WHERE job_id = ?", id).Scan(&held) == nil && held > 0
+		})
+		if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err = wait.Wait()
+		by := collectedBy(t, dir, id)
+		data, readErr := os.ReadFile(calls)
+		if broken {
+			if err == nil || by.Valid || strings.Count(string(data), "thread send thread-A") != 1 {
+				t.Fatalf("failed report: wait=%v collected_by=%v calls=%q", err, by, data)
+			}
+		} else if err != nil || !by.Valid || by.Int64 != int64(wait.Process.Pid) || !os.IsNotExist(readErr) {
+			t.Fatalf("successful report: wait=%v collected_by=%v calls=%q", err, by, data)
+		}
 	}
 }
 

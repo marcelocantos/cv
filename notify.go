@@ -72,8 +72,7 @@ type NotifySpec struct {
 	CLIPath string // path to t3 binary (for NotifyT3)
 	// Held is set when the submitter waits for the job itself
 	// (cv -d -wait). The notice is then held from the moment it is
-	// registered, for as long as the submitter renews the hold
-	// (NoticeHold), and sent only if the submitter stops waiting first.
+	// registered. A later wait in the same thread can also hold it.
 	Held bool
 }
 
@@ -159,8 +158,8 @@ func (l *Ledger) UpdateJobNoticeLease(jobID string, leaseID int64) error {
 }
 
 // claimNotice atomically claims one unsent notification whose job lease is
-// no longer live and that no live hold keeps back (a cv -d -wait still
-// waiting for its job, 🎯T21). If jobID is non-empty, only that job is
+// no longer live and that no live hold keeps back (🎯T21, 🎯T51).
+// If jobID is non-empty, only that job is
 // considered.
 // Jobs in skip are ignored during this sweep.
 func (l *Ledger) claimNotice(jobID string, skip map[string]bool) (*pendingNotice, error) {

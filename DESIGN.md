@@ -1086,7 +1086,7 @@ process, started in its own session, and one directory per job under
 | `--json` | Format `--status` or `--pools` output as JSON |
 | `--log ID` | Print the job's output so far |
 | `--follow ID` | Print the job's output until the job ends |
-| `--wait ID` | Block until the job ends; exit with its status |
+| `--wait ID` | Wait for the job and exit with its status. Reporting the result collects the original T3 thread's pending notice when run in that thread. |
 | `-d -wait` | Start the job, print its id, and block until it ends; no T3 notice unless this cv stops waiting first |
 | `--cancel ID` | Stop the job and its recipes |
 | `--resume [ID...]` | Restart the given jobs, or every interrupted job |
@@ -1173,9 +1173,15 @@ held (`job_notify.held_up_ms`, `held_boot_id`), so not even a job that
 ends at once is notified while the cv that started it waits. That cv
 renews the hold like a lease, and once it has reported the job's end it
 marks the notice collected (`job_notify.collected_by`, its pid) instead
-of sending it. A cv stopped by a signal releases the hold and delivers
-the notice; one killed outright stops renewing, the hold lapses, and the
-next sweep sends it. A later `cv -wait ID` never touches the hold.
+of sending it. A later `cv -wait ID` in that same thread acquires the
+hold before waiting, unless delivery has already claimed or sent the
+notice. Webhooks and notices for other threads are unaffected.
+
+Overlapping waiters share a lock on the job directory. A waiter that
+stops before reporting the result releases the hold only if it is the
+last waiter. A killed waiter loses its lock, stops renewing and leaves
+the notice for the next sweep after the hold expires. Collection checks
+the reported attempt's lease so it cannot silence a resumed job.
 
 **Resuming is re-running.** `--resume` starts the stored command again in
 the stored directory and environment. This is correct because of the

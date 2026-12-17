@@ -979,7 +979,7 @@ VALUES ('lab', 0, 'holding', 'old', 100, 'boot-0', 1000, 31000, '2026-11-30T00:0
 	if err := l.RegisterJobNotice("2", id, &NotifySpec{Kind: NotifyT3, Target: "thread-1", Held: true}); err != nil {
 		t.Fatalf("RegisterJobNotice held, after migration: %v", err)
 	}
-	if err := l.collectNotice("2", JobDone, 1); err != nil {
+	if _, err := l.collectNotice("2", JobDone, 1, id, "thread-1"); err != nil {
 		t.Fatalf("collectNotice after migration: %v", err)
 	}
 	var tables int
