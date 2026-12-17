@@ -20,6 +20,10 @@
         "at": "2026-12-16",
         "machine": "darwin/arm64, 16 cores"
       }
+    },
+    "release": {
+      "floor": "2m20s",
+      "reason": "A fresh release runs the local gate (60s on 16 cores), then waits for branch CI before tagging and tag CI before publishing the tap. Each CI run includes the 40s real lease test TestALongRecipeKeepsItsSlotPastOneLeaseTerm once on the critical path because the three platforms run in parallel. Exclude queueing, polling and variable transfer time."
     }
   }
 }
