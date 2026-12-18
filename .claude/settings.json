@@ -1,7 +1,6 @@
 {
   "permissions": {
     "deny": [
-      "Edit(/cvfile)",
       "Edit(/scripts/require-linux-tests.sh)",
       "Edit(/scripts/hooks/**)"
     ]
