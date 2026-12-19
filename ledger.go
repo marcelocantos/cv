@@ -1497,8 +1497,8 @@ type AcquireCapacityArgs struct {
 }
 
 // AcquireCapacity waits in priority order on the ledger's "sys:capacity"
-// queue until Source reports enough free capacity for Needs (or admits at
-// once and calls Unavailable if the monitor is unreachable).
+// queue until Source reports enough free capacity for Needs. A missing or
+// stale reading holds the waiter; it is never admitted unchecked.
 func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 	req := args.LeaseRequest
 	req.Pool = capacityPoolName
@@ -1525,6 +1525,7 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 		}
 		switch standing {
 		case StandingHolding:
+			clearCapacityWait()
 			lease := &Lease{
 				ledger:  l,
 				id:      id,
@@ -1544,11 +1545,12 @@ func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
 			}
 			continue
 		}
+		if reason == "" {
+			reason = "higher-priority work queued ahead"
+		}
+		writeCapacityWait(reason)
 		if !announcedWait && args.Waiting != nil {
 			announcedWait = true
-			if reason == "" {
-				reason = "higher-priority work queued ahead"
-			}
 			args.Waiting(reason)
 		}
 		l.sleep(l.jittered(poolPollInterval))
@@ -1661,7 +1663,7 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 			standing = StandingHolding
 			return err
 		}
-		if !fits && atHead {
+		if !fits && atHead && reading.Available {
 			waiterRank := priority + (now-queuedUp)/agingInterval.Milliseconds()
 			if cpuOnlyShort {
 				// Pause is offered only when CPU is the short resource.

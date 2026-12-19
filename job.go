@@ -551,7 +551,9 @@ func jobStatusOf(id string, sweep bool) (*JobStatus, error) {
 	if err == nil && st.State == JobRunning {
 		if flagged := ledger.possibleDeadlocks(); len(flagged) > 0 {
 			leases, _ := ledger.JobLeases()
-			st.Note = deadlockNote(leases[st.ID], flagged)
+			if note := deadlockNote(leases[st.ID], flagged); note != "" {
+				st.Note = note
+			}
 		}
 	}
 	return st, err
@@ -583,6 +585,9 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 	switch {
 	case running:
 		st.State = JobRunning
+		if reason := readCapacityWait(dir); reason != "" {
+			st.Note = reason
+		}
 	case fileExists(filepath.Join(dir, "cancelled")):
 		st.State = JobCancelled
 	case readJSONFile(filepath.Join(dir, "result"), &res) == nil:
@@ -592,6 +597,9 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 			st.State = JobDone
 		} else {
 			st.State = JobFailed
+			if note := starvedNote(st); note != "" {
+				st.Note = note
+			}
 		}
 	case jobWorkerAlive(ledger, st.ID):
 		// Its lease lapsed while a loaded machine stalled it, but its
@@ -599,10 +607,28 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 		// interrupted would notify too early and let a resume launch a
 		// second copy.
 		st.State = JobRunning
+		if reason := readCapacityWait(dir); reason != "" {
+			st.Note = reason
+		}
 	default:
 		st.State = JobInterrupted
 	}
 	return st, nil
+}
+
+// starvedNote is set on a failed job whose run shared a machine whose
+// load was above its core count. A recipe or test timeout is wall clock,
+// so time spent starved counts against it; the record says starved so
+// that timeout is not read as a test failure alone.
+func starvedNote(st *JobStatus) string {
+	if st == nil || st.Impatience == nil || st.Impatience.Use == nil {
+		return ""
+	}
+	u := st.Impatience.Use
+	if u.Cores > 0 && u.Load > float64(u.Cores) {
+		return "starved"
+	}
+	return ""
 }
 
 // jobIsRunningWithLedger reports whether the job holds a live lease in the ledger.
@@ -696,7 +722,13 @@ func listJobs(sweep bool) ([]*JobStatus, error) {
 		}
 		if st.State == JobRunning {
 			st.Leases = leasesByJob[st.ID]
-			st.Note = deadlockNote(st.Leases, flagged)
+			if note := deadlockNote(st.Leases, flagged); note != "" {
+				st.Note = note
+			}
+		} else if st.State == JobFailed {
+			if note := starvedNote(st); note != "" {
+				st.Note = note
+			}
 		}
 		jobs = append(jobs, st)
 	}

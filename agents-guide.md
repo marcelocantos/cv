@@ -330,10 +330,15 @@ name its holders and waiters; cancel a waiter or a holder to clear it.
 
 `[needs: mem=8G cpu=4 disk=10G]` holds a recipe in priority order until
 live free machine capacity (from loadmon at `127.0.0.1:18746`, or
-`$CV_LOADMON_URL`) satisfies the requirement. If loadmon is unavailable,
-cv admits the work and warns once. What earlier holders were granted
-counts against the reading until their load shows in it, so a burst of
-`cpu=4` jobs against 8 free cores admits two, not all of them.
+`$CV_LOADMON_URL`) satisfies the requirement. A reading older than 30
+seconds is stale. If loadmon is unavailable or stale, the job waits and
+`cv -status` says `waiting for capacity reading`; it is not admitted
+unchecked. If loadmon stays down, cv falls back to its own host-load
+measurement. What earlier holders were granted counts against the
+reading until their load shows in it, so a burst of `cpu=4` jobs against
+8 free cores admits two, not all of them. A recipe timeout is wall
+clock: time spent starved after the step starts counts against it, and a
+failed job that ran under load above the core count records `starved`.
 
 `[preempt: kill | pause | never]` (default `never`) lets higher-priority
 work preempt a running recipe: `kill` stops and re-queues only that node

@@ -73,7 +73,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 
 	var capLease *Lease
 	if !args.Needs.Empty() {
-		src := NewLoadmonSource()
+		src := NewMachineCapacity()
 		warned := false
 		capLease, err = ledger.AcquireCapacity(&AcquireCapacityArgs{
 			LeaseRequest: LeaseRequest{
@@ -89,7 +89,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 			Unavailable: func(endpoint string) {
 				if !warned {
 					warned = true
-					fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; admitting work without capacity check\n", endpoint)
+					fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; %s\n", endpoint, waitingForCapacityReading)
 				}
 			},
 		})

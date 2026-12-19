@@ -6,8 +6,10 @@
 // Rules can declare the free machine capacity they require. Before
 // running the recipe, cv waits in priority order on the ledger's
 // "sys:capacity" queue until the capacity source (by default loadmon at
-// http://127.0.0.1:18746/v1/pressure) reports enough free capacity. On a
-// machine without loadmon, cv admits the work and warns once.
+// http://127.0.0.1:18746/v1/pressure) reports enough free capacity.
+// Without a fresh reading a job that declared needs waits; it is never
+// admitted unchecked. If loadmon stays down, cv falls back to its own
+// measurement of host load.
 
 package cv
 
@@ -18,9 +20,11 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +33,19 @@ const (
 	loadmonEnvVar      = "CV_LOADMON_URL"
 	loadmonHTTPTimeout = 2 * time.Second
 	capacityPoolName   = "sys:capacity"
+
+	// A loadmon sample older than this is not used for admission.
+	defaultCapacityMaxAge = 30 * time.Second
+	capacityMaxAgeEnv     = "CV_CAPACITY_MAX_AGE"
+	// How long cv waits for loadmon to return before measuring host load
+	// itself. Long enough to ride out a restart; short enough that a
+	// down monitor does not stall the machine.
+	defaultCapacityFallbackAfter = 30 * time.Second
+	capacityFallbackAfterEnv     = "CV_CAPACITY_FALLBACK_AFTER"
+	hostLoadEnv                  = "CV_HOST_LOAD"
+
+	waitingForCapacityReading = "waiting for capacity reading"
+	capacityWaitFile          = "capacity_wait"
 )
 
 // CapacityNeeds describes the free machine resources a rule requires
@@ -166,12 +183,15 @@ func formatBytes(b int64) string {
 
 // CapacityReading is one snapshot of free machine capacity.
 type CapacityReading struct {
-	Available  bool    // false when no capacity monitor is answering
-	FreeMem    int64   // estimated free RAM in bytes
-	FreeDisk   int64   // free disk bytes
-	FreeCPU    float64 // estimated free logical CPU cores
-	FreeCPUPct float64 // estimated free CPU percentage (0..100)
-	Level      string  // pressure level reported by loadmon ("ok", "warm", ...)
+	Available  bool          // false when no fresh capacity reading is available
+	FreeMem    int64         // estimated free RAM in bytes
+	FreeDisk   int64         // free disk bytes
+	FreeCPU    float64       // estimated free logical CPU cores
+	FreeCPUPct float64       // estimated free CPU percentage (0..100)
+	Level      string        // pressure level reported by loadmon ("ok", "warm", ...)
+	Age        time.Duration // age of the sample when it was read; 0 if unknown
+	TakenAt    time.Time     // when cv obtained this reading; zero if unknown
+	FromHost   bool          // true when cv measured host load itself
 }
 
 // Fits reports whether r satisfies needs, and if not, a short explanation.
@@ -184,8 +204,11 @@ func (r CapacityReading) Fits(needs CapacityNeeds) (bool, string) {
 // pausing a CPU-heavy lower-priority holder can help, whereas memory or
 // disk shortage requires killing to free).
 func (r CapacityReading) fitsDetail(needs CapacityNeeds) (ok bool, reason string, cpuOnlyShort bool) {
-	if !r.Available || needs.Empty() {
+	if needs.Empty() {
 		return true, "", false
+	}
+	if !r.Available {
+		return false, waitingForCapacityReading, false
 	}
 	var short []string
 	memOrDiskShort := false
@@ -242,6 +265,106 @@ func NewLoadmonSource() CapacitySource {
 	}
 }
 
+// NewMachineCapacity is the source admission uses: loadmon while its
+// reading is fresh, then cv's own host-load measurement.
+func NewMachineCapacity() CapacitySource {
+	return newMachineCapacity(NewLoadmonSource(), hostCapacityReading, time.Now,
+		envDuration(capacityMaxAgeEnv, defaultCapacityMaxAge),
+		envDuration(capacityFallbackAfterEnv, defaultCapacityFallbackAfter))
+}
+
+func envDuration(name string, def time.Duration) time.Duration {
+	s := strings.TrimSpace(os.Getenv(name))
+	if s == "" {
+		return def
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return def
+	}
+	return d
+}
+
+func readingFresh(r CapacityReading, maxAge time.Duration, now time.Time) bool {
+	if !r.Available {
+		return false
+	}
+	if r.Age > maxAge {
+		return false
+	}
+	if !r.TakenAt.IsZero() && now.Sub(r.TakenAt) > maxAge {
+		return false
+	}
+	return true
+}
+
+// machineCapacity reads loadmon and, when that reading is missing or
+// stale for longer than fallbackAfter, substitutes a host-load reading.
+type machineCapacity struct {
+	primary       CapacitySource
+	host          func() CapacityReading
+	now           func() time.Time
+	maxAge        time.Duration
+	fallbackAfter time.Duration
+
+	mu        sync.Mutex
+	firstMiss time.Time
+}
+
+func newMachineCapacity(primary CapacitySource, host func() CapacityReading, now func() time.Time, maxAge, fallbackAfter time.Duration) *machineCapacity {
+	if now == nil {
+		now = time.Now
+	}
+	if host == nil {
+		host = hostCapacityReading
+	}
+	return &machineCapacity{
+		primary:       primary,
+		host:          host,
+		now:           now,
+		maxAge:        maxAge,
+		fallbackAfter: fallbackAfter,
+	}
+}
+
+func (s *machineCapacity) Endpoint() string {
+	if s.primary != nil {
+		return s.primary.Endpoint()
+	}
+	return "host"
+}
+
+func (s *machineCapacity) Read() (CapacityReading, error) {
+	now := s.now()
+	var reading CapacityReading
+	var err error
+	if s.primary != nil {
+		reading, err = s.primary.Read()
+	}
+	if err == nil && readingFresh(reading, s.maxAge, now) {
+		s.mu.Lock()
+		s.firstMiss = time.Time{}
+		s.mu.Unlock()
+		return reading, nil
+	}
+
+	s.mu.Lock()
+	if s.firstMiss.IsZero() {
+		s.firstMiss = now
+	}
+	missed := now.Sub(s.firstMiss)
+	s.mu.Unlock()
+
+	if missed < s.fallbackAfter {
+		return CapacityReading{Available: false, Age: reading.Age, TakenAt: reading.TakenAt}, err
+	}
+	host := s.host()
+	if host.TakenAt.IsZero() {
+		host.TakenAt = now
+	}
+	return host, nil
+}
+
 func (s *loadmonSource) Endpoint() string { return s.baseURL }
 
 type loadmonPressure struct {
@@ -279,6 +402,11 @@ func (s *loadmonSource) Read() (CapacityReading, error) {
 		return CapacityReading{Available: false}, err
 	}
 
+	age := s.sampleAge()
+	if age > envDuration(capacityMaxAgeEnv, defaultCapacityMaxAge) {
+		return CapacityReading{Available: false, Age: age, TakenAt: time.Now()}, nil
+	}
+
 	freeCPUPct := math.Max(0, 100.0-p.CPU.Percent)
 	freeCPU := float64(s.totalCPU) * freeCPUPct / 100.0
 
@@ -299,5 +427,104 @@ func (s *loadmonSource) Read() (CapacityReading, error) {
 		FreeCPU:    freeCPU,
 		FreeCPUPct: freeCPUPct,
 		Level:      p.Level,
+		Age:        age,
+		TakenAt:    time.Now(),
 	}, nil
+}
+
+type loadmonHealth struct {
+	SampleAgeSeconds *float64 `json:"sample_age_seconds"`
+}
+
+// sampleAge reads loadmon's sample age when /v1/health reports it. A
+// missing health endpoint leaves the age unknown: older fakes and a
+// pressure-only monitor still count as a reading taken now.
+func (s *loadmonSource) sampleAge() time.Duration {
+	ctx, cancel := context.WithTimeout(context.Background(), loadmonHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.baseURL+"/v1/health", nil)
+	if err != nil {
+		return 0
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+	var h loadmonHealth
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil || h.SampleAgeSeconds == nil {
+		return 0
+	}
+	if *h.SampleAgeSeconds < 0 {
+		return 0
+	}
+	return time.Duration(*h.SampleAgeSeconds * float64(time.Second))
+}
+
+// hostCapacityReading is cv's own measure of free machine capacity, used
+// when loadmon has been missing or stale long enough to fall back.
+func hostCapacityReading() CapacityReading {
+	ncpu := max(1, runtime.NumCPU())
+	load, err := hostLoad()
+	if err != nil {
+		return CapacityReading{Available: false}
+	}
+	freeCPU := math.Max(0, float64(ncpu)-load)
+	freePct := math.Max(0, 100.0*(1.0-load/float64(ncpu)))
+	return CapacityReading{
+		Available:  true,
+		FreeMem:    systemFreeMemory(),
+		FreeDisk:   systemFreeDisk(),
+		FreeCPU:    freeCPU,
+		FreeCPUPct: freePct,
+		Level:      "host",
+		TakenAt:    time.Now(),
+		FromHost:   true,
+	}
+}
+
+func hostLoad() (float64, error) {
+	if s := strings.TrimSpace(os.Getenv(hostLoadEnv)); s != "" {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, fmt.Errorf("invalid %s %q", hostLoadEnv, s)
+		}
+		return v, nil
+	}
+	return loadAverage()
+}
+
+func writeCapacityWait(reason string) {
+	id := CurrentJobID()
+	if id == "" || reason == "" {
+		return
+	}
+	dir, err := jobDir(id)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, capacityWaitFile), []byte(reason), 0o600)
+}
+
+func clearCapacityWait() {
+	id := CurrentJobID()
+	if id == "" {
+		return
+	}
+	dir, err := jobDir(id)
+	if err != nil {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, capacityWaitFile))
+}
+
+func readCapacityWait(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, capacityWaitFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }

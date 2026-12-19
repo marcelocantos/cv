@@ -6,6 +6,7 @@ package cv
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeCapacitySource struct {
@@ -103,25 +104,152 @@ func TestAcquireCapacityHoldsUntilFreeAndRespectsPriority(t *testing.T) {
 	}
 }
 
-func TestAcquireCapacityAdmitsWhenLoadmonUnavailable(t *testing.T) {
-	clock := newFakeClock()
-	l := testLedger(t, clock)
-	src := &fakeCapacitySource{reading: CapacityReading{Available: false}}
-	needs, _ := ParseCapacityNeeds("mem=64G")
+func TestFitsRefusesWorkWithoutACapacityReading(t *testing.T) {
+	needs, _ := ParseCapacityNeeds("cpu=4")
+	ok, reason := CapacityReading{Available: false}.Fits(needs)
+	if ok {
+		t.Fatal("unavailable reading admitted cpu=4")
+	}
+	if reason != waitingForCapacityReading {
+		t.Fatalf("reason = %q, want %q", reason, waitingForCapacityReading)
+	}
+}
 
-	warned := 0
-	lease, err := l.AcquireCapacity(&AcquireCapacityArgs{
-		LeaseRequest: LeaseRequest{Owner: "test"},
-		Needs:        needs,
-		Source:       src,
-		Unavailable:  func(string) { warned++ },
-	})
+func TestAcquireCapacityWaitsWhenLoadmonUnavailable(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	src := &fakeCapacitySource{reading: CapacityReading{Available: false}}
+	needs, _ := ParseCapacityNeeds("cpu=4")
+
+	done := make(chan *Lease, 1)
+	errc := make(chan error, 1)
+	go func() {
+		lease, err := l.AcquireCapacity(&AcquireCapacityArgs{
+			LeaseRequest: LeaseRequest{Owner: "test"},
+			Needs:        needs,
+			Source:       src,
+		})
+		if err != nil {
+			errc <- err
+			return
+		}
+		done <- lease
+	}()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case lease := <-done:
+			lease.Release()
+			t.Fatal("admitted work with no capacity reading")
+		case err := <-errc:
+			t.Fatal(err)
+		default:
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	src.Set(CapacityReading{Available: true, FreeCPU: 8})
+	select {
+	case lease := <-done:
+		lease.Release()
+	case err := <-errc:
+		t.Fatal(err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not admit after a reading returned")
+	}
+}
+
+func TestStaleReadingIsNotUsed(t *testing.T) {
+	now := time.Now()
+	src := newMachineCapacity(
+		&fakeCapacitySource{reading: CapacityReading{
+			Available: true, FreeCPU: 16, Age: 31 * time.Second, TakenAt: now,
+		}},
+		func() CapacityReading { return CapacityReading{Available: false} },
+		func() time.Time { return now },
+		30*time.Second,
+		time.Hour, // stay in the wait, do not fall back
+	)
+	got, err := src.Read()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lease.Release()
-	if warned != 1 {
-		t.Fatalf("Unavailable called %d times, want 1", warned)
+	if got.Available {
+		t.Fatal("stale reading was treated as available")
+	}
+	needs, _ := ParseCapacityNeeds("cpu=4")
+	if ok, _ := got.Fits(needs); ok {
+		t.Fatal("stale reading admitted cpu=4")
+	}
+}
+
+func TestFallbackHostLoadAdmitsWhenItFits(t *testing.T) {
+	now := time.Now()
+	src := newMachineCapacity(
+		&fakeCapacitySource{reading: CapacityReading{Available: false}},
+		func() CapacityReading {
+			return CapacityReading{Available: true, FreeCPU: 8, FromHost: true, TakenAt: now}
+		},
+		func() time.Time { return now },
+		30*time.Second,
+		0,
+	)
+	got, err := src.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Available || !got.FromHost {
+		t.Fatalf("fallback reading = %+v, want available host reading", got)
+	}
+	needs, _ := ParseCapacityNeeds("cpu=4")
+	if ok, reason := got.Fits(needs); !ok {
+		t.Fatalf("host reading with 8 free cores refused cpu=4: %s", reason)
+	}
+
+	tight := newMachineCapacity(
+		&fakeCapacitySource{reading: CapacityReading{Available: false}},
+		func() CapacityReading {
+			return CapacityReading{Available: true, FreeCPU: 0.2, FromHost: true, TakenAt: now}
+		},
+		func() time.Time { return now },
+		30*time.Second,
+		0,
+	)
+	got, err = tight.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := got.Fits(needs); ok {
+		t.Fatal("host reading with 0.2 free cores admitted cpu=4")
+	}
+}
+
+func TestLoadmonDownWaitsBeforeFallback(t *testing.T) {
+	now := time.Now()
+	clock := now
+	src := newMachineCapacity(
+		&fakeCapacitySource{reading: CapacityReading{Available: false}},
+		func() CapacityReading {
+			return CapacityReading{Available: true, FreeCPU: 16, FromHost: true}
+		},
+		func() time.Time { return clock },
+		30*time.Second,
+		30*time.Second,
+	)
+	got, err := src.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Available {
+		t.Fatal("fell back immediately; want waiting for a capacity reading")
+	}
+	clock = now.Add(31 * time.Second)
+	got, err = src.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Available || !got.FromHost {
+		t.Fatalf("after fallback delay reading = %+v, want host reading", got)
 	}
 }
 
@@ -193,6 +321,22 @@ func TestAHoldersLoadIsNotCountedTwice(t *testing.T) {
 	// third needs.
 	if st := admit(CapacityReading{Available: true, FreeCPU: 4}); st != StandingHolding {
 		t.Fatalf("third job against 4 free cores with the holders' load shown: standing %d, want holding", st)
+	}
+}
+
+func TestStarvedNoteOnAFailedJob(t *testing.T) {
+	st := &JobStatus{
+		State: JobFailed,
+		Impatience: &JobImpatience{
+			Use: &RunUse{Wall: 13 * time.Minute, CPU: 19 * time.Minute, Cores: 16, Load: 223},
+		},
+	}
+	if got := starvedNote(st); got != "starved" {
+		t.Fatalf("starvedNote = %q, want starved", got)
+	}
+	st.Impatience.Use.Load = 4
+	if got := starvedNote(st); got != "" {
+		t.Fatalf("idle failure starvedNote = %q, want empty", got)
 	}
 }
 

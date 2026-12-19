@@ -425,7 +425,7 @@ func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, er
 	}
 	src := e.capSource
 	if src == nil {
-		src = NewLoadmonSource()
+		src = NewMachineCapacity()
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -449,7 +449,7 @@ func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, er
 		Unavailable: func(endpoint string) {
 			e.capWarnOnce.Do(func() {
 				e.outputMu.Lock()
-				fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; admitting work without capacity check\n", endpoint)
+				fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; %s\n", endpoint, waitingForCapacityReading)
 				e.outputMu.Unlock()
 			})
 		},

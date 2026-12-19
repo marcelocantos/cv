@@ -6,3 +6,7 @@
 package cv
 
 func systemTotalMemory() int64 { return 0 }
+
+func systemFreeMemory() int64 { return 0 }
+
+func systemFreeDisk() int64 { return 0 }

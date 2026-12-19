@@ -9,6 +9,19 @@ package cv
 #include <libproc.h>
 #include <sys/resource.h>
 #include <mach/mach_time.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <mach/vm_statistics.h>
+
+static int cv_free_mem(uint64_t *bytes) {
+	mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+	vm_statistics64_data_t vm;
+	if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) {
+		return -1;
+	}
+	*bytes = (uint64_t)(vm.free_count + vm.inactive_count + vm.speculative_count) * (uint64_t)vm_page_size;
+	return 0;
+}
 
 static int cv_pid_cpu(int pid, uint64_t *self, uint64_t *children) {
 	struct rusage_info_v2 ri;
@@ -87,4 +100,12 @@ func loadAverage() (float64, error) {
 		return 0, fmt.Errorf("vm.loadavg: %v", err)
 	}
 	return float64(la.Ldavg[0]) / float64(la.Fscale), nil
+}
+
+func systemFreeMemory() int64 {
+	var n C.uint64_t
+	if C.cv_free_mem(&n) != 0 {
+		return 0
+	}
+	return int64(n)
 }
