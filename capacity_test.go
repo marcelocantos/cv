@@ -515,9 +515,27 @@ func TestUnknownHeadNeedsDoNotBlockAFittingWaiter(t *testing.T) {
 	smallNeeds := CapacityNeeds{CPUCores: 2}
 	small := enqueueNeeds(t, l, 0, smallNeeds)
 	reading := CapacityReading{Available: true, FreeCPU: 16}
-	advanceRenewing(t, l, clock, 6*time.Hour, head, small)
+	if head == 0 {
+		t.Fatal("missing unknown head")
+	}
 	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
-		t.Fatalf("unknown head needs: later waiter should pass: (%d, %v)", st, err)
+		t.Fatalf("unknown head needs before the drain: later waiter should pass: (%d, %v)", st, err)
+	}
+}
+
+func TestUnknownHeadDrainsAfterTenMinutesWithNoHolders(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	head, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "old-binary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 16}
+	advanceRenewing(t, l, clock, capacityHeadDrainAfter, head, small)
+	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("unknown head after 10 min: later waiter standing (%d, %q, %v), want waiting", st, reason, err)
 	}
 }
 
@@ -574,7 +592,7 @@ func TestRequeueKeepsOriginalCapacityAge(t *testing.T) {
 	}
 }
 
-func TestZeroHoldersBackfillEvenAfterHeadHasWaited(t *testing.T) {
+func TestZeroHoldersDoNotBackfillAfterHeadHasDrained(t *testing.T) {
 	clock := newFakeClock()
 	l := testLedger(t, clock)
 	headNeeds := CapacityNeeds{CPUCores: 6}
@@ -585,9 +603,16 @@ func TestZeroHoldersBackfillEvenAfterHeadHasWaited(t *testing.T) {
 	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
 		t.Fatalf("head: (%d, %v)", st, err)
 	}
-	advanceRenewing(t, l, clock, capacityHeadDrainAfter+time.Second, head, small)
 	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
-		t.Fatalf("0 holders: later waiter should backfill: (%d, %v)", st, err)
+		t.Fatalf("0 holders before the drain: later waiter should backfill: (%d, %v)", st, err)
+	}
+	if err := l.End(small); err != nil {
+		t.Fatal(err)
+	}
+	small = enqueueNeeds(t, l, 0, smallNeeds)
+	advanceRenewing(t, l, clock, capacityHeadDrainAfter+time.Second, head, small)
+	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("0 holders after the drain: later waiter standing (%d, %q, %v), want waiting", st, reason, err)
 	}
 }
 

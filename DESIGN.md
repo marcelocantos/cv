@@ -934,10 +934,9 @@ order and check live free capacity from `loadmon`
 serial, and concurrency after that is bounded by the cpu and mem claims.
 A later waiter that fits may pass a head that does not, until the
 head has waited ten minutes. After that, later waiters are not
-admitted while any holder remains, so the machine drains until the
-head fits. With no holders, a later waiter that fits may still pass:
-nothing cv holds is keeping the head from starting. A head whose
-needs were never stored is treated the same way. A holder's claim counts for three
+admitted until the head fits or leaves, so the machine drains to
+the head. A head whose needs were never stored is treated the same
+way. A holder's claim counts for three
 minutes (`CV_CAPACITY_CLAIM_TTL` overrides this), then the reading is
 trusted. A reading older than 30 seconds is stale. A missing or null sample age is
 no reading. Without a fresh reading the job waits, and `cv -status` says

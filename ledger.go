@@ -1657,11 +1657,12 @@ func capacityClaimTTL() time.Duration {
 }
 
 // Once the head of the capacity queue has waited this long, later
-// waiters are not admitted while any holder remains. The machine
-// drains until the head fits. With no holders, a later waiter that
-// fits may still pass a head that does not: nothing cv holds is
-// keeping the head from starting. Oversize needs are rejected when
-// they are parsed, so a stored head can fit this machine.
+// waiters are not admitted until the head fits or leaves. The machine
+// drains to the head. Letting a fitting waiter pass when no cv holder
+// remains would refill the machine whenever outside load keeps the
+// head from starting, and the head would wait without bound again.
+// Oversize needs are rejected when they are parsed, so a stored head
+// can fit this machine.
 const capacityHeadDrainAfter = 10 * time.Minute
 
 func waiterNeedsJSON(needs CapacityNeeds) string {
@@ -1790,10 +1791,10 @@ func firstAdmitted(grants []capacityGrant) capacityGrant {
 // left after the current holders' grants. The head is admitted first when
 // it fits. A later waiter that fits may pass a head that does not, until
 // the head has waited capacityHeadDrainAfter. After that, later waiters
-// wait while any holder remains, so the machine drains to the head. A
-// head whose needs were never stored is treated the same way: its own
-// process still admits it when it fits. With no holders, a fitting
-// waiter may pass. It returns, while the waiter waits, why.
+// wait until the head fits or leaves, so the machine drains to the head.
+// A head whose needs were never stored is treated the same way: its own
+// process still admits it when it fits. It returns, while the waiter
+// waits, why.
 func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs CapacityNeeds) (Standing, string, error) {
 	var standing Standing
 	var reason string
@@ -1823,8 +1824,6 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		}
 
 		var grants []capacityGrant
-		var holderNeeds []CapacityNeeds
-		unknownHolder := false
 		rows, err := tx.Query(`SELECT capacity, COALESCE(admitted_at, '') FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts+` ORDER BY admitted_at, id`,
 			capacityPoolName, leaseHolding, boot, now)
 		if err != nil {
@@ -1839,10 +1838,8 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 			}
 			g, ok := parseCapacityRecord(text)
 			if !ok || g.Needs.Empty() {
-				unknownHolder = true
 				continue
 			}
-			holderNeeds = append(holderNeeds, g.Needs)
 			if grantStillClaimed(g, now, admittedAt, wall) {
 				grants = append(grants, g)
 			}
@@ -1875,8 +1872,7 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 				reason = "higher-priority work queued ahead"
 			} else {
 				waited := time.Duration(now-headQueued) * time.Millisecond
-				holdersRemain := unknownHolder || len(holderNeeds) > 0
-				if waited >= capacityHeadDrainAfter && holdersRemain {
+				if waited >= capacityHeadDrainAfter {
 					reason = "draining capacity for the head of the queue"
 				} else {
 					admit = true
