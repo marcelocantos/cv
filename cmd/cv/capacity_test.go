@@ -260,6 +260,7 @@ func TestStatusShowsWaitingForCapacityReading(t *testing.T) {
 
 func TestStatusExplainsDrainAndFittingJobRunsBehindBlockedHead(t *testing.T) {
 	m := newMachine(t)
+	m.admission(implicitOn)
 	dir := m.project(`
 !large [needs: cpu=100%]:
     touch SHARED/large
@@ -274,6 +275,9 @@ func TestStatusExplainsDrainAndFittingJobRunsBehindBlockedHead(t *testing.T) {
 		out, err := m.cv(dir, "-status", id).CombinedOutput()
 		if err != nil {
 			t.Fatalf("status %s: %v: %s", id, err, out)
+		}
+		if strings.Contains(string(out), "may be deadlocked") {
+			t.Fatalf("slot warning hid the capacity wait: %s", out)
 		}
 		return string(out)
 	}

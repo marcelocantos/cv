@@ -90,7 +90,9 @@ func PossibleDeadlocks(snaps []PoolSnapshot) map[string]string {
 	found := map[string]string{}
 	after := deadlockAfter().Milliseconds()
 	for _, p := range snaps {
-		if len(p.Holders) < p.Size || len(p.Waiters) == 0 {
+		// A capacity queue has no slots to exhaust. Its waiters report
+		// the measured shortage and drain time instead.
+		if p.Size <= 0 || len(p.Holders) < p.Size || len(p.Waiters) == 0 {
 			continue
 		}
 		groups := make([][]int, len(p.Waiters))
