@@ -933,10 +933,13 @@ order and check live free capacity from `loadmon`
 `CV_LOADMON_URL`). `sys:capacity` is not a size-1 lock: admission is
 serial, and concurrency after that is bounded by the cpu and mem claims.
 A later waiter that fits may pass a head that does not, until the
-head has waited ten minutes. After that, later waiters are not
-admitted until the head fits or leaves, so the machine drains to
-the head. A head whose needs were never stored is treated the same
-way. A holder's claim counts for three
+head has waited ten minutes. Then cv stops admitting later jobs for
+at most 20 minutes and 30 seconds, enough for a 20-minute job to
+finish and its load to clear the monitor. After the first observation
+of zero holders, this drain ends within 30 seconds even if outside
+load still blocks the head. The cycle repeats with ten minutes of
+backfill. A head with unknown needs gets the same bounded protection.
+A holder's claim counts for three
 minutes (`CV_CAPACITY_CLAIM_TTL` overrides this), then the reading is
 trusted. A reading older than 30 seconds is stale. A missing or null sample age is
 no reading. Without a fresh reading the job waits, and `cv -status` says

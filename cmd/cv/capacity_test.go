@@ -4,13 +4,17 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestNeedsHoldsWorkUntilCapacityReturns(t *testing.T) {
@@ -252,6 +256,63 @@ func TestStatusShowsWaitingForCapacityReading(t *testing.T) {
 		st, _ := m.cv(dir, "-status", id).CombinedOutput()
 		return strings.Contains(string(st), "waiting for capacity reading")
 	})
+}
+
+func TestStatusExplainsDrainAndFittingJobRunsBehindBlockedHead(t *testing.T) {
+	m := newMachine(t)
+	dir := m.project(`
+!large [needs: cpu=100%]:
+    touch SHARED/large
+!small [needs: cpu=25%]:
+    touch SHARED/small
+`)
+	t.Setenv("CV_LOADMON_URL", "http://127.0.0.1:0")
+	t.Setenv("CV_CAPACITY_FALLBACK_AFTER", "0s")
+	t.Setenv("CV_HOST_LOAD", fmt.Sprint(float64(runtime.NumCPU())/2))
+	head := m.detach(dir, "large")
+	status := func(id string) string {
+		out, err := m.cv(dir, "-status", id).CombinedOutput()
+		if err != nil {
+			t.Fatalf("status %s: %v: %s", id, err, out)
+		}
+		return string(out)
+	}
+	waitFor(t, "head to report the shortage", func() bool {
+		return strings.Contains(status(head), "50% free < 100% needed")
+	})
+	// Advance only the queue age in this machine's private ledger.
+	db, err := sql.Open("sqlite3", filepath.Join(m.root, "state", "ledger.db")+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	age := func(d time.Duration) {
+		if _, err := db.Exec(`UPDATE lease SET queued_up_ms = queued_up_ms - ?
+			WHERE pool = 'sys:capacity' AND job_id = ? AND state = 'waiting'`, d.Milliseconds(), head); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age(10 * time.Minute)
+	small := m.detach(dir, "small")
+	waitFor(t, "both jobs to explain the drain", func() bool {
+		for _, id := range []string{head, small} {
+			s := status(id)
+			if !strings.Contains(s, "queue head job "+head+" ") || !strings.Contains(s, "check outside load") || !strings.Contains(s, "draining for at most") || !strings.Contains(s, "50% free < 100% needed") {
+				return false
+			}
+		}
+		return true
+	})
+	if m.exists("small") {
+		t.Fatal("small job ran during the drain")
+	}
+	age(21 * time.Minute)
+	waitFor(t, "small job to pass the blocked head", func() bool {
+		return m.exists("small") && strings.Contains(status(head), "fitting jobs may pass")
+	})
+	if code, log := m.wait(dir, small); code != 0 || m.exists("large") {
+		t.Fatalf("unexpected admission: small exit %d, large ran %v: %s", code, m.exists("large"), log)
+	}
 }
 
 func TestInvalidNeedsAnnotationIsRejected(t *testing.T) {

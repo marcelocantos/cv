@@ -689,8 +689,9 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	}
 
 	// Each job's own end-of-job notice is sent after its end is visible.
-	// Wait for those notices themselves, not a wall-clock budget: under
-	// load the jobs still finish, and the recorder writes when they do.
+	// Wait for the notices, but fail with a count if a delivery never
+	// arrives, instead of hanging the whole suite until its timeout.
+	deadline := time.Now().Add(notifyClaimTTL)
 	for {
 		files, _ := filepath.Glob(filepath.Join(sent, "msg.*"))
 		n := 0
@@ -701,6 +702,9 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 		}
 		if n == 11 {
 			break
+		}
+		if n > 11 || time.Now().After(deadline) {
+			t.Fatalf("recorded %d end-of-job notices, want 11", n)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

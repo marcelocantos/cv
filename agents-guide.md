@@ -334,9 +334,12 @@ satisfies the requirement. A need larger than the machine is rejected.
 `sys:capacity` is not a size-1 pool: several jobs that fit run together,
 bounded by their cpu and mem claims. A later waiter that fits may pass a
 head that does not, including a head whose needs were never stored. After
-the head has waited two minutes, later waiters are held only until ten
-minutes, and again for two minutes every fifteen, and only while a holder
-could still free room for the head. A reading older than 30 seconds, a missing sample
+ten minutes, cv holds later jobs back for up to 20 minutes and 30 seconds.
+Once cv sees no capacity holders, that wait ends within 30 seconds.
+The cycle repeats with ten minutes of backfill. Check `cv -status` for
+the head job, its shortfall and the remaining drain time. If there are
+no holders, check outside load and tell the machine owner if it persists.
+A reading older than 30 seconds, a missing sample
 age, or a failed health check is no reading. If loadmon is unavailable
 or stale, the job waits and `cv -status` says `waiting for capacity
 reading`; it is not admitted unchecked. If loadmon stays down, cv falls

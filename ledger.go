@@ -1639,6 +1639,8 @@ type capacityGrant struct {
 	Free        CapacityReading `json:"free"`
 	GrantedUpMS int64           `json:"granted_up_ms,omitempty"`
 	Version     string          `json:"version,omitempty"`
+	// A waiting head records when this drain first ran out of holders.
+	EmptySinceMS int64 `json:"empty_since_ms,omitempty"`
 }
 
 // A holder that has just started has not yet shown its load in the
@@ -1656,14 +1658,43 @@ func capacityClaimTTL() time.Duration {
 	return envDuration(capacityClaimTTLEnv, defaultCapacityClaimTTL)
 }
 
-// Once the head of the capacity queue has waited this long, later
-// waiters are not admitted until the head fits or leaves. The machine
-// drains to the head. Letting a fitting waiter pass when no cv holder
-// remains would refill the machine whenever outside load keeps the
-// head from starting, and the head would wait without bound again.
-// Oversize needs are rejected when they are parsed, so a stored head
-// can fit this machine.
-const capacityHeadDrainAfter = 10 * time.Minute
+// Give smaller jobs ten minutes to pass, then allow a last 20-minute
+// filler to finish (TestSteadySmallJobsDoNotStarveALargeHead) and one
+// sample lifetime for its load to disappear. Repeat even if a holder
+// never exits. A head that fits always wins, including during backfill.
+const (
+	capacityHeadDrainAfter = 10 * time.Minute
+	capacityDrainLimit     = 20*time.Minute + defaultCapacityMaxAge
+)
+
+// drainRemaining runs under the admission write lock. Once the last
+// holder leaves, protect against a stale low reading for one sample
+// lifetime, then let fitting jobs through for the rest of this cycle.
+// Record that observation on the head so another poller (or the first
+// new holder) cannot restart the grace period. Count live holders even
+// after their claims expire.
+func drainRemaining(tx *sql.Tx, id, queued, now int64, head capacityGrant, holders int) (time.Duration, error) {
+	waited := time.Duration(now-queued) * time.Millisecond
+	elapsed := waited%(capacityHeadDrainAfter+capacityDrainLimit) - capacityHeadDrainAfter
+	if elapsed < 0 {
+		return 0, nil
+	}
+	left := capacityDrainLimit - elapsed
+	if head.EmptySinceMS < now-elapsed.Milliseconds() {
+		if holders > 0 {
+			return left, nil
+		}
+		head.EmptySinceMS = now
+		data, err := json.Marshal(head)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`UPDATE lease SET capacity = ? WHERE id = ?`, string(data), id); err != nil {
+			return 0, err
+		}
+	}
+	return min(left, defaultCapacityMaxAge-time.Duration(now-head.EmptySinceMS)*time.Millisecond), nil
+}
 
 func waiterNeedsJSON(needs CapacityNeeds) string {
 	if needs.Empty() {
@@ -1779,8 +1810,13 @@ func unclaimed(reading CapacityReading, grants []capacityGrant) CapacityReading 
 // order is enqueue order, and backfill can admit a later id first.
 func firstAdmitted(grants []capacityGrant) capacityGrant {
 	best := grants[0]
+	// Legacy grants have no uptime. Keep the query's admitted_at order
+	// when the earliest grant predates that field.
+	if best.GrantedUpMS == 0 {
+		return best
+	}
 	for _, g := range grants[1:] {
-		if g.GrantedUpMS > 0 && (best.GrantedUpMS == 0 || g.GrantedUpMS < best.GrantedUpMS) {
+		if g.GrantedUpMS > 0 && g.GrantedUpMS < best.GrantedUpMS {
 			best = g
 		}
 	}
@@ -1789,12 +1825,8 @@ func firstAdmitted(grants []capacityGrant) capacityGrant {
 
 // tryAdmitCapacity admits waiter id when its needs fit what reading has
 // left after the current holders' grants. The head is admitted first when
-// it fits. A later waiter that fits may pass a head that does not, until
-// the head has waited capacityHeadDrainAfter. After that, later waiters
-// wait until the head fits or leaves, so the machine drains to the head.
-// A head whose needs were never stored is treated the same way: its own
-// process still admits it when it fits. It returns, while the waiter
-// waits, why.
+// it fits. A later waiter can pass a blocked or unknown head outside
+// the bounded drain windows. While the waiter waits, it returns why.
 func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs CapacityNeeds) (Standing, string, error) {
 	var standing Standing
 	var reason string
@@ -1802,10 +1834,10 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		now := l.uptimeMS()
 		boot := l.clock.BootID()
 
-		var state, stored string
+		var state, stored, headJob string
 		var priority, queuedUp, expires int64
-		err := tx.QueryRow(`SELECT state, priority, queued_up_ms, expires_up_ms, capacity FROM lease WHERE id = ? AND `+leaseCounts,
-			id, boot, now).Scan(&state, &priority, &queuedUp, &expires, &stored)
+		err := tx.QueryRow(`SELECT state, priority, queued_up_ms, expires_up_ms, capacity, job_id FROM lease WHERE id = ? AND `+leaseCounts,
+			id, boot, now).Scan(&state, &priority, &queuedUp, &expires, &stored, &headJob)
 		if errors.Is(err, sql.ErrNoRows) {
 			standing = StandingLapsed
 			return nil
@@ -1818,12 +1850,14 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 			return nil
 		}
 		if stored == "" && !needs.Empty() {
-			if _, err := tx.Exec(`UPDATE lease SET capacity = ? WHERE id = ? AND state = ?`, waiterNeedsJSON(needs), id, leaseWaiting); err != nil {
+			stored = waiterNeedsJSON(needs)
+			if _, err := tx.Exec(`UPDATE lease SET capacity = ? WHERE id = ? AND state = ?`, stored, id, leaseWaiting); err != nil {
 				return err
 			}
 		}
 
 		var grants []capacityGrant
+		holders := 0
 		rows, err := tx.Query(`SELECT capacity, COALESCE(admitted_at, '') FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts+` ORDER BY admitted_at, id`,
 			capacityPoolName, leaseHolding, boot, now)
 		if err != nil {
@@ -1831,6 +1865,7 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		}
 		wall := l.clock.Wall()
 		for rows.Next() {
+			holders++
 			var text, admittedAt string
 			if err := rows.Scan(&text, &admittedAt); err != nil {
 				rows.Close()
@@ -1857,25 +1892,44 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		}
 		atHead := len(queue) > 0 && queue[0] == id
 		admit := fits && atHead
-		if fits && !atHead && len(queue) > 0 {
-			var headCap string
-			var headQueued int64
-			if err := tx.QueryRow(`SELECT capacity, queued_up_ms FROM lease WHERE id = ?`, queue[0]).Scan(&headCap, &headQueued); err != nil {
-				return err
+		if !admit && len(queue) > 0 && (atHead || fits) {
+			headCap, headQueued := stored, queuedUp
+			if !atHead {
+				if err := tx.QueryRow(`SELECT capacity, queued_up_ms, job_id FROM lease WHERE id = ?`, queue[0]).Scan(&headCap, &headQueued, &headJob); err != nil {
+					return err
+				}
 			}
-			head, known := parseCapacityRecord(headCap)
-			headFits := false
-			if known && !head.Needs.Empty() {
-				headFits, _, _ = left.fitsDetail(head.Needs)
+			head, _ := parseCapacityRecord(headCap)
+			if atHead {
+				head.Needs = needs
+			}
+			headFits, shortage, _ := left.fitsDetail(head.Needs)
+			if head.Needs.Empty() {
+				headFits, shortage = false, "unknown needs"
 			}
 			if headFits {
 				reason = "higher-priority work queued ahead"
 			} else {
-				waited := time.Duration(now-headQueued) * time.Millisecond
-				if waited >= capacityHeadDrainAfter {
-					reason = "draining capacity for the head of the queue"
-				} else {
-					admit = true
+				remaining, err := drainRemaining(tx, queue[0], headQueued, now, head, holders)
+				if err != nil {
+					return err
+				}
+				admit = fits && remaining <= 0
+				if reading.Available && !admit {
+					load := fmt.Sprintf("%d cv capacity holders", holders)
+					if holders == 0 {
+						load = "no cv capacity holders, check outside load"
+					}
+					who := fmt.Sprintf("lease %d", queue[0])
+					if headJob != "" {
+						who = "job " + headJob
+					}
+					reason = fmt.Sprintf("queue head %s needs capacity (%s, %s)", who, shortage, load)
+					if remaining > 0 {
+						reason += fmt.Sprintf(", draining for at most %s", (remaining + time.Second - time.Millisecond).Truncate(time.Second))
+					} else {
+						reason += ", fitting jobs may pass"
+					}
 				}
 			}
 		}
