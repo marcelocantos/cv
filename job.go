@@ -478,6 +478,7 @@ func EnterJob() (finish func(exitCode int)) {
 	// The job watches how long it takes, and says so when that is longer
 	// than it should be (impatience.go).
 	stopWatch := startJobWatch(jobID, dir)
+	stopBusy := startBusySampler(dir)
 
 	// Serialize shutdown between SIGTERM and normal return so SIGTERM never
 	// calls os.Exit mid-webhook-delivery while holding a 30 s delivery claim.
@@ -502,6 +503,7 @@ func EnterJob() (finish func(exitCode int)) {
 	}()
 
 	return func(exitCode int) {
+		stopBusy()
 		stopWatch()
 		signal.Stop(sigCh)
 		close(doneCh)
@@ -625,10 +627,64 @@ func starvedNote(st *JobStatus) string {
 		return ""
 	}
 	u := st.Impatience.Use
-	if u.Cores > 0 && u.Load > float64(u.Cores) {
+	if u.BusyPct >= 90 {
 		return "starved"
 	}
+	if dir, err := jobDir(st.ID); err == nil {
+		if pct, ok := readBusyPct(dir); ok && pct >= 90 {
+			return "starved"
+		}
+	}
 	return ""
+}
+
+const cpuBusyFile = "cpu_busy"
+
+func readBusyPct(dir string) (float64, bool) {
+	data, err := os.ReadFile(filepath.Join(dir, cpuBusyFile))
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(data)), 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// startBusySampler records the machine's CPU utilisation during the run
+// so a failed job can say it was starved from samples taken while it ran.
+func startBusySampler(dir string) func() {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var max float64
+		sample := func() {
+			pct, err := hostCPUBusyPercent()
+			if err != nil {
+				return
+			}
+			if pct > max {
+				max = pct
+				_ = os.WriteFile(filepath.Join(dir, cpuBusyFile), []byte(strconv.FormatFloat(max, 'f', 1, 64)), 0o600)
+			}
+		}
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				sample()
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
+	}
 }
 
 // jobIsRunningWithLedger reports whether the job holds a live lease in the ledger.

@@ -15,8 +15,13 @@ import (
 
 func TestNeedsHoldsWorkUntilCapacityReturns(t *testing.T) {
 	var mu sync.Mutex
-	freeBytes := int64(2 * 1024 * 1024 * 1024) // 2 GiB (short of 8 GiB)
+	freeBytes := int64(256 * 1024 * 1024) // 256 MiB (short of 1 GiB)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"state":"ok","sample_age_seconds":0.5}`)
+			return
+		}
 		if r.URL.Path != "/v1/pressure" {
 			http.NotFound(w, r)
 			return
@@ -31,7 +36,7 @@ func TestNeedsHoldsWorkUntilCapacityReturns(t *testing.T) {
 
 	m := newMachine(t)
 	dir := m.project(`
-!heavy [needs: mem=8G]:
+!heavy [needs: mem=1G]:
     touch SHARED/ran
 `)
 	logFile := m.shared("heavy.log")
@@ -54,12 +59,12 @@ func TestNeedsHoldsWorkUntilCapacityReturns(t *testing.T) {
 		return strings.Contains(string(data), "is waiting for capacity")
 	})
 	if m.exists("ran") {
-		t.Fatal("heavy ran while free memory was below 8G")
+		t.Fatal("heavy ran while free memory was below 1G")
 	}
 
 	// Free up memory -> heavy must start and finish.
 	mu.Lock()
-	freeBytes = 16 * 1024 * 1024 * 1024
+	freeBytes = 2 * 1024 * 1024 * 1024
 	mu.Unlock()
 
 	if err := cmd.Wait(); err != nil {
@@ -80,7 +85,7 @@ func TestNeedsWaitsWhenLoadmonUnavailable(t *testing.T) {
 
 	m := newMachine(t)
 	dir := m.project(`
-!one [needs: cpu=4]:
+!one [needs: cpu=1]:
     touch SHARED/one
 `)
 	logFile := m.shared("one.log")
@@ -142,7 +147,7 @@ func TestNeedsFallbackHostLoadWaitsWhenCPUIsShort(t *testing.T) {
 
 	m := newMachine(t)
 	dir := m.project(`
-!one [needs: cpu=4]:
+!one [needs: cpu=1]:
     touch SHARED/one
 `)
 	logFile := m.shared("short.log")
@@ -227,7 +232,7 @@ func TestStatusShowsWaitingForCapacityReading(t *testing.T) {
 
 	m := newMachine(t)
 	dir := m.project(`
-!one [needs: cpu=4]:
+!one [needs: cpu=1]:
     sleep 30
 `)
 	id := ""
@@ -255,5 +260,14 @@ func TestInvalidNeedsAnnotationIsRejected(t *testing.T) {
 	out, err := m.cv(dir, "bad").CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "unknown resource") {
 		t.Fatalf("want unknown resource error, got %v\n%s", err, out)
+	}
+}
+
+func TestImpossibleCPUNeedIsRejected(t *testing.T) {
+	m := newMachine(t)
+	dir := m.project("!bad [needs: cpu=999]:\n    true\n")
+	out, err := m.cv(dir, "bad").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "exceeds this machine") {
+		t.Fatalf("want impossible cpu need rejected, got %v\n%s", err, out)
 	}
 }

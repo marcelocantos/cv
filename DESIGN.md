@@ -925,17 +925,25 @@ annotation does not make its target stale.
 ```
 
 `[needs: <spec>]` declares free machine resources required before a
-recipe starts (`mem=<size>`, `cpu=<cores|pct%>`, `disk=<size>`). Waiters
+recipe starts (`mem=<size>`, `cpu=<cores|pct%>`, `disk=<size>`). A need
+larger than the machine is rejected when it is parsed. Waiters
 queue on the ledger's `sys:capacity` pool in `--priority` (plus aging)
 order and check live free capacity from `loadmon`
 (`GET http://127.0.0.1:18746/v1/pressure`, overridable via
-`CV_LOADMON_URL`). A reading older than 30 seconds is stale. Without a
-fresh reading the job waits, and `cv -status` says `waiting for capacity
-reading`. If loadmon stays down, cv falls back to its own host-load
-measurement rather than admitting the work unchecked. A recipe or test
-timeout is wall clock, so time spent starved after the step has started
-counts against it; a failed job whose run saw load above the core count
-records `starved`. For ad-hoc commands, `--needs` provides the same gate.
+`CV_LOADMON_URL`). `sys:capacity` is not a size-1 lock: admission is
+serial, and concurrency after that is bounded by the cpu and mem claims.
+A later waiter that fits may pass a head that does not, unless the head
+has waited two minutes and a holder could still free room for it. A
+holder's claim counts for 90 seconds, then the reading is trusted. A
+reading older than 30 seconds is stale. A missing or null sample age is
+no reading. Without a fresh reading the job waits, and `cv -status` says
+`waiting for capacity reading`. If loadmon stays down, cv falls back to
+its own CPU-utilisation measurement rather than admitting the work
+unchecked, and does not preempt holders on that fallback reading. A
+recipe or test timeout is wall clock, so time spent starved after the
+step has started counts against it; a failed job whose run sampled CPU
+utilisation at or above 90% records `starved`. For ad-hoc commands,
+`--needs` provides the same gate.
 
 ### Preemption
 

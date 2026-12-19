@@ -326,10 +326,11 @@ func loadImpatienceConfig() (impatienceConfig, error) {
 
 // RunUse is what a run used of the machine.
 type RunUse struct {
-	Wall  time.Duration `json:"wall" jsonschema:"the run's time, in nanoseconds"`
-	CPU   time.Duration `json:"cpu" jsonschema:"CPU time used by the job and every process below it, in nanoseconds"`
-	Cores int           `json:"cores" jsonschema:"the machine's cores"`
-	Load  float64       `json:"load,omitempty" jsonschema:"the machine's one-minute load average when it was measured"`
+	Wall    time.Duration `json:"wall" jsonschema:"the run's time, in nanoseconds"`
+	CPU     time.Duration `json:"cpu" jsonschema:"CPU time used by the job and every process below it, in nanoseconds"`
+	Cores   int           `json:"cores" jsonschema:"the machine's cores"`
+	Load    float64       `json:"load,omitempty" jsonschema:"the machine's one-minute load average when it was measured"`
+	BusyPct float64       `json:"busy_pct,omitempty" jsonschema:"peak CPU utilisation sampled during the run, 0..100"`
 }
 
 // Busy is the share of the machine's cores the run kept busy.
@@ -896,6 +897,9 @@ func (w *jobWatch) use(wall time.Duration) *RunUse {
 	}
 	u := &RunUse{Wall: wall, CPU: cpu, Cores: runtime.NumCPU()}
 	u.Load, _ = loadAverage()
+	if pct, ok := readBusyPct(w.dir); ok {
+		u.BusyPct = pct
+	}
 	return u
 }
 

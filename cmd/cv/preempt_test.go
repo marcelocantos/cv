@@ -105,6 +105,11 @@ func TestPreemptPauseStopsAndResumesRecipeWhenCPUShort(t *testing.T) {
 	var mu sync.Mutex
 	cpuPercent := 10.0 // plenty of free CPU at start
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/health" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"state":"ok","sample_age_seconds":0.5}`)
+			return
+		}
 		if r.URL.Path != "/v1/pressure" {
 			http.NotFound(w, r)
 			return

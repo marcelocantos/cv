@@ -804,7 +804,11 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 				if len(parts) > 0 {
 					detail = strings.Join(parts, ", ")
 				}
-				fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%s\n", p.Name, p.Size, len(p.Holders), len(p.Waiters), detail)
+				size := fmt.Sprintf("%d", p.Size)
+				if p.Name == "sys:capacity" {
+					size = "-"
+				}
+				fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%s\n", p.Name, size, len(p.Holders), len(p.Waiters), detail)
 			}
 			w.Flush()
 			for _, p := range snaps {

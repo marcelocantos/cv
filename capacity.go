@@ -124,7 +124,30 @@ func ParseCapacityNeeds(spec string) (CapacityNeeds, error) {
 			return out, fmt.Errorf("unknown resource %q in [needs:]: want mem, cpu, or disk", key)
 		}
 	}
+	if err := out.withinMachine(); err != nil {
+		return CapacityNeeds{}, err
+	}
 	return out, nil
+}
+
+// withinMachine rejects a need the machine can never satisfy, so an
+// impossible waiter cannot freeze the capacity queue.
+func (n CapacityNeeds) withinMachine() error {
+	ncpu := float64(max(1, runtime.NumCPU()))
+	if n.CPUCores > ncpu {
+		return fmt.Errorf("[needs:] cpu=%g exceeds this machine's %g cores", n.CPUCores, ncpu)
+	}
+	if n.MemBytes > 0 {
+		if total := systemTotalMemory(); total > 0 && n.MemBytes > total {
+			return fmt.Errorf("[needs:] mem=%s exceeds this machine's %s of memory", formatBytes(n.MemBytes), formatBytes(total))
+		}
+	}
+	if n.DiskBytes > 0 {
+		if total := systemTotalDisk(); total > 0 && n.DiskBytes > total {
+			return fmt.Errorf("[needs:] disk=%s exceeds this machine's %s of disk", formatBytes(n.DiskBytes), formatBytes(total))
+		}
+	}
+	return nil
 }
 
 func parseByteSize(s string) (int64, error) {
@@ -402,7 +425,10 @@ func (s *loadmonSource) Read() (CapacityReading, error) {
 		return CapacityReading{Available: false}, err
 	}
 
-	age := s.sampleAge()
+	age, ok := s.sampleAge()
+	if !ok {
+		return CapacityReading{Available: false, TakenAt: time.Now()}, nil
+	}
 	if age > envDuration(capacityMaxAgeEnv, defaultCapacityMaxAge) {
 		return CapacityReading{Available: false, Age: age, TakenAt: time.Now()}, nil
 	}
@@ -433,47 +459,51 @@ func (s *loadmonSource) Read() (CapacityReading, error) {
 }
 
 type loadmonHealth struct {
+	State            string   `json:"state"`
 	SampleAgeSeconds *float64 `json:"sample_age_seconds"`
 }
 
-// sampleAge reads loadmon's sample age when /v1/health reports it. A
-// missing health endpoint leaves the age unknown: older fakes and a
-// pressure-only monitor still count as a reading taken now.
-func (s *loadmonSource) sampleAge() time.Duration {
+// sampleAge reads loadmon's sample age from /v1/health. A missing health
+// endpoint, a failed request, a null age, or an empty monitor is no
+// reading: treating those as age 0 admitted work against a blank sample.
+func (s *loadmonSource) sampleAge() (time.Duration, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), loadmonHTTPTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.baseURL+"/v1/health", nil)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0
+		return 0, false
 	}
 	var h loadmonHealth
 	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil || h.SampleAgeSeconds == nil {
-		return 0
+		return 0, false
+	}
+	if h.State == "empty" {
+		return 0, false
 	}
 	if *h.SampleAgeSeconds < 0 {
-		return 0
+		return 0, false
 	}
-	return time.Duration(*h.SampleAgeSeconds * float64(time.Second))
+	return time.Duration(*h.SampleAgeSeconds * float64(time.Second)), true
 }
 
 // hostCapacityReading is cv's own measure of free machine capacity, used
 // when loadmon has been missing or stale long enough to fall back.
 func hostCapacityReading() CapacityReading {
 	ncpu := max(1, runtime.NumCPU())
-	load, err := hostLoad()
+	busy, err := hostBusyCores()
 	if err != nil {
 		return CapacityReading{Available: false}
 	}
-	freeCPU := math.Max(0, float64(ncpu)-load)
-	freePct := math.Max(0, 100.0*(1.0-load/float64(ncpu)))
+	freeCPU := math.Max(0, float64(ncpu)-busy)
+	freePct := math.Max(0, 100.0*(1.0-busy/float64(ncpu)))
 	return CapacityReading{
 		Available:  true,
 		FreeMem:    systemFreeMemory(),
@@ -487,6 +517,12 @@ func hostCapacityReading() CapacityReading {
 }
 
 func hostLoad() (float64, error) {
+	return hostBusyCores()
+}
+
+// hostBusyCores is how many cores are busy. Tests may set CV_HOST_LOAD to
+// a busy-core count. Otherwise cv measures CPU utilisation over about 1 s.
+func hostBusyCores() (float64, error) {
 	if s := strings.TrimSpace(os.Getenv(hostLoadEnv)); s != "" {
 		v, err := strconv.ParseFloat(s, 64)
 		if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
@@ -494,7 +530,58 @@ func hostLoad() (float64, error) {
 		}
 		return v, nil
 	}
-	return loadAverage()
+	return cpuUtilisation()
+}
+
+var (
+	utilMu   sync.Mutex
+	utilAt   time.Time
+	utilBusy float64
+	utilErr  error
+)
+
+func cpuUtilisation() (float64, error) {
+	utilMu.Lock()
+	defer utilMu.Unlock()
+	if !utilAt.IsZero() && time.Since(utilAt) < 2*time.Second {
+		return utilBusy, utilErr
+	}
+	busy1, total1, err := cpuTicks()
+	if err != nil {
+		utilAt, utilBusy, utilErr = time.Now(), 0, err
+		return 0, err
+	}
+	time.Sleep(time.Second)
+	busy2, total2, err := cpuTicks()
+	if err != nil {
+		utilAt, utilBusy, utilErr = time.Now(), 0, err
+		return 0, err
+	}
+	if total2 <= total1 {
+		err = fmt.Errorf("cpu utilisation: no tick progress")
+		utilAt, utilBusy, utilErr = time.Now(), 0, err
+		return 0, err
+	}
+	ncpu := float64(max(1, runtime.NumCPU()))
+	frac := float64(busy2-busy1) / float64(total2-total1)
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	utilBusy = frac * ncpu
+	utilAt, utilErr = time.Now(), nil
+	return utilBusy, nil
+}
+
+func hostCPUBusyPercent() (float64, error) {
+	busy, err := hostBusyCores()
+	if err != nil {
+		return 0, err
+	}
+	ncpu := float64(max(1, runtime.NumCPU()))
+	return 100 * busy / ncpu, nil
 }
 
 func writeCapacityWait(reason string) {

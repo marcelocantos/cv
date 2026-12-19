@@ -11,6 +11,7 @@ package cv
 #include <mach/mach_time.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
+#include <mach/processor_info.h>
 #include <mach/vm_statistics.h>
 
 static int cv_free_mem(uint64_t *bytes) {
@@ -19,7 +20,31 @@ static int cv_free_mem(uint64_t *bytes) {
 	if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) {
 		return -1;
 	}
-	*bytes = (uint64_t)(vm.free_count + vm.inactive_count + vm.speculative_count) * (uint64_t)vm_page_size;
+	// free_count already includes speculative pages.
+	*bytes = (uint64_t)(vm.free_count + vm.inactive_count) * (uint64_t)vm_page_size;
+	return 0;
+}
+
+static int cv_cpu_ticks(uint64_t *busy, uint64_t *total) {
+	natural_t ncpu = 0;
+	processor_info_array_t info = NULL;
+	mach_msg_type_number_t count = 0;
+	if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &count) != KERN_SUCCESS) {
+		return -1;
+	}
+	uint64_t b = 0, t = 0;
+	for (natural_t i = 0; i < ncpu; i++) {
+		integer_t *cpu = info + (i * CPU_STATE_MAX);
+		uint64_t user = (uint64_t)cpu[CPU_STATE_USER];
+		uint64_t sys = (uint64_t)cpu[CPU_STATE_SYSTEM];
+		uint64_t idle = (uint64_t)cpu[CPU_STATE_IDLE];
+		uint64_t nice = (uint64_t)cpu[CPU_STATE_NICE];
+		b += user + sys + nice;
+		t += user + sys + nice + idle;
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)info, count * sizeof(integer_t));
+	*busy = b;
+	*total = t;
 	return 0;
 }
 
@@ -108,4 +133,12 @@ func systemFreeMemory() int64 {
 		return 0
 	}
 	return int64(n)
+}
+
+func cpuTicks() (busy, total uint64, err error) {
+	var b, t C.uint64_t
+	if C.cv_cpu_ticks(&b, &t) != 0 {
+		return 0, 0, fmt.Errorf("host_processor_info failed")
+	}
+	return uint64(b), uint64(t), nil
 }

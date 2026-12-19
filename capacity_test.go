@@ -4,6 +4,11 @@
 package cv
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -29,18 +34,18 @@ func (f *fakeCapacitySource) Set(r CapacityReading) {
 }
 
 func TestParseCapacityNeeds(t *testing.T) {
-	n, err := ParseCapacityNeeds("mem=8G cpu=4 disk=20G")
+	n, err := ParseCapacityNeeds("mem=512M cpu=1 disk=1G")
 	if err != nil {
 		t.Fatalf("ParseCapacityNeeds: %v", err)
 	}
-	if n.MemBytes != 8*1024*1024*1024 {
-		t.Errorf("MemBytes = %d, want 8 GiB", n.MemBytes)
+	if n.MemBytes != 512*1024*1024 {
+		t.Errorf("MemBytes = %d, want 512 MiB", n.MemBytes)
 	}
-	if n.CPUCores != 4 {
-		t.Errorf("CPUCores = %v, want 4", n.CPUCores)
+	if n.CPUCores != 1 {
+		t.Errorf("CPUCores = %v, want 1", n.CPUCores)
 	}
-	if n.DiskBytes != 20*1024*1024*1024 {
-		t.Errorf("DiskBytes = %d, want 20 GiB", n.DiskBytes)
+	if n.DiskBytes != 1024*1024*1024 {
+		t.Errorf("DiskBytes = %d, want 1 GiB", n.DiskBytes)
 	}
 
 	pct, err := ParseCapacityNeeds("cpu=50% mem=512M")
@@ -77,7 +82,7 @@ func TestAcquireCapacityHoldsUntilFreeAndRespectsPriority(t *testing.T) {
 	}
 
 	// Capacity short: neither is admitted.
-	needs, _ := ParseCapacityNeeds("mem=8G")
+	needs := CapacityNeeds{MemBytes: 8 * gib}
 	fits, _ := src.reading.Fits(needs)
 	if fits {
 		t.Fatal("2G should not fit 8G")
@@ -105,7 +110,7 @@ func TestAcquireCapacityHoldsUntilFreeAndRespectsPriority(t *testing.T) {
 }
 
 func TestFitsRefusesWorkWithoutACapacityReading(t *testing.T) {
-	needs, _ := ParseCapacityNeeds("cpu=4")
+	needs := CapacityNeeds{CPUCores: 4}
 	ok, reason := CapacityReading{Available: false}.Fits(needs)
 	if ok {
 		t.Fatal("unavailable reading admitted cpu=4")
@@ -118,7 +123,7 @@ func TestFitsRefusesWorkWithoutACapacityReading(t *testing.T) {
 func TestAcquireCapacityWaitsWhenLoadmonUnavailable(t *testing.T) {
 	l := testLedger(t, newFakeClock())
 	src := &fakeCapacitySource{reading: CapacityReading{Available: false}}
-	needs, _ := ParseCapacityNeeds("cpu=4")
+	needs := CapacityNeeds{CPUCores: 4}
 
 	done := make(chan *Lease, 1)
 	errc := make(chan error, 1)
@@ -177,7 +182,7 @@ func TestStaleReadingIsNotUsed(t *testing.T) {
 	if got.Available {
 		t.Fatal("stale reading was treated as available")
 	}
-	needs, _ := ParseCapacityNeeds("cpu=4")
+	needs := CapacityNeeds{CPUCores: 4}
 	if ok, _ := got.Fits(needs); ok {
 		t.Fatal("stale reading admitted cpu=4")
 	}
@@ -201,7 +206,7 @@ func TestFallbackHostLoadAdmitsWhenItFits(t *testing.T) {
 	if !got.Available || !got.FromHost {
 		t.Fatalf("fallback reading = %+v, want available host reading", got)
 	}
-	needs, _ := ParseCapacityNeeds("cpu=4")
+	needs := CapacityNeeds{CPUCores: 4}
 	if ok, reason := got.Fits(needs); !ok {
 		t.Fatalf("host reading with 8 free cores refused cpu=4: %s", reason)
 	}
@@ -259,7 +264,7 @@ func TestLoadmonDownWaitsBeforeFallback(t *testing.T) {
 func TestABurstIsAdmittedOnlyAsFarAsTheReadingGoes(t *testing.T) {
 	l := testLedger(t, newFakeClock())
 	reading := CapacityReading{Available: true, FreeCPU: 8}
-	needs, _ := ParseCapacityNeeds("cpu=4")
+	needs := CapacityNeeds{CPUCores: 4}
 	var ids []int64
 	for range 4 {
 		id, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "burst"})
@@ -300,7 +305,7 @@ func TestABurstIsAdmittedOnlyAsFarAsTheReadingGoes(t *testing.T) {
 // second time.
 func TestAHoldersLoadIsNotCountedTwice(t *testing.T) {
 	l := testLedger(t, newFakeClock())
-	needs, _ := ParseCapacityNeeds("cpu=4")
+	needs := CapacityNeeds{CPUCores: 4}
 	admit := func(reading CapacityReading) Standing {
 		t.Helper()
 		id, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "job"})
@@ -328,15 +333,16 @@ func TestStarvedNoteOnAFailedJob(t *testing.T) {
 	st := &JobStatus{
 		State: JobFailed,
 		Impatience: &JobImpatience{
-			Use: &RunUse{Wall: 13 * time.Minute, CPU: 19 * time.Minute, Cores: 16, Load: 223},
+			Use: &RunUse{Wall: 13 * time.Minute, CPU: 19 * time.Minute, Cores: 16, BusyPct: 95},
 		},
 	}
 	if got := starvedNote(st); got != "starved" {
 		t.Fatalf("starvedNote = %q, want starved", got)
 	}
-	st.Impatience.Use.Load = 4
+	st.Impatience.Use.BusyPct = 20
+	st.Impatience.Use.Load = 223
 	if got := starvedNote(st); got != "" {
-		t.Fatalf("idle failure starvedNote = %q, want empty", got)
+		t.Fatalf("load-average-only starvedNote = %q, want empty", got)
 	}
 }
 
@@ -361,5 +367,216 @@ func TestUnclaimedCapacity(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: unclaimed = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func enqueueNeeds(t *testing.T, l *Ledger, priority int, needs CapacityNeeds) int64 {
+	t.Helper()
+	id, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Priority: priority, Owner: "job", Needs: needs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func advanceRenewing(t *testing.T, l *Ledger, clock *fakeClock, d time.Duration, ids ...int64) {
+	t.Helper()
+	left := d
+	for left > 0 {
+		step := leaseRenewAfter
+		if step > left {
+			step = left
+		}
+		clock.up += step
+		clock.wall = clock.wall.Add(step)
+		left -= step
+		for _, id := range ids {
+			held, _, err := l.Renew(id, clock.up+leaseTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !held {
+				t.Fatalf("lease %d lapsed while advancing the clock", id)
+			}
+		}
+	}
+}
+
+func TestBackfillAdmitsALaterWaiterThatFits(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	headNeeds := CapacityNeeds{CPUCores: 6}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	head := enqueueNeeds(t, l, 0, headNeeds)
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 4}
+	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("head cpu=6 against 4 free: (%d, %v), want waiting", st, err)
+	}
+	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("later cpu=2 should pass a head that does not fit: (%d, %v)", st, err)
+	}
+}
+
+func TestHeadIsProtectedWhenHoldersCouldFreeRoom(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holderNeeds := CapacityNeeds{CPUCores: 2}
+	holder := enqueueNeeds(t, l, 0, holderNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 4}
+	if st, _, err := l.tryAdmitCapacity(holder, reading, holderNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("holder: (%d, %v)", st, err)
+	}
+	headNeeds := CapacityNeeds{CPUCores: 6}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	head := enqueueNeeds(t, l, 0, headNeeds)
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("head: (%d, %v), want waiting", st, err)
+	}
+	advanceRenewing(t, l, clock, capacityHeadProtectAfter, holder, head, small)
+	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("protected head: later waiter standing (%d, %q, %v), want waiting", st, reason, err)
+	}
+}
+
+func TestZeroHoldersBackfillEvenAfterHeadHasWaited(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	headNeeds := CapacityNeeds{CPUCores: 6}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	head := enqueueNeeds(t, l, 0, headNeeds)
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 4}
+	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("head: (%d, %v)", st, err)
+	}
+	advanceRenewing(t, l, clock, capacityHeadProtectAfter+time.Second, head, small)
+	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("0 holders: later waiter should backfill: (%d, %v)", st, err)
+	}
+}
+
+func TestClaimExpiresAfterLoadHasShown(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	needs := CapacityNeeds{CPUCores: 6}
+	id := enqueueNeeds(t, l, 0, needs)
+	admitReading := CapacityReading{Available: true, FreeCPU: 8}
+	if st, _, err := l.tryAdmitCapacity(id, admitReading, needs); err != nil || st != StandingHolding {
+		t.Fatalf("admit: (%d, %v)", st, err)
+	}
+	nextNeeds := CapacityNeeds{CPUCores: 3}
+	next := enqueueNeeds(t, l, 0, nextNeeds)
+	// Outside load fell: 5.6 free, but the 6-core claim still hides it.
+	hidden := CapacityReading{Available: true, FreeCPU: 5.6}
+	if st, _, err := l.tryAdmitCapacity(next, hidden, nextNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("fresh claim should still count: (%d, %v)", st, err)
+	}
+	advanceRenewing(t, l, clock, capacityClaimTTL, id, next)
+	if st, _, err := l.tryAdmitCapacity(next, hidden, nextNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("expired claim should not hide 5.6 free cores: (%d, %v)", st, err)
+	}
+}
+
+func TestSeveralSmallJobsThatFitAreAdmittedTogether(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	needs := CapacityNeeds{CPUCores: 1}
+	reading := CapacityReading{Available: true, FreeCPU: 8, FreeMem: 16 << 30}
+	var ids []int64
+	for range 4 {
+		ids = append(ids, enqueueNeeds(t, l, 0, needs))
+	}
+	holding := 0
+	for _, id := range ids {
+		st, _, err := l.tryAdmitCapacity(id, reading, needs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st == StandingHolding {
+			holding++
+		}
+	}
+	if holding != 4 {
+		t.Fatalf("%d of 4 cpu=1 jobs admitted together, want 4 (sys:capacity is not a size-1 lock)", holding)
+	}
+	snaps, err := l.PoolSnapshots(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range snaps {
+		if s.Name == capacityPoolName && s.Size == 1 {
+			t.Fatal("sys:capacity reported size 1")
+		}
+	}
+}
+
+func TestImpossibleNeedIsRejected(t *testing.T) {
+	tooMany := runtime.NumCPU() + 16
+	_, err := ParseCapacityNeeds(fmt.Sprintf("cpu=%d", tooMany))
+	if err == nil {
+		t.Fatalf("cpu=%d on %d cores was accepted", tooMany, runtime.NumCPU())
+	}
+}
+
+func TestNullSampleAgeIsNoReading(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/pressure":
+			fmt.Fprint(w, `{"level":"ok","cpu":{"percent":0},"memory":{"percent":10,"free_bytes":16000000000},"disk":{"free_bytes":100000000000}}`)
+		case "/v1/health":
+			fmt.Fprint(w, `{"state":"empty","sample_age_seconds":null}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	src := &loadmonSource{baseURL: srv.URL, totalCPU: 16, totalMem: 32 << 30, client: srv.Client()}
+	got, err := src.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Available {
+		t.Fatal("null sample_age_seconds was treated as a reading")
+	}
+}
+
+func TestFailedHealthIsNoReading(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/pressure" {
+			fmt.Fprint(w, `{"level":"ok","cpu":{"percent":10},"memory":{"percent":10,"free_bytes":16000000000},"disk":{"free_bytes":100000000000}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	src := &loadmonSource{baseURL: srv.URL, totalCPU: 16, totalMem: 32 << 30, client: srv.Client()}
+	got, err := src.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Available {
+		t.Fatal("missing health was treated as a fresh reading")
+	}
+}
+
+func TestFreshHealthAgeIsAReading(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/pressure":
+			fmt.Fprint(w, `{"level":"ok","cpu":{"percent":10},"memory":{"percent":10,"free_bytes":16000000000},"disk":{"free_bytes":100000000000}}`)
+		case "/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "ok", "sample_age_seconds": 1.0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	src := &loadmonSource{baseURL: srv.URL, totalCPU: 16, totalMem: 32 << 30, client: srv.Client()}
+	got, err := src.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Available {
+		t.Fatal("fresh health age was not a reading")
 	}
 }

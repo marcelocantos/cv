@@ -334,6 +334,28 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 			leaseToken = newToken()
 		}
 
+		needPool := rule.pool != "" && !e.dryRun && !e.holdsOwnSlot(rule.pool)
+		if needPool && !rule.needs.Empty() {
+			if err := e.ensureLedger(); err != nil {
+				return err
+			}
+			size, ok := e.poolSizes[rule.pool]
+			if !ok {
+				size = defaultPoolSize
+			}
+			room, err := e.ledger.poolHasRoom(rule.pool, size)
+			if err != nil {
+				return err
+			}
+			if !room {
+				e.outputMu.Lock()
+				fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", rule.target, rule.pool)
+				e.outputMu.Unlock()
+				time.Sleep(poolPollInterval)
+				continue
+			}
+		}
+
 		var capLease *Lease
 		if !rule.needs.Empty() && !e.dryRun {
 			var err error
@@ -343,9 +365,20 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		}
 
 		var lease *Lease
-		if rule.pool != "" && !e.dryRun && !e.holdsOwnSlot(rule.pool) {
+		if needPool {
 			var err error
-			if lease, err = e.acquirePool(rule, leaseToken); err != nil {
+			if !rule.needs.Empty() {
+				lease, err = e.tryAcquirePool(rule, leaseToken)
+				if errors.Is(err, errPoolBusy) {
+					if capLease != nil {
+						_ = capLease.Release()
+					}
+					continue
+				}
+			} else {
+				lease, err = e.acquirePool(rule, leaseToken)
+			}
+			if err != nil {
 				if capLease != nil {
 					_ = capLease.Release()
 				}
@@ -472,6 +505,32 @@ func (e *Executor) holdsOwnSlot(pool string) bool {
 		return false
 	}
 	return e.ledger.HoldsOwnSlot(pool)
+}
+
+// tryAcquirePool takes a slot in the rule's pool only if one is free now.
+func (e *Executor) tryAcquirePool(rule *resolvedRule, token string) (*Lease, error) {
+	if err := e.ensureLedger(); err != nil {
+		return nil, err
+	}
+	size, ok := e.poolSizes[rule.pool]
+	if !ok {
+		size = defaultPoolSize
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	return e.ledger.TryAcquire(&AcquireArgs{
+		LeaseRequest: LeaseRequest{
+			Pool:     rule.pool,
+			Priority: e.priority,
+			Owner:    fmt.Sprintf("%s in %s", rule.target, dir),
+			Token:    token,
+			JobID:    CurrentJobID(),
+			Preempt:  rule.preempt,
+		},
+		Size: size,
+	})
 }
 
 // acquirePool takes a slot in the rule's pool, waiting for one if need be.

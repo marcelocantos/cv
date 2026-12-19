@@ -59,6 +59,35 @@ func treeCPU(root int) (time.Duration, error) {
 	return time.Duration(total) * time.Second / clockTicks, nil
 }
 
+func cpuTicks() (busy, total uint64, err error) {
+	data, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, 0, err
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	fields := strings.Fields(line)
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return 0, 0, fmt.Errorf("/proc/stat: no cpu line")
+	}
+	var vals []uint64
+	for _, f := range fields[1:] {
+		v, err := strconv.ParseUint(f, 10, 64)
+		if err != nil {
+			return 0, 0, err
+		}
+		vals = append(vals, v)
+		total += v
+	}
+	idle := vals[3]
+	if len(vals) > 4 {
+		idle += vals[4] // iowait
+	}
+	if total < idle {
+		return 0, 0, fmt.Errorf("/proc/stat: idle exceeds total")
+	}
+	return total - idle, total, nil
+}
+
 // loadAverage is the machine's one-minute load average.
 func loadAverage() (float64, error) {
 	data, err := os.ReadFile("/proc/loadavg")

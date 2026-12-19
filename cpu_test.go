@@ -37,6 +37,16 @@ func TestTreeCPUCountsChildrenThatHaveEnded(t *testing.T) {
 	}
 }
 
+func TestCPUUtilisationReads(t *testing.T) {
+	if _, _, err := cpuTicks(); errors.Is(err, errNoCPUReading) {
+		t.Skip(err)
+	}
+	busy, err := cpuUtilisation()
+	if err != nil || busy < 0 {
+		t.Fatalf("cpu utilisation %v, %v", busy, err)
+	}
+}
+
 func TestLoadAverageReads(t *testing.T) {
 	la, err := loadAverage()
 	if errors.Is(err, errNoCPUReading) {
