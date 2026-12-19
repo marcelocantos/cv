@@ -818,7 +818,12 @@ Setting it up is several steps, and it is not set up until all of them
 succeed:
 
 1. Install cv (`brew install marcelocantos/tap/cv`).
-2. Run the daemon with `-mcp`: install `deploy/com.marcelocantos.cvd.plist`
+2. On a Mac using a signed local install, use `scripts/install-signed-cv.sh`
+   with the new binary as its argument and the same `CV_SIGN_IDENTITY` for
+   every upgrade. Point both LaunchAgents and the CLI at the absolute path
+   to `~/.local/bin/cv`. Keep rollback copies separate. Renaming or hard-linking
+   a running binary can make macOS ask for volume access under the backup name.
+   Run the daemon with `-mcp`: install `deploy/com.marcelocantos.cvd.plist`
    (macOS LaunchAgent) or `deploy/cvd.service` (systemd user unit), both
    of which pass `-daemon -mcp 127.0.0.1:18748`, and load it. On macOS
    the plist sets `ProcessType` to `Interactive`. Without it, launchd

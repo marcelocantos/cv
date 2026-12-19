@@ -84,12 +84,7 @@ GOWORK = off
     test -n "$$CV_SIGN_IDENTITY" || { echo "install-local: set CV_SIGN_IDENTITY" >&2; exit 2; }
     brew update -q
     brew upgrade marcelocantos/tap/cv || brew install marcelocantos/tap/cv
-    cp "$$(brew --prefix)/bin/cv" "$$HOME/.local/bin/cv.new"
-    chmod u+w "$$HOME/.local/bin/cv.new"
-    codesign --force --options runtime --timestamp --identifier cv --sign "$$CV_SIGN_IDENTITY" "$$HOME/.local/bin/cv.new"
-    chmod 555 "$$HOME/.local/bin/cv.new"
-    mv -f "$$HOME/.local/bin/cv.new" "$$HOME/.local/bin/cv"
-    "$$HOME/.local/bin/cv" -version
+    ./scripts/install-signed-cv.sh "$$(brew --prefix)/bin/cv"
     svc restart cvd
 
 # Build, sign and install CV Gate.app, the macOS helper for human gates
