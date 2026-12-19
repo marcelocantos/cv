@@ -9,3 +9,4 @@ package cv
 // never signal a process whose identity cannot be verified.
 func processHasToken(pid int, token string) bool { return false }
 func pgidMembers(pgid int) ([]int, error)        { return nil, nil }
+func processBinary(pid int) string               { return "" }

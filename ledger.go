@@ -532,6 +532,10 @@ type LeaseRequest struct {
 	// Needs is stored on a sys:capacity waiter so later admission can see
 	// what the head of the queue asked for.
 	Needs CapacityNeeds
+	// QueuedUpMS, when positive, is the uptime the waiter first joined
+	// the queue. A capacity waiter that gives its grant back to retry a
+	// pool keeps this age instead of rejoining at zero.
+	QueuedUpMS int64
 }
 
 func normalizePreempt(p string) string {
@@ -558,11 +562,15 @@ func (l *Ledger) Enqueue(req *LeaseRequest) (int64, error) {
 	var id int64
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		now := l.uptimeMS()
+		queued := now
+		if req.QueuedUpMS > 0 && req.QueuedUpMS <= now {
+			queued = req.QueuedUpMS
+		}
 		res, err := tx.Exec(`
 			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, preempt, boot_id, queued_up_ms, expires_up_ms, queued_at, capacity)
 			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, req.JobID, normalizePreempt(req.Preempt), l.clock.BootID(),
-			now, now+leaseTTL.Milliseconds(), l.wallText(), waiterNeedsJSON(req.Needs))
+			queued, now+leaseTTL.Milliseconds(), l.wallText(), waiterNeedsJSON(req.Needs))
 		if err != nil {
 			return err
 		}
@@ -1083,6 +1091,16 @@ type Lease struct {
 // ID returns the ledger row id of this lease.
 func (h *Lease) ID() int64 { return h.id }
 
+// QueuedUpMS is the uptime at which this lease joined its pool's queue.
+func (h *Lease) QueuedUpMS() int64 {
+	if h == nil || h.ledger == nil {
+		return 0
+	}
+	var queued int64
+	_ = h.ledger.db.QueryRow(`SELECT queued_up_ms FROM lease WHERE id = ?`, h.id).Scan(&queued)
+	return queued
+}
+
 // WasRevoked reports whether this lease was preempted (tagged for kill by
 // higher-priority work) rather than lapsing on its own.
 func (h *Lease) WasRevoked() bool { return h.revoked.Load() }
@@ -1433,6 +1451,7 @@ type LeaseSnapshot struct {
 	WaitedMS          int64  `json:"waited_ms"`
 	HeldMS            int64  `json:"held_ms,omitempty"`   // for holders: how long the slot has been held
 	QueuePos          int    `json:"queue_pos,omitempty"` // 1-based for waiters
+	Binary            string `json:"binary,omitempty"`    // executable of the waiter or holder process
 }
 
 // PoolSnapshot is a read-only view of one user pool's capacity, live
@@ -1490,6 +1509,7 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 			}
 			s.ExpiresInMS = max(0, expiresUp-now)
 			s.EffectivePriority = int64(s.Priority) + s.WaitedMS/agingInterval.Milliseconds()
+			s.Binary = processBinary(s.PID)
 
 			ps := byPool[s.Pool]
 			if ps == nil {
@@ -1620,12 +1640,61 @@ type capacityGrant struct {
 // A holder that has just started has not yet shown its load in the
 // reading. After this long the load is in the reading, and keeping the
 // claim would count it twice when other load falls at the same time.
-const capacityClaimTTL = 90 * time.Second
+// Three minutes covers a gate's setup (baseline-check, vet, compile)
+// on a loaded machine, which often runs past 90 seconds before the
+// holder's cores appear. CV_CAPACITY_CLAIM_TTL overrides it.
+const (
+	defaultCapacityClaimTTL = 3 * time.Minute
+	capacityClaimTTLEnv     = "CV_CAPACITY_CLAIM_TTL"
+)
+
+func capacityClaimTTL() time.Duration {
+	return envDuration(capacityClaimTTLEnv, defaultCapacityClaimTTL)
+}
 
 // Once the head of the capacity queue has waited this long, later
 // waiters that fit are held back only while a holder could still free
-// room for the head.
-const capacityHeadProtectAfter = 2 * time.Minute
+// room for the head. The hold lasts until capacityHeadProtectUntil,
+// then backfill resumes. After that the head is protected again for
+// capacityHeadProtectWindow every capacityHeadProtectEvery, so a
+// steady stream of small jobs cannot starve it.
+const (
+	capacityHeadProtectAfter  = 2 * time.Minute
+	capacityHeadProtectUntil  = 10 * time.Minute
+	capacityHeadProtectEvery  = 15 * time.Minute
+	capacityHeadProtectWindow = 2 * time.Minute
+)
+
+func headProtecting(waited time.Duration) bool {
+	if waited < capacityHeadProtectAfter {
+		return false
+	}
+	if waited < capacityHeadProtectUntil {
+		return true
+	}
+	return waited%capacityHeadProtectEvery < capacityHeadProtectWindow
+}
+
+func holdersCouldFreeRoom(left CapacityReading, head CapacityNeeds, holderNeeds []CapacityNeeds, unknownHolder bool) bool {
+	if unknownHolder {
+		return true
+	}
+	if len(holderNeeds) == 0 {
+		return false
+	}
+	freed := left
+	for _, n := range holderNeeds {
+		freed.FreeMem += n.MemBytes
+		freed.FreeDisk += n.DiskBytes
+		freed.FreeCPU += n.CPUCores
+		freed.FreeCPUPct += n.CPUPct
+	}
+	if freed.FreeCPUPct > 100 {
+		freed.FreeCPUPct = 100
+	}
+	ok, _, _ := freed.fitsDetail(head)
+	return ok
+}
 
 func waiterNeedsJSON(needs CapacityNeeds) string {
 	if needs.Empty() {
@@ -1650,11 +1719,12 @@ func parseCapacityRecord(text string) (capacityGrant, bool) {
 }
 
 func grantStillClaimed(g capacityGrant, nowMS int64, admittedAt string, wall time.Time) bool {
+	ttl := capacityClaimTTL()
 	if g.GrantedUpMS > 0 {
-		return nowMS-g.GrantedUpMS < capacityClaimTTL.Milliseconds()
+		return nowMS-g.GrantedUpMS < ttl.Milliseconds()
 	}
 	if admitted, err := time.Parse(time.RFC3339Nano, admittedAt); err == nil {
-		return wall.Sub(admitted) < capacityClaimTTL
+		return wall.Sub(admitted) < ttl
 	}
 	return true
 }
@@ -1693,8 +1763,9 @@ func unclaimed(reading CapacityReading, grants []capacityGrant) CapacityReading 
 // tryAdmitCapacity admits waiter id when its needs fit what reading has
 // left after the current holders' grants. The head is admitted first when
 // it fits. A later waiter that fits may pass a head that does not, unless
-// the head has waited long enough to be protected and a holder could still
-// free room for it. It returns, while the waiter waits, why.
+// the head is inside a protection window and a holder could still free
+// room for it. A head whose needs were never stored does not block a
+// waiter that fits. It returns, while the waiter waits, why.
 func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs CapacityNeeds) (Standing, string, error) {
 	var standing Standing
 	var reason string
@@ -1724,7 +1795,8 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		}
 
 		var grants []capacityGrant
-		var holderCount int
+		var holderNeeds []CapacityNeeds
+		unknownHolder := false
 		rows, err := tx.Query(`SELECT capacity, COALESCE(admitted_at, '') FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts+` ORDER BY id`,
 			capacityPoolName, leaseHolding, boot, now)
 		if err != nil {
@@ -1737,11 +1809,12 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 				rows.Close()
 				return err
 			}
-			holderCount++
 			g, ok := parseCapacityRecord(text)
 			if !ok || g.Needs.Empty() {
+				unknownHolder = true
 				continue
 			}
+			holderNeeds = append(holderNeeds, g.Needs)
 			if grantStillClaimed(g, now, admittedAt, wall) {
 				grants = append(grants, g)
 			}
@@ -1771,12 +1844,12 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 				headFits, _, _ = left.fitsDetail(head.Needs)
 			}
 			if !known || head.Needs.Empty() {
-				reason = "higher-priority work queued ahead"
+				admit = true
 			} else if headFits {
 				reason = "higher-priority work queued ahead"
 			} else {
 				waited := time.Duration(now-headQueued) * time.Millisecond
-				protect := waited >= capacityHeadProtectAfter && holderCount > 0
+				protect := headProtecting(waited) && holdersCouldFreeRoom(left, head.Needs, holderNeeds, unknownHolder)
 				if protect {
 					reason = "holding capacity for the head of the queue"
 				} else {

@@ -30,3 +30,5 @@ func resumeVerifiedProcessGroup(pgid int, token string) error { return errJobsUn
 
 // processGroupOf: process groups are not read on this platform.
 func processGroupOf(pid int) int { return 0 }
+
+func processBinary(pid int) string { return "" }

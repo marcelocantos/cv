@@ -110,6 +110,8 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		src := NewMachineCapacity()
 		warned := false
 		announcedPool := false
+		var capQueued int64
+		poolBackoff := poolPollInterval
 		for {
 			if pool != "" {
 				room, err := ledger.poolHasRoom(pool, size)
@@ -127,9 +129,10 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 			}
 			capLease, err = ledger.AcquireCapacity(&AcquireCapacityArgs{
 				LeaseRequest: LeaseRequest{
-					Priority: args.Priority,
-					Owner:    fmt.Sprintf("%s (%s) in %s", strings.Join(args.Argv, " "), args.Needs.String(), dir),
-					JobID:    CurrentJobID(),
+					Priority:   args.Priority,
+					Owner:      fmt.Sprintf("%s (%s) in %s", strings.Join(args.Argv, " "), args.Needs.String(), dir),
+					JobID:      CurrentJobID(),
+					QueuedUpMS: capQueued,
 				},
 				Needs:  args.Needs,
 				Source: src,
@@ -151,8 +154,15 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 			}
 			lease, err = ledger.TryAcquire(&AcquireArgs{LeaseRequest: poolReq, Size: size})
 			if errors.Is(err, errPoolBusy) {
+				if capQueued == 0 && capLease != nil {
+					capQueued = capLease.QueuedUpMS()
+				}
 				_ = capLease.Release()
 				capLease = nil
+				time.Sleep(poolBackoff)
+				if poolBackoff < 2*time.Second {
+					poolBackoff *= 2
+				}
 				continue
 			}
 			if err != nil {

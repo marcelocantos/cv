@@ -344,6 +344,10 @@ func TestStarvedNoteOnAFailedJob(t *testing.T) {
 	if got := starvedNote(st); got != "" {
 		t.Fatalf("load-average-only starvedNote = %q, want empty", got)
 	}
+	st.Impatience.Use = &RunUse{Wall: 13 * time.Minute, CPU: 15 * 13 * time.Minute, Cores: 16, BusyPct: 95}
+	if got := starvedNote(st); got != "" {
+		t.Fatalf("self-saturating starvedNote = %q, want empty", got)
+	}
 }
 
 func TestUnclaimedCapacity(t *testing.T) {
@@ -422,8 +426,9 @@ func TestHeadIsProtectedWhenHoldersCouldFreeRoom(t *testing.T) {
 	l := testLedger(t, clock)
 	holderNeeds := CapacityNeeds{CPUCores: 2}
 	holder := enqueueNeeds(t, l, 0, holderNeeds)
+	admitReading := CapacityReading{Available: true, FreeCPU: 6}
 	reading := CapacityReading{Available: true, FreeCPU: 4}
-	if st, _, err := l.tryAdmitCapacity(holder, reading, holderNeeds); err != nil || st != StandingHolding {
+	if st, _, err := l.tryAdmitCapacity(holder, admitReading, holderNeeds); err != nil || st != StandingHolding {
 		t.Fatalf("holder: (%d, %v)", st, err)
 	}
 	headNeeds := CapacityNeeds{CPUCores: 6}
@@ -436,6 +441,146 @@ func TestHeadIsProtectedWhenHoldersCouldFreeRoom(t *testing.T) {
 	advanceRenewing(t, l, clock, capacityHeadProtectAfter, holder, head, small)
 	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
 		t.Fatalf("protected head: later waiter standing (%d, %q, %v), want waiting", st, reason, err)
+	}
+}
+
+func TestNeverEndingHolderDoesNotHoldAFittingWaiterForever(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holderNeeds := CapacityNeeds{CPUCores: 6}
+	holder := enqueueNeeds(t, l, 0, holderNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 2.6}
+	if st, _, err := l.tryAdmitCapacity(holder, CapacityReading{Available: true, FreeCPU: 8}, holderNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("holder: (%d, %v)", st, err)
+	}
+	headNeeds := CapacityNeeds{CPUCores: 8}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	head := enqueueNeeds(t, l, 0, headNeeds)
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("head: (%d, %v), want waiting", st, err)
+	}
+	advanceRenewing(t, l, clock, capacityHeadProtectAfter, holder, head, small)
+	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("during the first protect window: (%d, %q, %v), want waiting", st, reason, err)
+	}
+	advanceRenewing(t, l, clock, capacityHeadProtectUntil-capacityHeadProtectAfter+time.Second, holder, head, small)
+	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("after 10 min a never-ending holder must not keep a fitting waiter held: (%d, %v)", st, err)
+	}
+}
+
+func TestHeadIsProtectedAgainEveryFifteenMinutes(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holderNeeds := CapacityNeeds{CPUCores: 6}
+	holder := enqueueNeeds(t, l, 0, holderNeeds)
+	if st, _, err := l.tryAdmitCapacity(holder, CapacityReading{Available: true, FreeCPU: 8}, holderNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("holder: (%d, %v)", st, err)
+	}
+	headNeeds := CapacityNeeds{CPUCores: 8}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	head := enqueueNeeds(t, l, 0, headNeeds)
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 2.6}
+	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("head: (%d, %v), want waiting", st, err)
+	}
+	advanceRenewing(t, l, clock, capacityHeadProtectEvery, holder, head, small)
+	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("re-protect window: (%d, %q, %v), want waiting", st, reason, err)
+	}
+	advanceRenewing(t, l, clock, capacityHeadProtectWindow+time.Second, holder, head, small)
+	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("after the re-protect window: (%d, %v), want holding", st, err)
+	}
+}
+
+func TestHoldersThatCannotFreeRoomDoNotProtectTheHead(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	holderNeeds := CapacityNeeds{CPUCores: 1}
+	holder := enqueueNeeds(t, l, 0, holderNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 4}
+	if st, _, err := l.tryAdmitCapacity(holder, reading, holderNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("holder: (%d, %v)", st, err)
+	}
+	headNeeds := CapacityNeeds{CPUCores: 8}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	head := enqueueNeeds(t, l, 0, headNeeds)
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("head: (%d, %v), want waiting", st, err)
+	}
+	advanceRenewing(t, l, clock, capacityHeadProtectAfter, holder, head, small)
+	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("holder cpu=1 plus 4 free cannot free cpu=8: later waiter should pass: (%d, %v)", st, err)
+	}
+}
+
+func TestUnknownHeadNeedsDoNotBlockAFittingWaiter(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	head, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "old-binary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	small := enqueueNeeds(t, l, 0, smallNeeds)
+	reading := CapacityReading{Available: true, FreeCPU: 16}
+	advanceRenewing(t, l, clock, 6*time.Hour, head, small)
+	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("unknown head needs: later waiter should pass: (%d, %v)", st, err)
+	}
+}
+
+func TestCapacityWaiterSnapshotNamesItsBinary(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	id := enqueueNeeds(t, l, 0, CapacityNeeds{CPUCores: 2})
+	snaps, err := l.PoolSnapshots(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for _, s := range snaps {
+		if s.Name != capacityPoolName {
+			continue
+		}
+		for _, w := range s.Waiters {
+			if w.ID == id {
+				got = w.Binary
+			}
+		}
+	}
+	if got == "" {
+		t.Fatal("capacity waiter snapshot has no binary")
+	}
+}
+
+func TestRequeueKeepsOriginalCapacityAge(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	needs := CapacityNeeds{CPUCores: 2}
+	id := enqueueNeeds(t, l, 0, needs)
+	var first int64
+	if err := l.db.QueryRow(`SELECT queued_up_ms FROM lease WHERE id = ?`, id).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.End(id); err != nil {
+		t.Fatal(err)
+	}
+	clock.up += 5 * time.Second
+	clock.wall = clock.wall.Add(5 * time.Second)
+	again, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "job", Needs: needs, QueuedUpMS: first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept int64
+	if err := l.db.QueryRow(`SELECT queued_up_ms FROM lease WHERE id = ?`, again).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != first {
+		t.Fatalf("requeued age = %d, want original %d", kept, first)
 	}
 }
 
@@ -472,9 +617,16 @@ func TestClaimExpiresAfterLoadHasShown(t *testing.T) {
 	if st, _, err := l.tryAdmitCapacity(next, hidden, nextNeeds); err != nil || st != StandingWaiting {
 		t.Fatalf("fresh claim should still count: (%d, %v)", st, err)
 	}
-	advanceRenewing(t, l, clock, capacityClaimTTL, id, next)
+	advanceRenewing(t, l, clock, capacityClaimTTL(), id, next)
 	if st, _, err := l.tryAdmitCapacity(next, hidden, nextNeeds); err != nil || st != StandingHolding {
 		t.Fatalf("expired claim should not hide 5.6 free cores: (%d, %v)", st, err)
+	}
+}
+
+func TestClaimTTLIsConfigurable(t *testing.T) {
+	t.Setenv(capacityClaimTTLEnv, "30s")
+	if got := capacityClaimTTL(); got != 30*time.Second {
+		t.Fatalf("capacityClaimTTL = %s, want 30s", got)
 	}
 }
 

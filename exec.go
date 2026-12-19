@@ -328,6 +328,8 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 	// waiting for a shared resource must not also hold up unrelated recipes.
 	// If a [preempt: kill] recipe is revoked by higher-priority work, its
 	// outputs are not recorded and this loop re-queues only this node.
+	var capQueued int64
+	poolBackoff := poolPollInterval
 	for {
 		var leaseToken string
 		if (!rule.needs.Empty() || rule.pool != "") && !e.dryRun {
@@ -359,7 +361,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		var capLease *Lease
 		if !rule.needs.Empty() && !e.dryRun {
 			var err error
-			if capLease, err = e.acquireCapacity(rule, leaseToken); err != nil {
+			if capLease, err = e.acquireCapacity(rule, leaseToken, capQueued); err != nil {
 				return err
 			}
 		}
@@ -371,7 +373,14 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 				lease, err = e.tryAcquirePool(rule, leaseToken)
 				if errors.Is(err, errPoolBusy) {
 					if capLease != nil {
+						if capQueued == 0 {
+							capQueued = capLease.QueuedUpMS()
+						}
 						_ = capLease.Release()
+					}
+					time.Sleep(poolBackoff)
+					if poolBackoff < 2*time.Second {
+						poolBackoff *= 2
 					}
 					continue
 				}
@@ -452,7 +461,8 @@ func (e *Executor) ensureLedger() error {
 }
 
 // acquireCapacity waits until live machine capacity satisfies rule.needs.
-func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, error) {
+// queuedUpMS, when positive, keeps the waiter's original queue age.
+func (e *Executor) acquireCapacity(rule *resolvedRule, token string, queuedUpMS int64) (*Lease, error) {
 	if err := e.ensureLedger(); err != nil {
 		return nil, err
 	}
@@ -466,11 +476,12 @@ func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, er
 	}
 	return e.ledger.AcquireCapacity(&AcquireCapacityArgs{
 		LeaseRequest: LeaseRequest{
-			Priority: e.priority,
-			Owner:    fmt.Sprintf("%s (%s) in %s", rule.target, rule.needs.String(), dir),
-			Token:    token,
-			JobID:    CurrentJobID(),
-			Preempt:  rule.preempt,
+			Priority:   e.priority,
+			Owner:      fmt.Sprintf("%s (%s) in %s", rule.target, rule.needs.String(), dir),
+			Token:      token,
+			JobID:      CurrentJobID(),
+			Preempt:    rule.preempt,
+			QueuedUpMS: queuedUpMS,
 		},
 		Needs:  rule.needs,
 		Source: src,

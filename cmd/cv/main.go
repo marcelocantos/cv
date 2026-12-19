@@ -798,7 +798,11 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 					if wt.JobID != "" {
 						lbl = fmt.Sprintf("job:%s (%s)", wt.JobID, wt.Owner)
 					}
-					parts = append(parts, fmt.Sprintf("wait#%d:%s[p%d->%d]", wt.QueuePos, lbl, wt.Priority, wt.EffectivePriority))
+					part := fmt.Sprintf("wait#%d:%s[p%d->%d]", wt.QueuePos, lbl, wt.Priority, wt.EffectivePriority)
+					if wt.Binary != "" {
+						part += " bin=" + wt.Binary
+					}
+					parts = append(parts, part)
 				}
 				detail := "-"
 				if len(parts) > 0 {
@@ -983,7 +987,11 @@ func formatJobPools(leases []cv.LeaseSnapshot) string {
 	parts := make([]string, 0, len(leases))
 	for _, l := range leases {
 		if l.State == "waiting" {
-			parts = append(parts, fmt.Sprintf("wait:%s(#%d)", l.Pool, l.QueuePos))
+			part := fmt.Sprintf("wait:%s(#%d)", l.Pool, l.QueuePos)
+			if l.Binary != "" {
+				part += "[" + l.Binary + "]"
+			}
+			parts = append(parts, part)
 		} else {
 			parts = append(parts, fmt.Sprintf("hold:%s", l.Pool))
 		}

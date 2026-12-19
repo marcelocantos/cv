@@ -619,23 +619,32 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 }
 
 // starvedNote is set on a failed job whose run shared a machine whose
-// load was above its core count. A recipe or test timeout is wall clock,
-// so time spent starved counts against it; the record says starved so
-// that timeout is not read as a test failure alone.
+// load was above its core count, when that load came from other work.
+// A job that saturates the CPU by itself is not starved. A recipe or
+// test timeout is wall clock, so time spent starved counts against it;
+// the record says starved so that timeout is not read as a test failure
+// alone.
 func starvedNote(st *JobStatus) string {
 	if st == nil || st.Impatience == nil || st.Impatience.Use == nil {
 		return ""
 	}
 	u := st.Impatience.Use
-	if u.BusyPct >= 90 {
-		return "starved"
-	}
-	if dir, err := jobDir(st.ID); err == nil {
-		if pct, ok := readBusyPct(dir); ok && pct >= 90 {
-			return "starved"
+	busy := u.BusyPct
+	if busy < 90 {
+		if dir, err := jobDir(st.ID); err == nil {
+			if pct, ok := readBusyPct(dir); ok {
+				busy = pct
+			}
 		}
 	}
-	return ""
+	if busy < 90 {
+		return ""
+	}
+	own := u.Busy() * 100
+	if busy-own < 25 {
+		return ""
+	}
+	return "starved"
 }
 
 const cpuBusyFile = "cpu_busy"

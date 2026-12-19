@@ -14,6 +14,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// processBinary is the executable pid is running, or "" if it cannot be read.
+func processBinary(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	raw, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil || len(raw) <= 4 {
+		return ""
+	}
+	rest := raw[4:]
+	if i := bytes.IndexByte(rest, 0); i >= 0 {
+		return string(rest[:i])
+	}
+	return ""
+}
+
 // processHasToken inspects pid's command line and environment via
 // KERN_PROCARGS2 and reports whether token appears in them. Zombies and
 // vanished processes return false.

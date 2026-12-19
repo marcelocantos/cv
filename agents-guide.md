@@ -333,17 +333,21 @@ capacity (from loadmon at `127.0.0.1:18746`, or `$CV_LOADMON_URL`)
 satisfies the requirement. A need larger than the machine is rejected.
 `sys:capacity` is not a size-1 pool: several jobs that fit run together,
 bounded by their cpu and mem claims. A later waiter that fits may pass a
-head that does not. A reading older than 30 seconds, a missing sample
+head that does not, including a head whose needs were never stored. After
+the head has waited two minutes, later waiters are held only until ten
+minutes, and again for two minutes every fifteen, and only while a holder
+could still free room for the head. A reading older than 30 seconds, a missing sample
 age, or a failed health check is no reading. If loadmon is unavailable
 or stale, the job waits and `cv -status` says `waiting for capacity
 reading`; it is not admitted unchecked. If loadmon stays down, cv falls
 back to its own CPU-utilisation measurement. What earlier holders were
 granted counts against the reading until their load shows in it, and a
-claim expires after 90 seconds, so a burst of `cpu=4` jobs against
+claim expires after three minutes (`CV_CAPACITY_CLAIM_TTL`), so a burst of `cpu=4` jobs against
 8 free cores admits two, not all of them. A recipe timeout is wall
 clock: time spent starved after the step starts counts against it, and a
 failed job whose run sampled CPU utilisation at or above 90% records
-`starved`.
+`starved` when that load came from other work. `cv -status` names the
+binary each capacity waiter is running.
 
 `[preempt: kill | pause | never]` (default `never`) lets higher-priority
 work preempt a running recipe: `kill` stops and re-queues only that node

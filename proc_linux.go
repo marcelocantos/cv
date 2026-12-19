@@ -12,6 +12,18 @@ import (
 	"strings"
 )
 
+// processBinary is the executable pid is running, or "" if it cannot be read.
+func processBinary(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	path, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
 // processHasToken inspects /proc/<pid>/cmdline and /proc/<pid>/environ
 // and reports whether token appears in them. Zombies and vanished
 // processes have empty files and return false.
