@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -366,6 +367,10 @@ func TestUnclaimedCapacity(t *testing.T) {
 		{"load fully shown", 4, []capacityGrant{g(4, 8)}, 4},
 		{"more load than granted", 2, []capacityGrant{g(4, 8)}, 2},
 		{"load went away", 10, []capacityGrant{g(4, 8)}, 6},
+		{"baseline is the first admitted, not the lowest id", 6, []capacityGrant{
+			{Needs: CapacityNeeds{CPUCores: 4}, Free: CapacityReading{Available: true, FreeCPU: 4}, GrantedUpMS: 20},
+			{Needs: CapacityNeeds{CPUCores: 4}, Free: CapacityReading{Available: true, FreeCPU: 8}, GrantedUpMS: 10},
+		}, 0},
 	} {
 		got := unclaimed(CapacityReading{Available: true, FreeCPU: tc.now}, tc.grants).FreeCPU
 		if got != tc.want {
@@ -421,7 +426,7 @@ func TestBackfillAdmitsALaterWaiterThatFits(t *testing.T) {
 	}
 }
 
-func TestHeadIsProtectedWhenHoldersCouldFreeRoom(t *testing.T) {
+func TestLaterWaiterBackfillsUntilTheHeadHasWaitedTenMinutes(t *testing.T) {
 	clock := newFakeClock()
 	l := testLedger(t, clock)
 	holderNeeds := CapacityNeeds{CPUCores: 2}
@@ -438,13 +443,12 @@ func TestHeadIsProtectedWhenHoldersCouldFreeRoom(t *testing.T) {
 	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
 		t.Fatalf("head: (%d, %v), want waiting", st, err)
 	}
-	advanceRenewing(t, l, clock, capacityHeadProtectAfter, holder, head, small)
-	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
-		t.Fatalf("protected head: later waiter standing (%d, %q, %v), want waiting", st, reason, err)
+	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
+		t.Fatalf("before the drain, a later waiter that fits should pass: (%d, %v)", st, err)
 	}
 }
 
-func TestNeverEndingHolderDoesNotHoldAFittingWaiterForever(t *testing.T) {
+func TestHeadDrainsTheMachineAfterTenMinutes(t *testing.T) {
 	clock := newFakeClock()
 	l := testLedger(t, clock)
 	holderNeeds := CapacityNeeds{CPUCores: 6}
@@ -460,61 +464,44 @@ func TestNeverEndingHolderDoesNotHoldAFittingWaiterForever(t *testing.T) {
 	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
 		t.Fatalf("head: (%d, %v), want waiting", st, err)
 	}
-	advanceRenewing(t, l, clock, capacityHeadProtectAfter, holder, head, small)
-	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
-		t.Fatalf("during the first protect window: (%d, %q, %v), want waiting", st, reason, err)
-	}
-	advanceRenewing(t, l, clock, capacityHeadProtectUntil-capacityHeadProtectAfter+time.Second, holder, head, small)
 	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
-		t.Fatalf("after 10 min a never-ending holder must not keep a fitting waiter held: (%d, %v)", st, err)
+		t.Fatalf("before the drain a fitting waiter should pass: (%d, %v)", st, err)
+	}
+	if err := l.End(small); err != nil {
+		t.Fatal(err)
+	}
+	small = enqueueNeeds(t, l, 0, smallNeeds)
+	advanceRenewing(t, l, clock, capacityHeadDrainAfter, holder, head, small)
+	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("after 10 min later waiters must wait so the machine drains: (%d, %q, %v)", st, reason, err)
 	}
 }
 
-func TestHeadIsProtectedAgainEveryFifteenMinutes(t *testing.T) {
+func TestUnknownHeadDrainsAfterTenMinutesWhenHoldersRemain(t *testing.T) {
 	clock := newFakeClock()
 	l := testLedger(t, clock)
-	holderNeeds := CapacityNeeds{CPUCores: 6}
-	holder := enqueueNeeds(t, l, 0, holderNeeds)
-	if st, _, err := l.tryAdmitCapacity(holder, CapacityReading{Available: true, FreeCPU: 8}, holderNeeds); err != nil || st != StandingHolding {
-		t.Fatalf("holder: (%d, %v)", st, err)
-	}
-	headNeeds := CapacityNeeds{CPUCores: 8}
-	smallNeeds := CapacityNeeds{CPUCores: 2}
-	head := enqueueNeeds(t, l, 0, headNeeds)
-	small := enqueueNeeds(t, l, 0, smallNeeds)
-	reading := CapacityReading{Available: true, FreeCPU: 2.6}
-	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
-		t.Fatalf("head: (%d, %v), want waiting", st, err)
-	}
-	advanceRenewing(t, l, clock, capacityHeadProtectEvery, holder, head, small)
-	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
-		t.Fatalf("re-protect window: (%d, %q, %v), want waiting", st, reason, err)
-	}
-	advanceRenewing(t, l, clock, capacityHeadProtectWindow+time.Second, holder, head, small)
-	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
-		t.Fatalf("after the re-protect window: (%d, %v), want holding", st, err)
-	}
-}
-
-func TestHoldersThatCannotFreeRoomDoNotProtectTheHead(t *testing.T) {
-	clock := newFakeClock()
-	l := testLedger(t, clock)
-	holderNeeds := CapacityNeeds{CPUCores: 1}
+	holderNeeds := CapacityNeeds{CPUCores: 2}
 	holder := enqueueNeeds(t, l, 0, holderNeeds)
 	reading := CapacityReading{Available: true, FreeCPU: 4}
-	if st, _, err := l.tryAdmitCapacity(holder, reading, holderNeeds); err != nil || st != StandingHolding {
+	if st, _, err := l.tryAdmitCapacity(holder, CapacityReading{Available: true, FreeCPU: 8}, holderNeeds); err != nil || st != StandingHolding {
 		t.Fatalf("holder: (%d, %v)", st, err)
 	}
-	headNeeds := CapacityNeeds{CPUCores: 8}
-	smallNeeds := CapacityNeeds{CPUCores: 2}
-	head := enqueueNeeds(t, l, 0, headNeeds)
-	small := enqueueNeeds(t, l, 0, smallNeeds)
-	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
-		t.Fatalf("head: (%d, %v), want waiting", st, err)
+	head, err := l.Enqueue(&LeaseRequest{Pool: capacityPoolName, Owner: "old-binary"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	advanceRenewing(t, l, clock, capacityHeadProtectAfter, holder, head, small)
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	small := enqueueNeeds(t, l, 0, smallNeeds)
 	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
-		t.Fatalf("holder cpu=1 plus 4 free cannot free cpu=8: later waiter should pass: (%d, %v)", st, err)
+		t.Fatalf("unknown head before the drain: later waiter should pass: (%d, %v)", st, err)
+	}
+	if err := l.End(small); err != nil {
+		t.Fatal(err)
+	}
+	small = enqueueNeeds(t, l, 0, smallNeeds)
+	advanceRenewing(t, l, clock, capacityHeadDrainAfter, holder, head, small)
+	if st, reason, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingWaiting {
+		t.Fatalf("unknown head after 10 min with holders: later waiter standing (%d, %q, %v), want waiting", st, reason, err)
 	}
 }
 
@@ -554,6 +541,9 @@ func TestCapacityWaiterSnapshotNamesItsBinary(t *testing.T) {
 	}
 	if got == "" {
 		t.Fatal("capacity waiter snapshot has no binary")
+	}
+	if !strings.Contains(got, "@") {
+		t.Fatalf("capacity waiter binary = %q, want path@version so old and new waiters differ", got)
 	}
 }
 
@@ -595,7 +585,7 @@ func TestZeroHoldersBackfillEvenAfterHeadHasWaited(t *testing.T) {
 	if st, _, err := l.tryAdmitCapacity(head, reading, headNeeds); err != nil || st != StandingWaiting {
 		t.Fatalf("head: (%d, %v)", st, err)
 	}
-	advanceRenewing(t, l, clock, capacityHeadProtectAfter+time.Second, head, small)
+	advanceRenewing(t, l, clock, capacityHeadDrainAfter+time.Second, head, small)
 	if st, _, err := l.tryAdmitCapacity(small, reading, smallNeeds); err != nil || st != StandingHolding {
 		t.Fatalf("0 holders: later waiter should backfill: (%d, %v)", st, err)
 	}
@@ -731,4 +721,118 @@ func TestFreshHealthAgeIsAReading(t *testing.T) {
 	if !got.Available {
 		t.Fatal("fresh health age was not a reading")
 	}
+}
+
+func TestNextPoolBackoffCapsAtTwoSeconds(t *testing.T) {
+	d := poolPollInterval
+	for range 8 {
+		d = nextPoolBackoff(d)
+	}
+	if d != 2*time.Second {
+		t.Fatalf("pool backoff = %s, want 2s", d)
+	}
+}
+
+// A six-hour stream of 20-minute cpu=2 jobs must not keep a cpu=8 head
+// from starting. After the head has waited capacityHeadDrainAfter, later
+// waiters stop, running jobs finish, and the head starts. Worst case is
+// the drain wait plus one small job's remaining run.
+func TestSteadySmallJobsDoNotStarveALargeHead(t *testing.T) {
+	clock := newFakeClock()
+	l := testLedger(t, clock)
+	const cores = 8.0
+	smallNeeds := CapacityNeeds{CPUCores: 2}
+	headNeeds := CapacityNeeds{CPUCores: 8}
+	smallRun := 20 * time.Minute
+
+	type holder struct {
+		id   int64
+		left time.Duration
+	}
+	var running []holder
+	free := cores
+	live := func() []int64 {
+		ids := make([]int64, 0, len(running)+8)
+		for _, h := range running {
+			ids = append(ids, h.id)
+		}
+		return ids
+	}
+	admit := func(id int64, needs CapacityNeeds) Standing {
+		t.Helper()
+		st, _, err := l.tryAdmitCapacity(id, CapacityReading{Available: true, FreeCPU: free}, needs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	// Stagger the first jobs so one cpu=2 waiter can start just before
+	// the drain and run a full 20 minutes after it.
+	ends := []time.Duration{9 * time.Minute, 12 * time.Minute, 15 * time.Minute, 20 * time.Minute}
+	for i, end := range ends {
+		id := enqueueNeeds(t, l, 0, smallNeeds)
+		if admit(id, smallNeeds) != StandingHolding {
+			t.Fatalf("could not start filler %d", i)
+		}
+		running = append(running, holder{id, end})
+		free -= smallNeeds.CPUCores
+	}
+
+	head := enqueueNeeds(t, l, 0, headNeeds)
+	if admit(head, headNeeds) != StandingWaiting {
+		t.Fatal("cpu=8 head started on a full machine")
+	}
+
+	var waiting []int64
+	elapsed := time.Duration(0)
+	step := time.Minute
+	started := time.Duration(-1)
+	for elapsed < 6*time.Hour {
+		ids := append(live(), head)
+		ids = append(ids, waiting...)
+		advanceRenewing(t, l, clock, step, ids...)
+		elapsed += step
+
+		kept := running[:0]
+		for _, h := range running {
+			h.left -= step
+			if h.left <= 0 {
+				if err := l.End(h.id); err != nil {
+					t.Fatal(err)
+				}
+				free += smallNeeds.CPUCores
+				continue
+			}
+			kept = append(kept, h)
+		}
+		running = kept
+
+		if admit(head, headNeeds) == StandingHolding {
+			started = elapsed
+			break
+		}
+
+		for len(waiting) < 4 {
+			waiting = append(waiting, enqueueNeeds(t, l, 0, smallNeeds))
+		}
+		still := waiting[:0]
+		for _, id := range waiting {
+			if admit(id, smallNeeds) == StandingHolding {
+				running = append(running, holder{id, smallRun})
+				free -= smallNeeds.CPUCores
+				continue
+			}
+			still = append(still, id)
+		}
+		waiting = still
+	}
+	if started < 0 {
+		t.Fatal("cpu=8 head never started during a 6-hour stream of cpu=2 jobs")
+	}
+	bound := capacityHeadDrainAfter + smallRun
+	if started > bound {
+		t.Fatalf("cpu=8 head started at %s, want within %s", started, bound)
+	}
+	t.Logf("cpu=8 head started at %s (bound %s)", started, bound)
 }

@@ -593,19 +593,18 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 	command := startImpatientJob(t, cv, commandDir, t3, "--", "sleep", "6")
 	unheard := startImpatientJob(t, cv, t.TempDir(), "", "--", "sleep", "8")
 
-	deadline := time.Now().Add(time.Minute)
 	for {
 		st, err := JobStatusOf(unheard.id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Impatience.Undelivered() {
+		if st.Impatience != nil && st.Impatience.Undelivered() {
 			if st.State != JobRunning || !toMCPJob(st, "").NeedsAttention {
 				t.Fatalf("unheard job: state %s, needs attention %v; want a running job needing attention", st.State, toMCPJob(st, "").NeedsAttention)
 			}
 			break
 		}
-		if st.State != JobRunning || time.Now().After(deadline) {
+		if st.State != JobRunning {
 			t.Fatalf("unheard job %s: no undelivered nudge recorded while it ran (impatience %+v)", st.State, st.Impatience)
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -689,9 +688,10 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 		}
 	}
 
-	// Each job's own end-of-job notice is sent after its end is visible;
-	// let the last ones land before the recorder's directory goes.
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
+	// Each job's own end-of-job notice is sent after its end is visible.
+	// Wait for those notices themselves, not a wall-clock budget: under
+	// load the jobs still finish, and the recorder writes when they do.
+	for {
 		files, _ := filepath.Glob(filepath.Join(sent, "msg.*"))
 		n := 0
 		for _, f := range files {
@@ -699,8 +699,9 @@ func TestASlowJobNudgesItsThreadOnceAgainstItsFloor(t *testing.T) {
 				n++
 			}
 		}
-		if n == 11 || time.Now().After(deadline) {
+		if n == 11 {
 			break
 		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

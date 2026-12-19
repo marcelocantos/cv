@@ -932,13 +932,12 @@ order and check live free capacity from `loadmon`
 (`GET http://127.0.0.1:18746/v1/pressure`, overridable via
 `CV_LOADMON_URL`). `sys:capacity` is not a size-1 lock: admission is
 serial, and concurrency after that is bounded by the cpu and mem claims.
-A later waiter that fits may pass a head that does not. A head whose
-needs were never stored (an older cv) does not block a waiter that
-fits. After the head has waited two minutes, later waiters are held
-back only while a holder could still free room for the head, and only
-until the head has waited ten minutes; then backfill resumes. The head
-is protected again for two minutes every fifteen minutes, so a stream
-of small jobs cannot starve it. A holder's claim counts for three
+A later waiter that fits may pass a head that does not, until the
+head has waited ten minutes. After that, later waiters are not
+admitted while any holder remains, so the machine drains until the
+head fits. With no holders, a later waiter that fits may still pass:
+nothing cv holds is keeping the head from starting. A head whose
+needs were never stored is treated the same way. A holder's claim counts for three
 minutes (`CV_CAPACITY_CLAIM_TTL` overrides this), then the reading is
 trusted. A reading older than 30 seconds is stale. A missing or null sample age is
 no reading. Without a fresh reading the job waits, and `cv -status` says
@@ -949,7 +948,8 @@ recipe or test timeout is wall clock, so time spent starved after the
 step has started counts against it; a failed job whose run sampled CPU
 utilisation at or above 90% records `starved` when that load came from
 other work, not when the job itself saturated the machine. `cv -status`
-names the binary each capacity waiter is running. For ad-hoc commands,
+names the binary each capacity waiter is running, and the version
+that waiter started with. For ad-hoc commands,
 `--needs` provides the same gate.
 
 ### Preemption

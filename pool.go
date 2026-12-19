@@ -38,6 +38,16 @@ const (
 	poolsFileName = "pools.yaml"
 )
 
+const poolBackoffCap = 2 * time.Second
+
+func nextPoolBackoff(d time.Duration) time.Duration {
+	d *= 2
+	if d > poolBackoffCap {
+		return poolBackoffCap
+	}
+	return d
+}
+
 var poolNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
 // validPoolName reports whether name can be a pool. The name becomes a

@@ -28,6 +28,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -533,8 +534,8 @@ type LeaseRequest struct {
 	// what the head of the queue asked for.
 	Needs CapacityNeeds
 	// QueuedUpMS, when positive, is the uptime the waiter first joined
-	// the queue. A capacity waiter that gives its grant back to retry a
-	// pool keeps this age instead of rejoining at zero.
+	// the queue. A new wait after a grant starts at zero; this field is
+	// for tests that reconstruct an older waiter.
 	QueuedUpMS int64
 }
 
@@ -1485,7 +1486,8 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 		boot := l.clock.BootID()
 		rows, err := tx.Query(`
 			SELECT id, pool, state, owner, job_id, pid, pgid, priority,
-			       queued_up_ms, expires_up_ms, queued_at, COALESCE(admitted_at, '')
+			       queued_up_ms, expires_up_ms, queued_at, COALESCE(admitted_at, ''),
+			       COALESCE(capacity, '')
 			FROM lease
 			WHERE pool NOT LIKE 'job:%' AND `+leaseCounts+`
 			ORDER BY id`,
@@ -1497,9 +1499,10 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 		for rows.Next() {
 			var s LeaseSnapshot
 			var queuedUp, expiresUp int64
+			var capacity string
 			if err := rows.Scan(
 				&s.ID, &s.Pool, &s.State, &s.Owner, &s.JobID, &s.PID, &s.PGID, &s.Priority,
-				&queuedUp, &expiresUp, &s.QueuedAt, &s.AdmittedAt,
+				&queuedUp, &expiresUp, &s.QueuedAt, &s.AdmittedAt, &capacity,
 			); err != nil {
 				return err
 			}
@@ -1509,7 +1512,7 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 			}
 			s.ExpiresInMS = max(0, expiresUp-now)
 			s.EffectivePriority = int64(s.Priority) + s.WaitedMS/agingInterval.Milliseconds()
-			s.Binary = processBinary(s.PID)
+			s.Binary = waiterBinary(s.PID, capacity)
 
 			ps := byPool[s.Pool]
 			if ps == nil {
@@ -1635,6 +1638,7 @@ type capacityGrant struct {
 	Needs       CapacityNeeds   `json:"needs"`
 	Free        CapacityReading `json:"free"`
 	GrantedUpMS int64           `json:"granted_up_ms,omitempty"`
+	Version     string          `json:"version,omitempty"`
 }
 
 // A holder that has just started has not yet shown its load in the
@@ -1653,58 +1657,68 @@ func capacityClaimTTL() time.Duration {
 }
 
 // Once the head of the capacity queue has waited this long, later
-// waiters that fit are held back only while a holder could still free
-// room for the head. The hold lasts until capacityHeadProtectUntil,
-// then backfill resumes. After that the head is protected again for
-// capacityHeadProtectWindow every capacityHeadProtectEvery, so a
-// steady stream of small jobs cannot starve it.
-const (
-	capacityHeadProtectAfter  = 2 * time.Minute
-	capacityHeadProtectUntil  = 10 * time.Minute
-	capacityHeadProtectEvery  = 15 * time.Minute
-	capacityHeadProtectWindow = 2 * time.Minute
-)
-
-func headProtecting(waited time.Duration) bool {
-	if waited < capacityHeadProtectAfter {
-		return false
-	}
-	if waited < capacityHeadProtectUntil {
-		return true
-	}
-	return waited%capacityHeadProtectEvery < capacityHeadProtectWindow
-}
-
-func holdersCouldFreeRoom(left CapacityReading, head CapacityNeeds, holderNeeds []CapacityNeeds, unknownHolder bool) bool {
-	if unknownHolder {
-		return true
-	}
-	if len(holderNeeds) == 0 {
-		return false
-	}
-	freed := left
-	for _, n := range holderNeeds {
-		freed.FreeMem += n.MemBytes
-		freed.FreeDisk += n.DiskBytes
-		freed.FreeCPU += n.CPUCores
-		freed.FreeCPUPct += n.CPUPct
-	}
-	if freed.FreeCPUPct > 100 {
-		freed.FreeCPUPct = 100
-	}
-	ok, _, _ := freed.fitsDetail(head)
-	return ok
-}
+// waiters are not admitted while any holder remains. The machine
+// drains until the head fits. With no holders, a later waiter that
+// fits may still pass a head that does not: nothing cv holds is
+// keeping the head from starting. Oversize needs are rejected when
+// they are parsed, so a stored head can fit this machine.
+const capacityHeadDrainAfter = 10 * time.Minute
 
 func waiterNeedsJSON(needs CapacityNeeds) string {
 	if needs.Empty() {
 		return ""
 	}
-	b, err := json.Marshal(capacityGrant{Needs: needs})
+	b, err := json.Marshal(capacityGrant{Needs: needs, Version: thisBinaryID()})
 	if err != nil {
 		return ""
 	}
 	return string(b)
+}
+
+// thisBinaryID is the version of the cv process writing the lease, so
+// `cv -pools` can tell a waiter that started on an older binary from
+// one that started after an install. The executable path is the same.
+func thisBinaryID() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	rev := ""
+	dirty := false
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+			if len(rev) > 12 {
+				rev = rev[:12]
+			}
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	ver := info.Main.Version
+	if ver == "" || ver == "(devel)" {
+		if rev == "" {
+			return "dev"
+		}
+		if dirty {
+			return rev + "-dirty"
+		}
+		return rev
+	}
+	return ver
+}
+
+func waiterBinary(pid int, capacity string) string {
+	bin := processBinary(pid)
+	g, ok := parseCapacityRecord(capacity)
+	if !ok || g.Version == "" {
+		return bin
+	}
+	if bin == "" {
+		return g.Version
+	}
+	return bin + "@" + g.Version
 }
 
 func parseCapacityRecord(text string) (capacityGrant, bool) {
@@ -1740,7 +1754,7 @@ func unclaimed(reading CapacityReading, grants []capacityGrant) CapacityReading 
 	if len(grants) == 0 || !reading.Available {
 		return reading
 	}
-	base := grants[0].Free
+	base := firstAdmitted(grants).Free
 	var claims CapacityNeeds
 	for _, g := range grants {
 		claims.MemBytes += g.Needs.MemBytes
@@ -1760,12 +1774,26 @@ func unclaimed(reading CapacityReading, grants []capacityGrant) CapacityReading 
 	return out
 }
 
+// firstAdmitted is the holder whose grant was written first. Lease id
+// order is enqueue order, and backfill can admit a later id first.
+func firstAdmitted(grants []capacityGrant) capacityGrant {
+	best := grants[0]
+	for _, g := range grants[1:] {
+		if g.GrantedUpMS > 0 && (best.GrantedUpMS == 0 || g.GrantedUpMS < best.GrantedUpMS) {
+			best = g
+		}
+	}
+	return best
+}
+
 // tryAdmitCapacity admits waiter id when its needs fit what reading has
 // left after the current holders' grants. The head is admitted first when
-// it fits. A later waiter that fits may pass a head that does not, unless
-// the head is inside a protection window and a holder could still free
-// room for it. A head whose needs were never stored does not block a
-// waiter that fits. It returns, while the waiter waits, why.
+// it fits. A later waiter that fits may pass a head that does not, until
+// the head has waited capacityHeadDrainAfter. After that, later waiters
+// wait while any holder remains, so the machine drains to the head. A
+// head whose needs were never stored is treated the same way: its own
+// process still admits it when it fits. With no holders, a fitting
+// waiter may pass. It returns, while the waiter waits, why.
 func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs CapacityNeeds) (Standing, string, error) {
 	var standing Standing
 	var reason string
@@ -1797,7 +1825,7 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		var grants []capacityGrant
 		var holderNeeds []CapacityNeeds
 		unknownHolder := false
-		rows, err := tx.Query(`SELECT capacity, COALESCE(admitted_at, '') FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts+` ORDER BY id`,
+		rows, err := tx.Query(`SELECT capacity, COALESCE(admitted_at, '') FROM lease WHERE pool = ? AND state = ? AND `+leaseCounts+` ORDER BY admitted_at, id`,
 			capacityPoolName, leaseHolding, boot, now)
 		if err != nil {
 			return err
@@ -1843,15 +1871,13 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 			if known && !head.Needs.Empty() {
 				headFits, _, _ = left.fitsDetail(head.Needs)
 			}
-			if !known || head.Needs.Empty() {
-				admit = true
-			} else if headFits {
+			if headFits {
 				reason = "higher-priority work queued ahead"
 			} else {
 				waited := time.Duration(now-headQueued) * time.Millisecond
-				protect := headProtecting(waited) && holdersCouldFreeRoom(left, head.Needs, holderNeeds, unknownHolder)
-				if protect {
-					reason = "holding capacity for the head of the queue"
+				holdersRemain := unknownHolder || len(holderNeeds) > 0
+				if waited >= capacityHeadDrainAfter && holdersRemain {
+					reason = "draining capacity for the head of the queue"
 				} else {
 					admit = true
 				}
@@ -1860,7 +1886,7 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		if admit {
 			grant := ""
 			if reading.Available && !needs.Empty() {
-				b, err := json.Marshal(capacityGrant{Needs: needs, Free: reading, GrantedUpMS: now})
+				b, err := json.Marshal(capacityGrant{Needs: needs, Free: reading, GrantedUpMS: now, Version: thisBinaryID()})
 				if err != nil {
 					return err
 				}
