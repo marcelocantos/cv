@@ -342,8 +342,10 @@ no holders, check outside load and tell the machine owner if it persists.
 A reading older than 30 seconds, a missing sample
 age, or a failed health check is no reading. If loadmon is unavailable
 or stale, the job waits and `cv -status` says `waiting for capacity
-reading`; it is not admitted unchecked. If loadmon stays down, cv falls
-back to its own CPU-utilisation measurement. What earlier holders were
+reading`; it is not admitted unchecked. If loadmon stays down for 30
+seconds (`CV_CAPACITY_FALLBACK_AFTER`), cv falls back to its own
+CPU-utilisation measurement and only then says loadmon is unavailable; it
+says so again once loadmon readings return. What earlier holders were
 granted counts against the reading until their load shows in it, and a
 claim expires after three minutes (`CV_CAPACITY_CLAIM_TTL`), so a burst of `cpu=4` jobs against
 8 free cores admits two, not all of them. A recipe timeout is wall
@@ -351,6 +353,16 @@ clock: time spent starved after the step starts counts against it, and a
 failed job whose run sampled CPU utilisation at or above 90% records
 `starved` when that load came from other work. `cv -status` names the
 binary each capacity waiter is running.
+
+A rule with both `[pool:]` and `[needs:]` (or `cv -pool P -needs SPEC --`)
+waits in the pool's queue first and keeps that place, with its aging, for
+the whole wait. It joins the capacity queue only when the pool would admit
+it, so waiting for a pool reserves no capacity. At the head of the pool it
+holds the pool's turn, without its slot, until capacity comes: later
+arrivals of equal or lower standing wait behind it, and one that outranks
+it may pass. A waiter that leaves a queue and comes back (its lease lapsed,
+or it stepped out of the capacity queue because the pool was not ready)
+rejoins with the time it first arrived.
 
 `[preempt: kill | pause | never]` (default `never`) lets higher-priority
 work preempt a running recipe: `kill` stops and re-queues only that node
