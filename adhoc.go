@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"time"
 )
 
 // ValidatePoolName checks that name is a legal pool identifier.
@@ -93,77 +92,42 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		Token:    token,
 		JobID:    CurrentJobID(),
 	}
-	if args.Needs.Empty() {
-		if pool != "" {
-			lease, err = ledger.Acquire(&AcquireArgs{
-				LeaseRequest: poolReq,
-				Size:         size,
-				Waiting: func() {
-					fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", args.Argv[0], args.Pool)
-				},
-			})
-			if err != nil {
-				return 1, err
-			}
-		}
-	} else {
-		src := NewMachineCapacity()
-		warned := false
-		announcedPool := false
-		poolBackoff := poolPollInterval
-		for {
-			if pool != "" {
-				room, err := ledger.poolHasRoom(pool, size)
-				if err != nil {
-					return 1, err
-				}
-				if !room {
-					if !announcedPool {
-						announcedPool = true
-						fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", args.Argv[0], args.Pool)
-					}
-					time.Sleep(poolPollInterval)
-					continue
-				}
-			}
-			capLease, err = ledger.AcquireCapacity(&AcquireCapacityArgs{
-				LeaseRequest: LeaseRequest{
-					Priority: args.Priority,
-					Owner:    fmt.Sprintf("%s (%s) in %s", strings.Join(args.Argv, " "), args.Needs.String(), dir),
-					JobID:    CurrentJobID(),
-				},
-				Needs:  args.Needs,
-				Source: src,
-				Waiting: func(reason string) {
-					fmt.Fprintf(os.Stderr, "cv: %q is waiting for capacity (%s)\n", args.Argv[0], reason)
-				},
-				Unavailable: func(endpoint string) {
-					if !warned {
-						warned = true
-						fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; %s\n", endpoint, waitingForCapacityReading)
-					}
-				},
-			})
-			if err != nil {
-				return 1, err
-			}
-			if pool == "" {
-				break
-			}
-			lease, err = ledger.TryAcquire(&AcquireArgs{LeaseRequest: poolReq, Size: size})
-			if errors.Is(err, errPoolBusy) {
-				_ = capLease.Release()
-				capLease = nil
-				time.Sleep(poolBackoff)
-				poolBackoff = nextPoolBackoff(poolBackoff)
-				continue
-			}
-			if err != nil {
-				_ = capLease.Release()
-				return 1, err
-			}
-			break
-		}
+	poolArgs := &AcquireArgs{
+		LeaseRequest: poolReq,
+		Size:         size,
+		Waiting: func() {
+			fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", args.Argv[0], args.Pool)
+		},
+	}
+	capArgs := &AcquireCapacityArgs{
+		LeaseRequest: LeaseRequest{
+			Priority: args.Priority,
+			Owner:    fmt.Sprintf("%s (%s) in %s", strings.Join(args.Argv, " "), args.Needs.String(), dir),
+			JobID:    CurrentJobID(),
+		},
+		Needs:  args.Needs,
+		Source: NewMachineCapacity(),
+		Waiting: func(reason string) {
+			fmt.Fprintf(os.Stderr, "cv: %q is waiting for capacity (%s)\n", args.Argv[0], reason)
+		},
+		Unavailable: func(endpoint string) {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", loadmonFallbackMessage(endpoint))
+		},
+		Recovered: func(endpoint string) {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", loadmonRecoveredMessage(endpoint))
+		},
+	}
+	switch {
+	case pool != "" && !args.Needs.Empty():
+		// One wait for both, keeping its place in each queue (cv job 7275).
+		lease, capLease, err = ledger.AcquirePoolWithCapacity(&AcquirePoolWithCapacityArgs{Pool: *poolArgs, Capacity: *capArgs})
+	case pool != "":
+		lease, err = ledger.Acquire(poolArgs)
+	case !args.Needs.Empty():
+		capLease, err = ledger.AcquireCapacity(capArgs)
+	}
+	if err != nil {
+		return 1, err
 	}
 	defer func() {
 		if capLease != nil {

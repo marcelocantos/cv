@@ -777,16 +777,6 @@ func TestFreshHealthAgeIsAReading(t *testing.T) {
 	}
 }
 
-func TestNextPoolBackoffCapsAtTwoSeconds(t *testing.T) {
-	d := poolPollInterval
-	for range 8 {
-		d = nextPoolBackoff(d)
-	}
-	if d != 2*time.Second {
-		t.Fatalf("pool backoff = %s, want 2s", d)
-	}
-}
-
 // A six-hour stream of 20-minute cpu=2 jobs must not keep a cpu=8 head
 // from starting. After the head has waited capacityHeadDrainAfter, later
 // waiters stop, running jobs finish, and the head starts. Worst case is

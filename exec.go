@@ -51,7 +51,7 @@ type execution struct {
 	ledger      *Ledger        // the machine's ledger, opened on first use
 	poolErr     error
 	capSource   CapacitySource  // live capacity signal (default loadmon)
-	capWarnOnce sync.Once       // warns at most once if loadmon is unavailable
+	capFallback bool            // admission has fallen back to host load (guarded by outputMu)
 	warned      map[string]bool // undefined recipe variables already reported this run
 }
 
@@ -328,7 +328,6 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 	// waiting for a shared resource must not also hold up unrelated recipes.
 	// If a [preempt: kill] recipe is revoked by higher-priority work, its
 	// outputs are not recorded and this loop re-queues only this node.
-	poolBackoff := poolPollInterval
 	for {
 		var leaseToken string
 		if (!rule.needs.Empty() || rule.pool != "") && !e.dryRun {
@@ -336,57 +335,21 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		}
 
 		needPool := rule.pool != "" && !e.dryRun && !e.holdsOwnSlot(rule.pool)
-		if needPool && !rule.needs.Empty() {
-			if err := e.ensureLedger(); err != nil {
-				return err
-			}
-			size, ok := e.poolSizes[rule.pool]
-			if !ok {
-				size = defaultPoolSize
-			}
-			room, err := e.ledger.poolHasRoom(rule.pool, size)
-			if err != nil {
-				return err
-			}
-			if !room {
-				e.outputMu.Lock()
-				fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", rule.target, rule.pool)
-				e.outputMu.Unlock()
-				time.Sleep(poolPollInterval)
-				continue
-			}
+		needCap := !rule.needs.Empty() && !e.dryRun
+		var lease, capLease *Lease
+		var err error
+		switch {
+		case needPool && needCap:
+			// One wait for both, keeping its place in each queue
+			// (cv job 7275).
+			lease, capLease, err = e.acquirePoolWithCapacity(rule, leaseToken)
+		case needCap:
+			capLease, err = e.acquireCapacity(rule, leaseToken)
+		case needPool:
+			lease, err = e.acquirePool(rule, leaseToken)
 		}
-
-		var capLease *Lease
-		if !rule.needs.Empty() && !e.dryRun {
-			var err error
-			if capLease, err = e.acquireCapacity(rule, leaseToken); err != nil {
-				return err
-			}
-		}
-
-		var lease *Lease
-		if needPool {
-			var err error
-			if !rule.needs.Empty() {
-				lease, err = e.tryAcquirePool(rule, leaseToken)
-				if errors.Is(err, errPoolBusy) {
-					if capLease != nil {
-						_ = capLease.Release()
-					}
-					time.Sleep(poolBackoff)
-					poolBackoff = nextPoolBackoff(poolBackoff)
-					continue
-				}
-			} else {
-				lease, err = e.acquirePool(rule, leaseToken)
-			}
-			if err != nil {
-				if capLease != nil {
-					_ = capLease.Release()
-				}
-				return err
-			}
+		if err != nil {
+			return err
 		}
 
 		// Acquire semaphore slot to limit concurrent recipes (released before
@@ -394,7 +357,7 @@ func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) err
 		if e.sem != nil {
 			e.sem <- struct{}{}
 		}
-		err := e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, scan, lease, capLease, leaseToken)
+		err = e.executeRecipe(rule, recipeText, fingerprint, scanDiscovered, scan, lease, capLease, leaseToken)
 		if e.sem != nil {
 			<-e.sem
 		}
@@ -456,6 +419,14 @@ func (e *Executor) ensureLedger() error {
 
 // acquireCapacity waits until live machine capacity satisfies rule.needs.
 func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, error) {
+	args, err := e.capacityArgs(rule, token)
+	if err != nil {
+		return nil, err
+	}
+	return e.ledger.AcquireCapacity(args)
+}
+
+func (e *Executor) capacityArgs(rule *resolvedRule, token string) (*AcquireCapacityArgs, error) {
 	if err := e.ensureLedger(); err != nil {
 		return nil, err
 	}
@@ -467,7 +438,7 @@ func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, er
 	if err != nil {
 		return nil, err
 	}
-	return e.ledger.AcquireCapacity(&AcquireCapacityArgs{
+	return &AcquireCapacityArgs{
 		LeaseRequest: LeaseRequest{
 			Priority: e.priority,
 			Owner:    fmt.Sprintf("%s (%s) in %s", rule.target, rule.needs.String(), dir),
@@ -483,13 +454,22 @@ func (e *Executor) acquireCapacity(rule *resolvedRule, token string) (*Lease, er
 			e.outputMu.Unlock()
 		},
 		Unavailable: func(endpoint string) {
-			e.capWarnOnce.Do(func() {
-				e.outputMu.Lock()
-				fmt.Fprintf(os.Stderr, "cv: loadmon unavailable at %s; %s\n", endpoint, waitingForCapacityReading)
-				e.outputMu.Unlock()
-			})
+			e.outputMu.Lock()
+			if !e.capFallback {
+				e.capFallback = true
+				fmt.Fprintf(os.Stderr, "cv: %s\n", loadmonFallbackMessage(endpoint))
+			}
+			e.outputMu.Unlock()
 		},
-	})
+		Recovered: func(endpoint string) {
+			e.outputMu.Lock()
+			if e.capFallback {
+				e.capFallback = false
+				fmt.Fprintf(os.Stderr, "cv: %s\n", loadmonRecoveredMessage(endpoint))
+			}
+			e.outputMu.Unlock()
+		},
+	}, nil
 }
 
 // Close releases resources held by the executor (such as its ledger
@@ -510,34 +490,30 @@ func (e *Executor) holdsOwnSlot(pool string) bool {
 	return e.ledger.HoldsOwnSlot(pool)
 }
 
-// tryAcquirePool takes a slot in the rule's pool only if one is free now.
-func (e *Executor) tryAcquirePool(rule *resolvedRule, token string) (*Lease, error) {
-	if err := e.ensureLedger(); err != nil {
-		return nil, err
-	}
-	size, ok := e.poolSizes[rule.pool]
-	if !ok {
-		size = defaultPoolSize
-	}
-	dir, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
-	return e.ledger.TryAcquire(&AcquireArgs{
-		LeaseRequest: LeaseRequest{
-			Pool:     rule.pool,
-			Priority: e.priority,
-			Owner:    fmt.Sprintf("%s in %s", rule.target, dir),
-			Token:    token,
-			JobID:    CurrentJobID(),
-			Preempt:  rule.preempt,
-		},
-		Size: size,
-	})
-}
-
 // acquirePool takes a slot in the rule's pool, waiting for one if need be.
 func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error) {
+	args, err := e.poolArgs(rule, token)
+	if err != nil {
+		return nil, err
+	}
+	return e.ledger.Acquire(args)
+}
+
+// acquirePoolWithCapacity takes a slot in the rule's pool and the
+// capacity its needs ask for, in one wait.
+func (e *Executor) acquirePoolWithCapacity(rule *resolvedRule, token string) (*Lease, *Lease, error) {
+	pool, err := e.poolArgs(rule, token)
+	if err != nil {
+		return nil, nil, err
+	}
+	capacity, err := e.capacityArgs(rule, token)
+	if err != nil {
+		return nil, nil, err
+	}
+	return e.ledger.AcquirePoolWithCapacity(&AcquirePoolWithCapacityArgs{Pool: *pool, Capacity: *capacity})
+}
+
+func (e *Executor) poolArgs(rule *resolvedRule, token string) (*AcquireArgs, error) {
 	if err := e.ensureLedger(); err != nil {
 		return nil, err
 	}
@@ -549,7 +525,7 @@ func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error)
 	if err != nil {
 		return nil, err
 	}
-	return e.ledger.Acquire(&AcquireArgs{
+	return &AcquireArgs{
 		LeaseRequest: LeaseRequest{
 			Pool:     rule.pool,
 			Priority: e.priority,
@@ -564,7 +540,7 @@ func (e *Executor) acquirePool(rule *resolvedRule, token string) (*Lease, error)
 			fmt.Fprintf(os.Stderr, "cv: %q is waiting for pool %q\n", rule.target, rule.pool)
 			e.outputMu.Unlock()
 		},
-	})
+	}, nil
 }
 
 // runLeasedRecipe runs a leased recipe in its own process group with a

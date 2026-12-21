@@ -385,7 +385,23 @@ func (s *machineCapacity) Read() (CapacityReading, error) {
 	if host.TakenAt.IsZero() {
 		host.TakenAt = now
 	}
+	// Marked even when cv cannot measure host load either: the fallback
+	// has started, and that is what the waiter reports.
+	host.FromHost = true
 	return host, nil
+}
+
+// One missed loadmon reading is not an outage: a loaded machine can miss
+// the 2 s request now and then. Waiters say loadmon is unavailable only
+// once the fallback to host load starts, and say so again when loadmon
+// readings return.
+func loadmonFallbackMessage(endpoint string) string {
+	return fmt.Sprintf("loadmon at %s has had no fresh reading for %s; admitting by host load until it returns",
+		endpoint, envDuration(capacityFallbackAfterEnv, defaultCapacityFallbackAfter))
+}
+
+func loadmonRecoveredMessage(endpoint string) string {
+	return fmt.Sprintf("loadmon readings at %s have returned; admitting by loadmon again", endpoint)
 }
 
 func (s *loadmonSource) Endpoint() string { return s.baseURL }

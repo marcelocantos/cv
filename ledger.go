@@ -719,10 +719,23 @@ func (l *Ledger) TryAdmit(id int64, size int) (Standing, error) {
 // rows are marked lapsed inside the admission transaction so only the
 // winning waiter kills their stalled process groups.
 func (l *Ledger) tryAdmit(id int64, size int) (Standing, []HolderInfo, error) {
+	standing, _, lapsed, err := l.visitPool(id, size, true)
+	return standing, lapsed, err
+}
+
+// visitPool is a waiter's visit. turn reports whether the waiter is among
+// the first of the queue that the free slots can take. With take it then
+// takes its slot, as TryAdmit does; without, it stays a waiter and keeps
+// its place, so a waiter that must first get something else (capacity)
+// holds the queue without holding a slot. Either way the waiter's lease is
+// renewed when due and a full pool is asked to preempt for it.
+func (l *Ledger) visitPool(id int64, size int, take bool) (Standing, bool, []HolderInfo, error) {
 	var standing Standing
+	var turn bool
 	var lapsed []HolderInfo
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
 		lapsed = nil
+		turn = false
 		now := l.uptimeMS()
 		boot := l.clock.BootID()
 
@@ -759,6 +772,10 @@ func (l *Ledger) tryAdmit(id int64, size int) (Standing, []HolderInfo, error) {
 				}
 				if waiter != id {
 					continue
+				}
+				turn = true
+				if !take {
+					break
 				}
 				wall := l.wallText()
 				if size == 1 {
@@ -835,9 +852,9 @@ func (l *Ledger) tryAdmit(id int64, size int) (Standing, []HolderInfo, error) {
 		return err
 	})
 	if err != nil {
-		return 0, nil, fmt.Errorf("ledger: lease %d: %w", id, err)
+		return 0, false, nil, fmt.Errorf("ledger: lease %d: %w", id, err)
 	}
-	return standing, lapsed, nil
+	return standing, turn, lapsed, nil
 }
 
 // queueOrder returns the waiters of a pool in the order they are to be
@@ -1004,15 +1021,6 @@ func (l *Ledger) Revoke(id int64) error {
 	return nil
 }
 
-// poolHasRoom reports whether pool has a free slot right now.
-func (l *Ledger) poolHasRoom(pool string, size int) (bool, error) {
-	holders, err := l.Holders(pool)
-	if err != nil {
-		return false, err
-	}
-	return len(holders) < size, nil
-}
-
 // Holders returns the leases occupying slots in a pool, oldest first.
 func (l *Ledger) Holders(pool string) ([]int64, error) {
 	var ids []int64
@@ -1175,7 +1183,11 @@ type AcquireArgs struct {
 // Acquire waits for a slot in a pool and returns it held. It polls: the
 // database has no way to wake a waiter in another process.
 func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
-	id, err := l.enqueuePatiently(&args.LeaseRequest)
+	req := args.LeaseRequest
+	if req.QueuedUpMS <= 0 {
+		req.QueuedUpMS = l.uptimeMS()
+	}
+	id, err := l.enqueuePatiently(&req)
 	if err != nil {
 		return nil, err
 	}
@@ -1192,36 +1204,15 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 		}
 		switch standing {
 		case StandingHolding:
-			lease := &Lease{
-				ledger:  l,
-				id:      id,
-				preempt: normalizePreempt(args.Preempt),
-				size:    args.Size,
-				lost:    make(chan struct{}),
-				stop:    make(chan struct{}),
-				kept:    make(chan struct{}),
-			}
-			// TryAdmit set the expiry a full term from a moment ago;
-			// taking it from now errs towards a late deadline by less
-			// than the margin every retry already leaves.
-			go lease.keep(l.clock.Uptime() + leaseTTL)
-			// On an exclusive pool, kill any stalled predecessor whose
-			// lease lapsed before letting this holder start its recipe.
-			if args.Size == 1 && l.killStalled != nil {
-				for _, old := range lapsed {
-					if old.PGID > 1 && old.Token != "" {
-						_ = l.killStalled(old.PGID, old.Token)
-					}
-				}
-			}
-			return lease, nil
+			return l.heldPoolLease(id, args, lapsed), nil
 		case StandingLapsed:
-			// This process went too long without visiting. Its old
-			// place is gone; it joins the back of the queue.
+			// This process went too long without visiting. Its row no
+			// longer counts, but it is the same waiter: it rejoins with
+			// the time it first arrived, so its place and aging stand.
 			if err := l.End(id); err != nil && !isBusy(err) {
 				return nil, err
 			}
-			if id, err = l.enqueuePatiently(&args.LeaseRequest); err != nil {
+			if id, err = l.enqueuePatiently(&req); err != nil {
 				return nil, err
 			}
 			continue
@@ -1234,21 +1225,10 @@ func (l *Ledger) Acquire(args *AcquireArgs) (*Lease, error) {
 	}
 }
 
-// TryAcquire takes a pool slot only if one is free now. It does not wait.
-func (l *Ledger) TryAcquire(args *AcquireArgs) (*Lease, error) {
-	id, err := l.enqueuePatiently(&args.LeaseRequest)
-	if err != nil {
-		return nil, err
-	}
-	standing, lapsed, err := l.tryAdmit(id, args.Size)
-	if err != nil {
-		_ = l.End(id)
-		return nil, err
-	}
-	if standing != StandingHolding {
-		_ = l.End(id)
-		return nil, errPoolBusy
-	}
+// heldPoolLease starts keeping lease id, just admitted to args' pool. On
+// an exclusive pool it first kills any stalled predecessor whose lease
+// lapsed, before this holder starts its recipe.
+func (l *Ledger) heldPoolLease(id int64, args *AcquireArgs, lapsed []HolderInfo) *Lease {
 	lease := &Lease{
 		ledger:  l,
 		id:      id,
@@ -1258,6 +1238,9 @@ func (l *Ledger) TryAcquire(args *AcquireArgs) (*Lease, error) {
 		stop:    make(chan struct{}),
 		kept:    make(chan struct{}),
 	}
+	// The admission set the expiry a full term from a moment ago; taking
+	// it from now errs towards a late deadline by less than the margin
+	// every retry already leaves.
 	go lease.keep(l.clock.Uptime() + leaseTTL)
 	if args.Size == 1 && l.killStalled != nil {
 		for _, old := range lapsed {
@@ -1266,7 +1249,7 @@ func (l *Ledger) TryAcquire(args *AcquireArgs) (*Lease, error) {
 			}
 		}
 	}
-	return lease, nil
+	return lease
 }
 
 // keep renews the lease until it is released, lapsed, or preempted.
@@ -1563,71 +1546,228 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 // AcquireCapacityArgs describes a machine-capacity gate.
 type AcquireCapacityArgs struct {
 	LeaseRequest
-	Needs       CapacityNeeds
-	Source      CapacitySource
-	Waiting     func(reason string)   // called once if held back
-	Unavailable func(endpoint string) // called once if capacity monitor is absent
+	Needs   CapacityNeeds
+	Source  CapacitySource
+	Waiting func(reason string) // called once if held back
+	// Unavailable is called once loadmon has been missing long enough
+	// that admission falls back to host load; Recovered, after that,
+	// once loadmon readings are back.
+	Unavailable func(endpoint string)
+	Recovered   func(endpoint string)
 }
 
 // AcquireCapacity waits in priority order on the ledger's "sys:capacity"
 // queue until Source reports enough free capacity for Needs. A missing or
 // stale reading holds the waiter; it is never admitted unchecked.
 func (l *Ledger) AcquireCapacity(args *AcquireCapacityArgs) (*Lease, error) {
+	w := l.newCapacityWaiter(args)
+	for {
+		lease, err := w.visit()
+		if lease != nil || err != nil {
+			return lease, err
+		}
+		l.sleep(l.jittered(poolPollInterval))
+	}
+}
+
+// A capacityWaiter is one wait in the capacity queue. It keeps the time it
+// first arrived: a waiter that leaves the queue and comes back (its row
+// lapsed, or it stepped out while its pool was not ready for it) rejoins
+// with that time, so it keeps its aging and never starts again at the
+// back (cv job 7275).
+type capacityWaiter struct {
+	l    *Ledger
+	args *AcquireCapacityArgs
+	req  LeaseRequest
+	id   int64 // 0 while not in the queue
+
+	announcedWait bool
+	fellBack      bool
+}
+
+func (l *Ledger) newCapacityWaiter(args *AcquireCapacityArgs) *capacityWaiter {
 	req := args.LeaseRequest
 	req.Pool = capacityPoolName
 	req.Needs = args.Needs
-	id, err := l.enqueuePatiently(&req)
+	return &capacityWaiter{l: l, args: args, req: req}
+}
+
+// visit joins the queue if need be and tries for admission once. It
+// returns the held lease when admitted, and nil while still waiting.
+func (w *capacityWaiter) visit() (*Lease, error) {
+	l, args := w.l, w.args
+	if w.id == 0 {
+		if w.req.QueuedUpMS <= 0 {
+			w.req.QueuedUpMS = l.uptimeMS()
+		}
+		id, err := l.enqueuePatiently(&w.req)
+		if err != nil {
+			return nil, err
+		}
+		w.id = id
+	}
+
+	reading, _ := args.Source.Read()
+	switch {
+	case reading.FromHost && !w.fellBack:
+		w.fellBack = true
+		if args.Unavailable != nil {
+			args.Unavailable(args.Source.Endpoint())
+		}
+	case w.fellBack && reading.Available && !reading.FromHost:
+		w.fellBack = false
+		if args.Recovered != nil {
+			args.Recovered(args.Source.Endpoint())
+		}
+	}
+
+	standing, reason, err := l.tryAdmitCapacity(w.id, reading, args.Needs)
+	if isBusy(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	announcedWait := false
-	announcedUnavail := false
-	for {
-		reading, _ := args.Source.Read()
-		if !reading.Available && !announcedUnavail && args.Unavailable != nil {
-			announcedUnavail = true
-			args.Unavailable(args.Source.Endpoint())
+	switch standing {
+	case StandingHolding:
+		clearCapacityWait()
+		id := w.id
+		w.id = 0
+		lease := &Lease{
+			ledger:  l,
+			id:      id,
+			preempt: normalizePreempt(args.Preempt),
+			lost:    make(chan struct{}),
+			stop:    make(chan struct{}),
+			kept:    make(chan struct{}),
 		}
+		go lease.keep(l.clock.Uptime() + leaseTTL)
+		return lease, nil
+	case StandingLapsed:
+		err := w.leave()
+		return nil, err
+	}
+	if reason == "" {
+		reason = "higher-priority work queued ahead"
+	}
+	writeCapacityWait(reason)
+	if !w.announcedWait && args.Waiting != nil {
+		w.announcedWait = true
+		args.Waiting(reason)
+	}
+	return nil, nil
+}
 
-		standing, reason, err := l.tryAdmitCapacity(id, reading, args.Needs)
+// leave takes the waiter out of the queue. Its next visit rejoins with
+// the time it first arrived.
+func (w *capacityWaiter) leave() error {
+	if w.id == 0 {
+		return nil
+	}
+	err := w.l.End(w.id)
+	if err != nil && !isBusy(err) {
+		return err
+	}
+	w.id = 0
+	return nil
+}
+
+// AcquirePoolWithCapacityArgs describes a pool slot that is to be taken
+// only together with machine capacity.
+type AcquirePoolWithCapacityArgs struct {
+	Pool     AcquireArgs
+	Capacity AcquireCapacityArgs
+}
+
+// AcquirePoolWithCapacity waits for a pool slot and machine capacity and
+// returns both held. The waiter joins the pool's queue once and keeps that
+// place, with its aging, for the whole wait. It joins the capacity queue
+// only when the pool would admit it, so waiting for the pool reserves no
+// capacity; then it holds the pool's turn, without its slot, until
+// capacity comes, and takes the slot. If a higher-ranked waiter takes the
+// turn meanwhile, it gives the capacity back and waits again in the pool,
+// still in its place, and its capacity wait keeps its first arrival too.
+// Nothing is given up on a retry (cv job 7275 lost lab six times, each
+// time going to the back).
+func (l *Ledger) AcquirePoolWithCapacity(args *AcquirePoolWithCapacityArgs) (*Lease, *Lease, error) {
+	preq := args.Pool.LeaseRequest
+	if preq.QueuedUpMS <= 0 {
+		preq.QueuedUpMS = l.uptimeMS()
+	}
+	id, err := l.enqueuePatiently(&preq)
+	if err != nil {
+		return nil, nil, err
+	}
+	cw := l.newCapacityWaiter(&args.Capacity)
+	fail := func(err error) (*Lease, *Lease, error) {
+		_ = cw.leave()
+		_ = l.End(id)
+		return nil, nil, err
+	}
+	announced := false
+	for {
+		standing, turn, _, err := l.visitPool(id, args.Pool.Size, false)
 		if isBusy(err) {
 			l.sleep(l.jittered(poolPollInterval))
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
-		switch standing {
-		case StandingHolding:
-			clearCapacityWait()
-			lease := &Lease{
-				ledger:  l,
-				id:      id,
-				preempt: normalizePreempt(args.Preempt),
-				lost:    make(chan struct{}),
-				stop:    make(chan struct{}),
-				kept:    make(chan struct{}),
-			}
-			go lease.keep(l.clock.Uptime() + leaseTTL)
-			return lease, nil
-		case StandingLapsed:
+		if standing == StandingLapsed {
+			// Same waiter, same arrival time: see Acquire.
 			if err := l.End(id); err != nil && !isBusy(err) {
-				return nil, err
+				return fail(err)
 			}
-			if id, err = l.enqueuePatiently(&req); err != nil {
-				return nil, err
+			if id, err = l.enqueuePatiently(&preq); err != nil {
+				return fail(err)
 			}
 			continue
 		}
-		if reason == "" {
-			reason = "higher-priority work queued ahead"
+		if !turn {
+			// Not the pool's turn: hold no place in the capacity queue,
+			// where a waiter at the head would hold back others.
+			if err := cw.leave(); err != nil {
+				return fail(err)
+			}
+			if !announced && args.Pool.Waiting != nil {
+				announced = true
+				args.Pool.Waiting()
+			}
+			l.sleep(l.jittered(poolPollInterval))
+			continue
 		}
-		writeCapacityWait(reason)
-		if !announcedWait && args.Waiting != nil {
-			announcedWait = true
-			args.Waiting(reason)
+
+		capLease, err := cw.visit()
+		if err != nil {
+			return fail(err)
 		}
-		l.sleep(l.jittered(poolPollInterval))
+		if capLease == nil {
+			l.sleep(l.jittered(poolPollInterval))
+			continue
+		}
+
+		for {
+			standing, _, lapsed, err := l.visitPool(id, args.Pool.Size, true)
+			if isBusy(err) {
+				l.sleep(l.jittered(poolPollInterval))
+				continue
+			}
+			if err != nil {
+				_ = capLease.Release()
+				return fail(err)
+			}
+			if standing == StandingHolding {
+				return l.heldPoolLease(id, &args.Pool, lapsed), capLease, nil
+			}
+			break
+		}
+		// Overtaken between the two admissions, or the pool row lapsed:
+		// give the capacity back and wait in the pool again. The next
+		// visit finds the place (or rejoins with the same arrival time).
+		if err := capLease.Release(); err != nil && !isBusy(err) {
+			return fail(err)
+		}
 	}
 }
 
