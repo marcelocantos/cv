@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -32,7 +33,13 @@ func TestAPoolRuleWithNeedsKeepsItsPlaceWhileCapacityIsShort(t *testing.T) {
 	t.Setenv("CV_CONFIG_HOME", t.TempDir())
 
 	dir := t.TempDir()
-	const cvfile = "!device-test [pool: lab] [needs: cpu=6]:\n    true\n"
+	// The need is every core this machine has: the largest the parser
+	// accepts, and one a half-loaded reading cannot meet, whatever the
+	// runner's size.
+	needCPU := max(1, runtime.NumCPU())
+	shortCPU := float64(needCPU) / 2
+	ampleCPU := float64(needCPU) * 2
+	cvfile := fmt.Sprintf("!device-test [pool: lab] [needs: cpu=%d]:\n    true\n", needCPU)
 	writeFile(t, filepath.Join(dir, "cvfile"), cvfile)
 	old, _ := os.Getwd()
 	if err := os.Chdir(dir); err != nil {
@@ -61,7 +68,7 @@ func TestAPoolRuleWithNeedsKeepsItsPlaceWhileCapacityIsShort(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := &fakeCapacitySource{reading: CapacityReading{Available: true, FreeCPU: 2, FreeMem: 1 << 34, FreeDisk: 1 << 40}}
+	src := &fakeCapacitySource{reading: CapacityReading{Available: true, FreeCPU: shortCPU, FreeMem: 1 << 34, FreeDisk: 1 << 40}}
 	e := NewExecutor(g, bs, NewVars(), &ExecutorArgs{CapacitySource: src})
 	defer e.Close()
 	built := make(chan error, 1)
@@ -103,7 +110,7 @@ func TestAPoolRuleWithNeedsKeepsItsPlaceWhileCapacityIsShort(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(3 * time.Second)
-	src.Set(CapacityReading{Available: true, FreeCPU: 8, FreeMem: 1 << 34, FreeDisk: 1 << 40})
+	src.Set(CapacityReading{Available: true, FreeCPU: ampleCPU, FreeMem: 1 << 34, FreeDisk: 1 << 40})
 
 	select {
 	case err := <-built:
