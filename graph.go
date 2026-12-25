@@ -5,6 +5,7 @@ package cv
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -929,19 +930,25 @@ func copyCaptures(in map[string]string) map[string]string {
 
 // PrintGraph prints the dependency subgraph rooted at the given targets as DOT.
 func (g *Graph) PrintGraph(targets []string) error {
-	fmt.Println("digraph cv {")
-	fmt.Println("  rankdir=LR;")
+	return g.WriteGraph(os.Stdout, targets)
+}
+
+// WriteGraph is PrintGraph to w. It resolves only: no recipe, scan or
+// fingerprint runs.
+func (g *Graph) WriteGraph(w io.Writer, targets []string) error {
+	fmt.Fprintln(w, "digraph cv {")
+	fmt.Fprintln(w, "  rankdir=LR;")
 	visited := map[string]bool{}
 	for _, t := range targets {
-		if err := g.printGraph(t, visited, true); err != nil {
+		if err := g.writeGraph(w, t, visited, true); err != nil {
 			return err
 		}
 	}
-	fmt.Println("}")
+	fmt.Fprintln(w, "}")
 	return nil
 }
 
-func (g *Graph) printGraph(target string, visited map[string]bool, entering bool) error {
+func (g *Graph) writeGraph(w io.Writer, target string, visited map[string]bool, entering bool) error {
 	if name, configs, ok := g.configuredRequest(target); ok {
 		view, err := g.configured(configs)
 		if err != nil {
@@ -960,7 +967,7 @@ func (g *Graph) printGraph(target string, visited map[string]bool, entering bool
 		return err
 	}
 	if rule.isTask {
-		fmt.Printf("  %q [shape=box];\n", id)
+		fmt.Fprintf(w, "  %q [shape=box];\n", id)
 	}
 	var deps []string
 	if entering {
@@ -973,8 +980,8 @@ func (g *Graph) printGraph(target string, visited map[string]bool, entering bool
 		if name, configs, ok := g.configuredRequest(p); ok {
 			child = name + ":" + strings.Join(configs, "+")
 		}
-		fmt.Printf("  %q -> %q;\n", id, child)
-		if err := g.printGraph(p, visited, false); err != nil {
+		fmt.Fprintf(w, "  %q -> %q;\n", id, child)
+		if err := g.writeGraph(w, p, visited, false); err != nil {
 			return err
 		}
 	}

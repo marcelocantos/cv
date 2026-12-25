@@ -1,7 +1,11 @@
 # cv across machines
 
-Design, 2026-12-26. Nothing here is built. Targets: 🎯T72 and its children
-in `bullseye.yaml`.
+Design, 2026-12-26. Targets: 🎯T72 and its children in `bullseye.yaml`.
+Built so far: the snapshot and workspace library (🎯T72.1, `snapshot.go`,
+`workspace.go`). No runner, listener or network code exists. What the first
+slice measured, and where it corrected this document, is in
+[cross-machine-snapshot.md](cross-machine-snapshot.md) and
+[cross-machine-resolution.md](cross-machine-resolution.md).
 
 ## The request
 
@@ -59,7 +63,10 @@ Read from the source at `fe80414` and measured on the Mac on 2026-12-26.
 | Monkey Man: M1, 16 GB, swap nearly full; Go tests of cv take 1.07 to 1.1 times the Mac's wall time; C and Swift builds fail there (`~/work/research/2026-12-21-cloud-engineering/monkey-man.md`). | A weak runner must be limited by the Mac's own record of what it can take, not by what it reports. |
 | The Mac's load average during this work was 148 on 16 cores. | The point is to take test and gate work off the Mac. |
 
-Working trees are small and git history is not:
+Working trees are small and git history is not. These counts leave out
+submodules, which a snapshot includes: with them spyder is 45,383 files and
+489 MB, and jago, the largest of the cvfile projects, 24,432 files and
+904 MB:
 
 | Repo | Files (tracked, plus untracked and not ignored) | Size | `.git` | Enumerate and stat | Hash every file, one thread |
 |---|---|---|---|---|---|
@@ -267,8 +274,24 @@ can add a node on Linux that the Mac never saw. The rule:
   the machine that discovered it.
 
 The same loop serves a `[scan:]` rule that discovers an in-graph dependency
-on the runner. How often real cvfiles disagree across machines is not
-known; it is the second prototype (section 13).
+on the runner. 
+None of the 23 cvfiles on the Mac needs this loop today: given the same
+tree, macOS and Linux resolve every goal alike
+([cross-machine-resolution.md](cross-machine-resolution.md)). What does
+differ, the loop cannot see. A `$[shell ...]` whose command fails becomes an
+empty string and no error, so a runner without `python3`, or a snapshot
+without the repository the command asks, gives a smaller graph that then
+builds with inputs missing. So:
+
+- The runner reports the leg's graph (its nodes and edges) before it runs
+  anything. If the coordinator's graph has an edge that the runner's lacks,
+  the leg stops as a `placement` fault that names the edge.
+- cv must also say when a `$[shell ...]` command fails. It cannot be an
+  error outright: `$[shell command -v ccache]` fails by design.
+- `[needs:]` must be checked against the machine when a rule is about to
+  run there, not when the cvfile is read. Today one rule with
+  `[needs: mem=16G]` makes jago's whole cvfile unreadable on a machine with
+  15.7 GB, goals that need nothing included.
 
 ### Staleness across machines
 
@@ -312,15 +335,18 @@ A job that never places a leg takes no snapshot and costs nothing new.
 | File set, git directory | `git ls-files -co --exclude-standard` from the project root, submodules walked the same way: tracked files, plus untracked files that are not ignored. |
 | File set, no git | Every file under the directory, less the cvfile's exclusions. |
 | Adjustments | `sync` statements in the cvfile add ignored paths the build needs (a vendored SDK) and drop paths it does not (raw assets). |
-| Withheld, always | `.git`, `.cv`, and names that look like credentials: `.env*`, `*.pem`, `*.key`, `*.p12`, `*.keystore`, `.netrc`, `.npmrc`, `id_*`, `credentials*.json` and the like. Only the runner's grant can release one; the project cannot. |
+| Withheld, always | `.git`, `.cv`, and names that look like credentials: `.env*`, `*.pem`, `*.key`, `*.p12`, `*.keystore`, `.netrc`, `.npmrc`, `id_*`, `credentials*.json` and the like. Only the runner's grant can release one; the project cannot. `id_*` also catches source files (box2d's `id_pool.c`), so the owner may want it narrowed to the names ssh uses. |
+| Not carried, and reported | A git repository inside the tree that is not a submodule, a submodule that is not checked out, sockets and pipes. Empty directories are not carried, as in git. |
 | Entry | Path relative to the root with `/` separators, type (file, symlink), executable bit, size, SHA-256. Symlinks are recorded, not followed. |
 | Root | SHA-256 of the sorted manifest. The job records it; `cv -status ID` shows it. |
 | Consistency | Files are stat-ed again after hashing. One that changed during the pass is hashed again. |
 | Git facts | The leg's recipes see `CV_SNAPSHOT`, `CV_GIT_COMMIT` and `CV_GIT_DIRTY`. There is no repository on the runner. |
 | Report | The job log says how many files were sent and lists what was withheld, so a remote failure for a missing file is explained where it is read. |
 
-Hashing reuses cv's `(path, mtime, size)` cache, so an unchanged tree costs
-a stat per file: 0.2 to 0.4 s for the largest trees above.
+Hashes are remembered between jobs in a file, keyed by inode, change time,
+mtime and size, so an unchanged tree costs a stat per file. cv's own
+`(path, mtime, size)` cache would not do: it lives in one process, and it
+misses an edit that restores size and mtime.
 
 **No git history on the runner.** The trees are megabytes and the
 repositories are gigabytes; history is where purged secrets live; and
@@ -334,8 +360,10 @@ portable. A repository view on the runner is a later option
 
 The coordinator keeps, for each runner workspace, the manifest it last
 sent. The difference from the new snapshot is computed on the Mac with no
-round trip, which also gives the placement step the bytes a sync would
-cost.
+round trip, which gives the placement step an estimate of the bytes a sync
+would cost. It is only an estimate: a leg can rewrite a source file (a
+formatter, a generator), so the runner compares the snapshot with the files
+in its workspace, not with the last manifest, and asks for what differs.
 
 - The runner asks for the blobs it lacks by hash. The coordinator streams
   them in one compressed response, small files packed together. The runner
@@ -350,7 +378,7 @@ What the link has to bear:
 
 | Case | Bytes moved |
 |---|---|
-| First leg of a repository on a runner | The whole working set: 2 MB (cv) to 91 MB (jevons). Seconds on a LAN. |
+| First leg of a repository on a runner | The whole working set, submodules included: 2 MB (cv) to 904 MB (jago). Writing it costs about 0.6 to 0.8 ms of CPU a file whatever the link. |
 | A later leg, same or sibling worktree | Changed files only. Typically kilobytes. |
 | Unchanged tree | The root hash. |
 | Outputs coming home | Only files a local node or the job's goal needs, fetched when needed. |
@@ -406,7 +434,7 @@ worktree's first leg moves only what differs.
 | Runner, per slot | Build outputs and `.cv/` state | Slots are evicted least recently used when the runner is over budget. A slot in use is never evicted. |
 | Runner, shared | The runner user's own tool caches (Go module and build cache, Cargo, Gradle), as on any machine | Inside the runner's root, so the same budget covers them. |
 | Runner | `disk_budget` in `runner.yaml` covers everything under the runner's root. Over budget with nothing evictable, the runner takes no new leg and `cv -runners` says `no disk`. | Set per machine; no default above 50 GB. |
-| Mac, first slices | Nothing. Blobs are read from the working tree when the runner asks, during dispatch. | Zero bytes. |
+| Mac, first slices | Nothing. Blobs are read from the working tree when the runner asks, during dispatch. A file edited between the snapshot and the fetch no longer matches its hash: the sync fails, having changed nothing, and dispatch takes a new snapshot. | Zero bytes. |
 | Mac, split graphs | A job with legs on two runners must hold its snapshot until the second leg starts. Changed files are pinned with APFS `clonefile` on the tree's own volume, which costs no space until the file changes. | Capped (10 GB, 7 days), least recently used. |
 
 A dependency fetched from a private source cannot be fetched on a runner,
@@ -705,8 +733,9 @@ the new cv (🎯T69 and 🎯T70 record what stale waiters cost).
 ## 13. The hard problems
 
 1. **The graph may differ between machines.** Section 5 handles it with
-   "needed" nodes and a re-run, but how often it happens, and whether the
-   loop converges on real cvfiles, is unmeasured.
+   "needed" nodes and a re-run. Measured (🎯T72.2), the operating system
+   makes no difference to any of the 23 cvfiles; a missing repository or
+   tool does, silently, in the three yourworld2 trees.
 2. **"What is on disk" is more than the tree.** Toolchains, global caches,
    local services, devices, ignored inputs and git state do not travel.
    `[on:]` makes each project say which rules do not need them, and the
