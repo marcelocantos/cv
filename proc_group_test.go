@@ -67,8 +67,10 @@ func TestAVerifiedGroupIsCheckedAgainBeforeEverySignal(t *testing.T) {
 		orphans = "sleep 600 </dev/null >/dev/null 2>&1 &"
 	)
 	nobody := func(int) map[int]uint64 { return map[int]uint64{} }
-	// How long after the last look the process now in the group started.
-	const soon, longAfter = groupForkGap - time.Second, time.Hour
+	// How long after the last look the process now in the group started. Not
+	// by hours: the machine may have booted only minutes ago, and Linux
+	// counts from then.
+	const soon, tooLate = groupForkGap - time.Second, groupForkGap + time.Second
 	for _, tc := range []struct {
 		name        string
 		script      string
@@ -80,7 +82,7 @@ func TestAVerifiedGroupIsCheckedAgainBeforeEverySignal(t *testing.T) {
 		{"another process has the leader's pid", stays, false,
 			func(pgid int) map[int]uint64 { return map[int]uint64{pgid: 1} }, soon, false},
 		{"a leader appears after the group's own had gone", stays, false, nobody, soon, false},
-		{"another group's leader has come and gone", orphans, true, nobody, longAfter, false},
+		{"another group's leader has come and gone", orphans, true, nobody, tooLate, false},
 		{"another recipe's process is in it", "sh -c '# cv-lease=another\nsleep 600\nexit' </dev/null >/dev/null 2>&1 &", true, nobody, soon, false},
 		// macOS hides the token of these: they are known by continuity.
 		{"a child was forked as the shell died", orphans, true, nobody, soon, true},
@@ -90,7 +92,7 @@ func TestAVerifiedGroupIsCheckedAgainBeforeEverySignal(t *testing.T) {
 				seen[m.pid] = m.started
 			}
 			return seen
-		}, longAfter, true},
+		}, tooLate, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pgid := startGroup(t, tc.script, tc.leaderExits)
