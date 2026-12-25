@@ -799,6 +799,14 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 						lbl = fmt.Sprintf("job:%s (%s)", wt.JobID, wt.Owner)
 					}
 					part := fmt.Sprintf("wait#%d:%s[p%d->%d]", wt.QueuePos, lbl, wt.Priority, wt.EffectivePriority)
+					if wt.WaitsFor != "" {
+						part += " waits for capacity (" + wt.WaitsFor + ")"
+						if wt.LetsPass {
+							part += ", others may pass"
+						} else {
+							part += ", holds the turn"
+						}
+					}
 					if wt.Binary != "" {
 						part += " bin=" + wt.Binary
 					}

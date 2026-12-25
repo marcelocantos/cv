@@ -357,12 +357,21 @@ binary each capacity waiter is running.
 A rule with both `[pool:]` and `[needs:]` (or `cv -pool P -needs SPEC --`)
 waits in the pool's queue first and keeps that place, with its aging, for
 the whole wait. It joins the capacity queue only when the pool would admit
-it, so waiting for a pool reserves no capacity. At the head of the pool it
-holds the pool's turn, without its slot, until capacity comes: later
-arrivals of equal or lower standing wait behind it, and one that outranks
-it may pass. A waiter that leaves a queue and comes back (its lease lapsed,
-or it stepped out of the capacity queue because the pool was not ready)
-rejoins with the time it first arrived.
+it, so waiting for a pool reserves no capacity. At the head of the pool, while
+capacity is short, it holds the pool's turn, without its slot, for 30 seconds
+after the pool frees and whenever the capacity queue is draining for it.
+The rest of the time it lets later waiters pass. It is asked first again,
+for another 30 seconds, when a full pool frees, also after a job that passed
+it took the last slot. A drain begins after 10 minutes of waiting and lasts
+about 20; time another job has the pool does not use it up. The head does not
+stop a `[preempt: kill]` job that passed it. `cv -pools` shows it as
+`waits for capacity (cpu=6)`, then `others may pass` or `holds the turn`. A
+waiter that leaves a queue and comes back (its lease lapsed, or it stepped
+out of the capacity queue because the pool was not ready) rejoins with the
+time it first arrived.
+
+A job that is already waiting keeps the cv version it started with, so a
+fix to these rules reaches it only when it is started again.
 
 `[preempt: kill | pause | never]` (default `never`) lets higher-priority
 work preempt a running recipe: `kill` stops and re-queues only that node
@@ -818,7 +827,9 @@ default.
 
 `-mcp ADDR` serves a read-only MCP interface over Streamable HTTP at
 `http://ADDR/mcp`, for an agent coordinating jobs across projects. ADDR
-must be on the loopback interface. Three tools:
+must be on the loopback interface. A job's T3 thread carries its title and
+link, or `link_error` saying why not (`t3 thread show` failed or did not
+answer in time). Three tools:
 
 | Tool | Answers |
 |---|---|

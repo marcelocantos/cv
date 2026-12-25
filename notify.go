@@ -409,10 +409,16 @@ func sendT3Notice(cliPath, threadID string, payload *JobNoticePayload) (permanen
 	return sendT3Text(cliPath, threadID, formatT3Message(payload))
 }
 
+// notifyT3Context bounds one t3 thread send. A test replaces it to cut a
+// send off at a chosen event instead of after a time.
+var notifyT3Context = func() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), notifyT3Timeout)
+}
+
 // sendT3Text sends one message to a T3 thread with `t3 thread send`. A busy
 // thread gets it as its next turn.
 func sendT3Text(cliPath, threadID, msg string) (permanent bool, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), notifyT3Timeout)
+	ctx, cancel := notifyT3Context()
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cliPath, "thread", "send", threadID, msg)
 	// A client stopped at the timeout may leave children holding its

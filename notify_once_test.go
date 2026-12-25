@@ -4,6 +4,7 @@
 package cv
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,12 +73,23 @@ func sends(t *testing.T, record string) int {
 }
 
 func TestASlowT3SendIsNotSentAgain(t *testing.T) {
-	t.Cleanup(func() { notifyT3Timeout = notifyT3TimeoutDefault })
-	// The fake t3 must start and record the send before the timeout cuts
-	// it off; on a heavily loaded machine starting a shell can take over a
-	// second.
-	notifyT3Timeout = 3 * time.Second
 	path, record := fakeT3(t, 8*time.Second, 0)
+	// Cut the send off once the fake t3 has recorded it, however long a
+	// loaded machine takes to start it.
+	old := notifyT3Context
+	t.Cleanup(func() { notifyT3Context = old })
+	notifyT3Context = func() (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for ctx.Err() == nil {
+				if data, _ := os.ReadFile(record); len(data) > 0 {
+					cancel()
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}()
+		return ctx, cancel
+	}
 	l := endedJobWithT3Notice(t, path)
 
 	l.DeliverJobNotice("1")

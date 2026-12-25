@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 )
 
 // The variables through which a job started by a test would reach
@@ -25,6 +26,11 @@ var outsideWorld = []string{
 	"CODEX_THREAD_ID",
 	"CV_JOB_ID",
 }
+
+// testWaitLimit bounds a wait for something that should happen, so that a
+// hang fails with a message. It is far longer than any such wait takes: a
+// tighter bound fails on a loaded machine and proves nothing more.
+const testWaitLimit = 2 * time.Minute
 
 func TestMain(m *testing.M) {
 	for _, name := range outsideWorld {

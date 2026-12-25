@@ -302,7 +302,7 @@ func TestWrappersThatRunAForegroundDefaultRuleAllComplete(t *testing.T) {
 	ids := m.wrappers(nil, func(proj string, n int) string { return "cd " + proj + " && " + cvBin + " use" })
 	m.touch("go")
 	for n, id := range ids {
-		if code, ok := m.waitBounded(id, 30*time.Second); !ok || code != 0 {
+		if code, ok := m.waitBounded(id, testWaitLimit); !ok || code != 0 {
 			t.Fatalf("wrapper %d (job %s): ended=%v exit %d; the pool is deadlocked\n%s", n, id, ok, code, m.jobLog(id))
 		}
 		if !m.exists(fmt.Sprintf("ran%d", n)) {
@@ -337,7 +337,7 @@ func TestParallelRulesUnderAnImplicitHolderStillQueueOnTheirOwnPool(t *testing.T
 	a := m.project("!use [pool: lab]:" + exclusiveRecipe)
 	b := m.project("!use [pool: lab]:" + exclusiveRecipe)
 	id := m.adhoc(nil, nil, "sh", "-c", fmt.Sprintf("(cd %s && %s use) & (cd %s && %s use) & wait", a, cvBin, b, cvBin))
-	if code, ok := m.waitBounded(id, 30*time.Second); !ok || code != 0 {
+	if code, ok := m.waitBounded(id, testWaitLimit); !ok || code != 0 {
 		t.Fatalf("holder: ended=%v exit %d\n%s", ok, code, m.jobLog(id))
 	}
 	if m.exists("overlap") {
@@ -351,7 +351,7 @@ func TestOnlyTheHoldersOwnSlotIsPassedDown(t *testing.T) {
 	m.admission(implicitOn)
 	parent := m.adhoc(nil, nil, "sh", "-c",
 		"echo \"parent:$CV_HELD_LEASES\" > "+m.shared("env")+"; "+cvBin+" -d -wait -no-notify -- sh -c 'echo \"child:$CV_HELD_LEASES\" >> "+m.shared("env")+"'")
-	if code, ok := m.waitBounded(parent, 20*time.Second); !ok || code != 0 {
+	if code, ok := m.waitBounded(parent, testWaitLimit); !ok || code != 0 {
 		t.Fatalf("parent: ended=%v exit %d\n%s", ok, code, m.jobLog(parent))
 	}
 	lines := m.lines("env")
@@ -434,9 +434,9 @@ func TestAScrubbedDetachedChildIsFlaggedNotFailed(t *testing.T) {
 	// pool is free they run, and the test ends when every job has ended.
 	for n := range ids {
 		name := fmt.Sprintf("ran%d", n)
-		waitForWithin(t, time.Minute, "the freed child to run "+name, func() bool { return m.exists(name) })
+		waitForWithin(t, testWaitLimit, "the freed child to run "+name, func() bool { return m.exists(name) })
 	}
-	waitForWithin(t, time.Minute, "every job to end", func() bool {
+	waitForWithin(t, testWaitLimit, "every job to end", func() bool {
 		out, err := m.cv(t.TempDir(), "-status", "-json").Output()
 		return err == nil && !strings.Contains(string(out), `"state": "running"`)
 	})
@@ -452,7 +452,7 @@ func (m *machine) checkFlaggedNotFailed(ids []string, env []string) {
 		cmd.Env = append(cmd.Env, env...)
 		return cmd
 	}
-	waitForWithin(m.t, 30*time.Second, "cv -pools to flag the pool", func() bool {
+	waitForWithin(m.t, testWaitLimit, "cv -pools to flag the pool", func() bool {
 		out, _ := withEnv("-pools").Output()
 		return strings.Contains(string(out), `pool "default" may be deadlocked`)
 	})
@@ -500,7 +500,7 @@ func TestHoldersThatSubmitWithoutWaitingLoseNothing(t *testing.T) {
 	})
 	m.touch("go")
 	for n, id := range ids {
-		if code, ok := m.waitBounded(id, 40*time.Second); !ok || code != 0 {
+		if code, ok := m.waitBounded(id, testWaitLimit); !ok || code != 0 {
 			t.Fatalf("holder %d: ended=%v exit %d\n%s", n, ok, code, m.jobLog(id))
 		}
 	}

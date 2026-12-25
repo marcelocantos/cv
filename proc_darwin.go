@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -41,20 +42,31 @@ func processHasToken(pid int, token string) bool {
 	return bytes.Contains(raw[4:], []byte(token))
 }
 
-// pgidMembers returns the PIDs currently in process group pgid.
-func pgidMembers(pgid int) ([]int, error) {
+// groupMembers returns the processes currently in process group pgid.
+func groupMembers(pgid int) ([]groupMember, error) {
 	kps, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pgid)
 	if err != nil {
 		return nil, err
 	}
-	pids := make([]int, 0, len(kps))
+	const zombie = 5 // SZOMB in sys/proc.h
+	members := make([]groupMember, 0, len(kps))
 	for i := range kps {
-		if pid := int(kps[i].Proc.P_pid); pid > 0 {
-			pids = append(pids, pid)
+		p := &kps[i].Proc
+		if p.P_pid <= 0 {
+			continue
 		}
+		members = append(members, groupMember{
+			pid:     int(p.P_pid),
+			started: uint64(p.P_starttime.Sec)*1e6 + uint64(p.P_starttime.Usec),
+			dead:    p.P_stat == zombie,
+		})
 	}
-	return pids, nil
+	return members, nil
 }
+
+// startClock reads the clock of groupMember.started: on macOS the time of
+// day, in microseconds.
+func startClock() uint64 { return uint64(time.Now().UnixMicro()) }
 
 // foregroundPriority is the scheduling priority macOS gives a process
 // started from an interactive shell (`ps -o pri`).

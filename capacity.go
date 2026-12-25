@@ -29,10 +29,9 @@ import (
 )
 
 const (
-	defaultLoadmonURL  = "http://127.0.0.1:18746"
-	loadmonEnvVar      = "CV_LOADMON_URL"
-	loadmonHTTPTimeout = 2 * time.Second
-	capacityPoolName   = "sys:capacity"
+	defaultLoadmonURL = "http://127.0.0.1:18746"
+	loadmonEnvVar     = "CV_LOADMON_URL"
+	capacityPoolName  = "sys:capacity"
 
 	// A loadmon sample older than this is not used for admission.
 	defaultCapacityMaxAge = 30 * time.Second
@@ -263,6 +262,10 @@ type CapacitySource interface {
 	Read() (CapacityReading, error)
 	Endpoint() string
 }
+
+// loadmonHTTPTimeout bounds one request to loadmon. A test that needs the
+// reply raises it.
+var loadmonHTTPTimeout = 2 * time.Second
 
 // loadmonSource reads GET /v1/pressure from loadmon.
 type loadmonSource struct {

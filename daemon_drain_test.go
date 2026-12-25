@@ -41,7 +41,7 @@ func TestAStoppingDaemonFinishesTheStartInFlight(t *testing.T) {
 			},
 		})
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testWaitLimit)
 	for !daemonHealthy(sock) {
 		if time.Now().After(deadline) {
 			t.Fatal("the daemon did not come up")

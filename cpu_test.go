@@ -23,9 +23,9 @@ func TestTreeCPUCountsChildrenThatHaveEnded(t *testing.T) {
 	if _, err := treeCPU(cmd.Process.Pid); errors.Is(err, errNoCPUReading) {
 		t.Skip(err)
 	}
-	for deadline := time.Now().Add(30 * time.Second); !fileExists(ended); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(testWaitLimit); !fileExists(ended); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("the child did not finish its 0.6 s of work in 30 s")
+			t.Fatal("the child did not finish its 0.6 s of work in time")
 		}
 	}
 	cpu, err := treeCPU(cmd.Process.Pid)

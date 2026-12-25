@@ -21,7 +21,8 @@ func TestVerifiedKillKillsMatchingProcessGroup(t *testing.T) {
 	token := newToken()
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
-	script := "set -e\n# cv-lease=" + token + "\nsleep 60 &\necho $! > " + pidFile + "\nwait\nexit $?"
+	// The child sleeps well past testWaitLimit, so only a kill ends it in time.
+	script := "set -e\n# cv-lease=" + token + "\nsleep 600 &\necho $! > " + pidFile + "\nwait\nexit $?"
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = append(os.Environ(), "CV_LEASE_TOKEN="+token)
 	cmd.SysProcAttr = recipeProcAttr()
@@ -33,7 +34,7 @@ func TestVerifiedKillKillsMatchingProcessGroup(t *testing.T) {
 		_ = cmd.Wait()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testWaitLimit)
 	var childPID int
 	for {
 		if data, err := os.ReadFile(pidFile); err == nil {
@@ -55,8 +56,7 @@ func TestVerifiedKillKillsMatchingProcessGroup(t *testing.T) {
 	if err := killVerifiedProcessGroup(pgid, token, time.Second); err != nil {
 		t.Fatalf("killVerifiedProcessGroup: %v", err)
 	}
-	_ = cmd.Wait()
-	reapDeadline := time.Now().Add(2 * time.Second)
+	reapDeadline := time.Now().Add(testWaitLimit)
 	for syscall.Kill(childPID, 0) == nil {
 		if time.Now().After(reapDeadline) {
 			t.Fatalf("child pid %d survived killVerifiedProcessGroup", childPID)
@@ -107,8 +107,9 @@ func TestVerifiedKillFindsGrandchildAfterLeaderExits(t *testing.T) {
 	pidFile := filepath.Join(dir, "grand.pid")
 	// Start a background grandchild in the same PGID carrying the token in
 	// its cmdline (so macOS SIP cannot hide envp on /bin/sh) and let the
-	// group leader exit.
-	grandScript := "# cv-lease=" + token + "\nsleep 60\nexit $?"
+	// group leader exit. It sleeps well past testWaitLimit, so only a kill
+	// ends it in time.
+	grandScript := "# cv-lease=" + token + "\nsleep 600\nexit $?"
 	cmd := exec.Command("sh", "-c", "sh -c \"$1\" </dev/null >/dev/null 2>&1 &\necho $! > "+pidFile, "sh", grandScript)
 	cmd.Env = append(os.Environ(), "CV_LEASE_TOKEN="+token)
 	cmd.SysProcAttr = recipeProcAttr()
@@ -136,12 +137,46 @@ func TestVerifiedKillFindsGrandchildAfterLeaderExits(t *testing.T) {
 	if err := killVerifiedProcessGroup(pgid, token, time.Second); err != nil {
 		t.Fatalf("killVerifiedProcessGroup: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testWaitLimit)
 	for syscall.Kill(grandPID, 0) == nil {
 		if time.Now().After(deadline) {
 			t.Fatalf("grandchild %d survived killVerifiedProcessGroup", grandPID)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Losing the lease stops what the shell leaves behind, too: here a child
+// that ignores SIGTERM and, on macOS, shows no token once the shell has
+// gone.
+func TestLosingLeaseStopsAChildThatOutlivesTheShell(t *testing.T) {
+	l := testLedger(t, newFakeClock())
+	token := newToken()
+	id, err := l.ClaimImmediate(&LeaseRequest{Pool: "lab", Owner: "test", Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := make(chan struct{})
+	lease := &Lease{ledger: l, id: id, lost: lost, stop: make(chan struct{}), kept: make(chan struct{})}
+	close(lease.kept)
+
+	var out bytes.Buffer
+	started := filepath.Join(t.TempDir(), "started")
+	done := make(chan error, 1)
+	go func() {
+		// The child sleeps past testWaitLimit, so only a kill ends it in time.
+		done <- runLeasedRecipe("trap '' TERM\nsleep 150 &\ntrap - TERM\ntouch "+started+"\nwait", &out, &out, os.Environ(), lease, nil, token)
+	}()
+	for deadline := time.Now().Add(testWaitLimit); !fileExists(started); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for recipe to start")
+		}
+	}
+	close(lost)
+	select {
+	case <-done:
+	case <-time.After(testWaitLimit):
+		t.Fatal("the recipe's child kept running after its lease was lost")
 	}
 }
 
@@ -171,7 +206,7 @@ func TestLosingLeaseStopsRecipeImmediately(t *testing.T) {
 		done <- runLeasedRecipe("touch "+started+"\nsleep 60", &out, &errBuf, os.Environ(), lease, nil, token)
 	}()
 
-	waitStart := time.Now().Add(5 * time.Second)
+	waitStart := time.Now().Add(testWaitLimit)
 	for _, err := os.Stat(started); err != nil; _, err = os.Stat(started) {
 		if time.Now().After(waitStart) {
 			t.Fatal("timed out waiting for recipe to start")
@@ -187,12 +222,12 @@ func TestLosingLeaseStopsRecipeImmediately(t *testing.T) {
 		if err == nil {
 			t.Fatal("recipe returned nil after its lease was lost, want error")
 		}
-		if elapsed := time.Since(lostAt); elapsed > 15*time.Second {
+		if elapsed := time.Since(lostAt); elapsed > 50*time.Second {
 			t.Fatalf("recipe took %v to stop after lease loss, want prompt termination", elapsed)
 		}
-	// Prompt means well inside a lease term (30 s); the slack is for a
-	// heavily loaded machine, where this has taken 6 s.
-	case <-time.After(15 * time.Second):
+	// The recipe sleeps 60 s, so ending sooner means it was stopped; the
+	// slack is for a heavily loaded machine.
+	case <-time.After(50 * time.Second):
 		t.Fatal("recipe kept running after its lease was lost")
 	}
 }

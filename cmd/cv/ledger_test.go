@@ -304,7 +304,7 @@ func TestStalledExclusivePoolHolderIsKilledBeforeNextStarts(t *testing.T) {
 `, childPID))
 	waiter := m.startQueued(waiterDir, "use")
 
-	waitForWithin(t, leaseTerm+leaseTermSlack+5*leaseRenewal/10, "the waiter to kill the stalled holder and run", func() bool {
+	waitForWithin(t, leaseTerm+testWaitLimit, "the waiter to kill the stalled holder and run", func() bool {
 		return m.exists("waiter-ran")
 	})
 	if err := waiter.Wait(); err != nil {

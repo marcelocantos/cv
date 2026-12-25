@@ -21,6 +21,8 @@ Each fault is tagged with the property it breaks:
   P9  a detached job releases its lease immediately on exit
   P10 a higher-priority waiter preempts a [preempt: kill] holder
   P11 a submitted job is launched exactly once, even if its launcher dies
+  P12 a pool head short of capacity lets others pass, keeps its place and
+      is not starved
 
 Usage: ledger-drill.py <repository root> [property ...]
 Exit status: 0 if every fault was caught, 1 if one was missed, 2 if a
@@ -39,6 +41,8 @@ BIN_JOB_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestJob
 BIN_PREEMPT_FAST = ["go", "test", "./cmd/cv", "-short", "-count=1", "-run", "TestPreemptKillYieldsPoolToHigherPriorityAndRequeues"]
 def bin_slow(name): return ["go", "test", "./cmd/cv", "-count=1", "-timeout", "30m", "-run", name]
 LAUNCH = ["go", "test", ".", "-count=1", "-timeout", "30m", "-run", "Launch|Rescuers|Attempt|Waiter|Retried|CountedTooEarly|SinceFinished"]
+KILL = ["go", "test", ".", "-count=1", "-timeout", "30m", "-run", "TestVerifiedKill|TestAVerifiedGroup|TestAGroupWithOnly|TestAChildForked"]
+YIELD = ["go", "test", ".", "-count=1", "-timeout", "30m", "-run", "TestAPoolHead|TestWaitersShortOfCapacity|TestAPoolRuleWithNeeds|TestALapsedCapacityWaiter"]
 
 # (property, fault, [(relpath, old, new)], [commands])
 FAULTS = [
@@ -87,8 +91,17 @@ FAULTS = [
  ("P8", "exclusive admission ignores stalled lapsed holders",
   [("ledger.go", "\t\t\t\tif size == 1 {\n", "\t\t\t\tif size == -1 {\n")], [UNIT]),
  ("P8", "verified kill skips token check and kills reused PIDs",
-  [("proc_unix.go", "\tif !pgidHasToken(pgid, token) {\n\t\treturn nil\n\t}\n\tif err := signalGroup(pgid, syscall.SIGTERM)",
-    "\tif pgid <= 1 {\n\t\treturn nil\n\t}\n\tif err := signalGroup(pgid, syscall.SIGTERM)")], [UNIT]),
+  [("proc_unix.go", "\tif !g.tokenIn(members) {\n\t\treturn nil, nil\n\t}\n", "")], [KILL]),
+ ("P8", "a group verified once is trusted after its id is reused",
+  [("proc_unix.go", "if !anyLive(members) || !g.sameAs(members) {", "if !anyLive(members) {")], [KILL]),
+ ("P8", "what outlives a recipe's shell without showing the token is spared",
+  [("proc_unix.go", "if known || g.tokenIn(members) {\n\t\treturn true\n\t}\n", "if g.tokenIn(members) {\n\t\treturn true\n\t} else if true {\n\t\treturn false\n\t}\n")], [KILL]),
+ ("P8", "how late cv looks decides whose child it finds",
+  [("proc_unix.go", "return m.started <= g.seen+uint64(groupForkGap.Microseconds())", "return m.started > 0 && startClock() <= g.seen+250_000")], [KILL]),
+ ("P8", "a process started long after the last look is taken for the group's child",
+  [("proc_unix.go", "return m.started <= g.seen+uint64(groupForkGap.Microseconds())", "return m.started > 0")], [KILL]),
+ ("P8", "a group with only unreaped members counts as running",
+  [("proc_unix.go", "return !m.dead })\n}\n\n// sameAs", "return true })\n}\n\n// sameAs")], [KILL]),
  ("P9", "detached job fails to release its lease on exit",
   [("job.go", "\t\tif lease != nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\t// When cancelled",
     "\t\tif lease == nil {\n\t\t\t_ = lease.Release()\n\t\t}\n\t\tif ledger != nil {\n\t\t\t// When cancelled")], [BIN_JOB_FAST]),
@@ -105,6 +118,29 @@ FAULTS = [
   [("job.go", "if onlyInterrupted && st.State != JobInterrupted {", "if false {")], [LAUNCH]),
  ("P11", "a job started by a rescuer drops its notice",
   [("job.go", "if attempt == 1 && readJSONFile(notifyPath, &notify) == nil {", "if attempt == -1 && readJSONFile(notifyPath, &notify) == nil {")], [LAUNCH]),
+ ("P12", "a head short of capacity still counts against the free slots",
+  [("ledger.go", "if _, ok := yields[waiter]; !ok {", "if _, ok := yields[waiter]; !ok || true {")], [YIELD]),
+ ("P12", "a head lets others pass at once, without the grace time",
+  [("ledger.go", "const poolTurnGrace = defaultCapacityMaxAge", "const poolTurnGrace = 0 * defaultCapacityMaxAge")], [YIELD]),
+ ("P12", "a head still lets others pass when the pool frees again",
+  [("ledger.go", "turnSinceMS = 0\n\t\t\tif err := record(poolWait{}); err != nil {", "if err := error(nil); err != nil {")], [YIELD]),
+ ("P12", "a head lets others pass while capacity drains for it",
+  [("ledger.go", "yields := !cw.draining && ", "yields := ")], [YIELD]),
+ ("P12", "a head preempts the job it let pass",
+  [("ledger.go", "passed = passed || yields", "passed = false")], [YIELD]),
+ ("P12", "jobs passing a head use up its drain windows",
+  [("ledger.go", "w.drainFromMS = resumeDrain(w.drainFromMS, w.seenMS, now)", "resumeDrain(0, 0, 0)")], [YIELD]),
+ ("P12", "a job that takes the last slot leaves a head letting others pass",
+  [("ledger.go", "if free > 1 {", "if free > 0 {")], [YIELD]),
+ ("P12", "a head passed while a slot is free stops letting others pass",
+  [("ledger.go", "if free > 1 {", "if free < 0 {")], [YIELD]),
+ ("P12", "a passed head does not notice, so gets no new grace time",
+  [("ledger.go", "if recorded.atTurn && !atTurn {", "if recorded.atTurn && !atTurn && false {")], [YIELD]),
+ ("P12", "a head's own record undoes its being passed",
+  [("ledger.go", "AND (NOT ? OR", "AND (NOT ? OR 1 OR")], [YIELD]),
+ ("P12", "a lapsed capacity row is left out of the queue until the next visit",
+  [("ledger.go", "if lapsed && err == nil {\n\t\tlease, _, err", "if lapsed && err == nil && false {\n\t\tlease, _, err"),
+   ("ledger.go", "return nil, true, w.leave()", "w.draining = false\n\t\treturn nil, true, w.leave()")], [YIELD]),
 ]
 
 # Optional property names after the root (`ledger-drill.py . P6 P7`) run

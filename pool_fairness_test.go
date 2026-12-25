@@ -117,7 +117,7 @@ func TestAPoolRuleWithNeedsKeepsItsPlaceWhileCapacityIsShort(t *testing.T) {
 		if err != nil {
 			t.Fatalf("build: %v", err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testWaitLimit):
 		t.Fatal("the rule never ran")
 	}
 	wg.Wait()
@@ -302,7 +302,7 @@ func TestWaitingForAPoolReservesNoCapacity(t *testing.T) {
 		}
 		g.pool.Release()
 		g.cap.Release()
-	case <-time.After(10 * time.Second):
+	case <-time.After(testWaitLimit):
 		t.Fatal("not admitted once lab was free and capacity fit")
 	}
 }

@@ -226,7 +226,7 @@ func TestResumeFinishesAnInterruptedJob(t *testing.T) {
 
 	// Kill the job the way a crash or reboot would: no chance to clean up.
 	syscall.Kill(-jobPID(t, dir, id), syscall.SIGKILL)
-	waitForWithin(t, leaseTerm+leaseTermSlack, "the job to be seen as interrupted", func() bool { return jobState(t, dir, id) == "interrupted" })
+	waitForWithin(t, leaseTerm+testWaitLimit, "the job to be seen as interrupted", func() bool { return jobState(t, dir, id) == "interrupted" })
 	if code := waitJob(t, dir, id); code == 0 {
 		t.Errorf("cv -wait exited 0 for an interrupted job")
 	}
@@ -304,7 +304,7 @@ func TestCleanJobsKeepsUnfinishedWork(t *testing.T) {
 	interrupted := detach(t, dir, "slow")
 	waitFor(t, "slow to be running", func() bool { return jobState(t, dir, interrupted) == "running" })
 	syscall.Kill(-jobPID(t, dir, interrupted), syscall.SIGKILL)
-	waitForWithin(t, leaseTerm+leaseTermSlack, "slow to be interrupted", func() bool { return jobState(t, dir, interrupted) == "interrupted" })
+	waitForWithin(t, leaseTerm+testWaitLimit, "slow to be interrupted", func() bool { return jobState(t, dir, interrupted) == "interrupted" })
 
 	if out, err := runCV(dir, "-clean-jobs").CombinedOutput(); err != nil {
 		t.Fatalf("cv -clean-jobs: %v\n%s", err, out)

@@ -109,10 +109,15 @@ func logCount(t *testing.T, dir, line string) int {
 	return n
 }
 
-// waitFor polls until cond holds, failing the test after ten seconds.
+// testWaitLimit bounds a wait for something that should happen, so that a
+// hang fails with a message. It is far longer than any such wait takes: a
+// tighter bound fails on a loaded machine and proves nothing more.
+const testWaitLimit = 2 * time.Minute
+
+// waitFor polls until cond holds.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	waitForWithin(t, 10*time.Second, what, cond)
+	waitForWithin(t, testWaitLimit, what, cond)
 }
 
 // waitForWithin is waitFor with the caller's own limit.

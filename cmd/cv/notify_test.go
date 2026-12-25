@@ -247,7 +247,7 @@ func TestWebhookDeliveredOnceWhenSupervisorIsKilled(t *testing.T) {
 
 	// Kill the supervisor without letting it clean up.
 	syscall.Kill(-jobPID(t, dir, id), syscall.SIGKILL)
-	waitForWithin(t, leaseTerm+leaseTermSlack, "job to lapse and report interrupted", func() bool {
+	waitForWithin(t, leaseTerm+testWaitLimit, "job to lapse and report interrupted", func() bool {
 		return jobState(t, dir, id) == "interrupted"
 	})
 	// Visiting status again must not send a duplicate notice.

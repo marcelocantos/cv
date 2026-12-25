@@ -102,7 +102,7 @@ func TestJobPageFollowsARunningJobToItsEnd(t *testing.T) {
 	}
 	waitFor := func(id string, what string, ok func(jobPageData) bool) jobPageData {
 		t.Helper()
-		deadline := time.Now().Add(20 * time.Second)
+		deadline := time.Now().Add(testWaitLimit)
 		for {
 			d := status(id)
 			if ok(d) {

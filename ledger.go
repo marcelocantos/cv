@@ -21,6 +21,7 @@
 package cv
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -537,6 +538,9 @@ type LeaseRequest struct {
 	// the queue. A new wait after a grant starts at zero; this field is
 	// for tests that reconstruct an older waiter.
 	QueuedUpMS int64
+	// drainFromUpMS is where a capacity waiter's drain cycle began, when
+	// that is later than it first arrived (resumeDrain).
+	drainFromUpMS int64
 }
 
 func normalizePreempt(p string) string {
@@ -571,7 +575,7 @@ func (l *Ledger) Enqueue(req *LeaseRequest) (int64, error) {
 			INSERT INTO lease (pool, priority, state, owner, pid, pgid, token, job_id, preempt, boot_id, queued_up_ms, expires_up_ms, queued_at, capacity)
 			VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			req.Pool, req.Priority, leaseWaiting, req.Owner, os.Getpid(), req.Token, req.JobID, normalizePreempt(req.Preempt), l.clock.BootID(),
-			queued, now+leaseTTL.Milliseconds(), l.wallText(), waiterNeedsJSON(req.Needs))
+			queued, now+leaseTTL.Milliseconds(), l.wallText(), waiterNeedsJSON(req.Needs, req.drainFromUpMS))
 		if err != nil {
 			return err
 		}
@@ -719,30 +723,40 @@ func (l *Ledger) TryAdmit(id int64, size int) (Standing, error) {
 // rows are marked lapsed inside the admission transaction so only the
 // winning waiter kills their stalled process groups.
 func (l *Ledger) tryAdmit(id int64, size int) (Standing, []HolderInfo, error) {
-	standing, _, lapsed, err := l.visitPool(id, size, true)
+	standing, _, _, lapsed, err := l.visitPool(id, size, poolVisit{take: true})
 	return standing, lapsed, err
 }
 
+// poolVisit says what a waiter wants from one visit to its pool.
+type poolVisit struct {
+	take      bool // take a slot if it is the waiter's turn
+	noPreempt bool // do not ask a full pool's holders to stop for it
+}
+
 // visitPool is a waiter's visit. turn reports whether the waiter is among
-// the first of the queue that the free slots can take. With take it then
-// takes its slot, as TryAdmit does; without, it stays a waiter and keeps
-// its place, so a waiter that must first get something else (capacity)
-// holds the queue without holding a slot. Either way the waiter's lease is
-// renewed when due and a full pool is asked to preempt for it.
-func (l *Ledger) visitPool(id int64, size int, take bool) (Standing, bool, []HolderInfo, error) {
-	var standing Standing
-	var turn bool
-	var lapsed []HolderInfo
-	err := l.write(l.patience(), func(tx *sql.Tx) error {
+// the first of the queue that the free slots can take, not counting
+// waiters ahead of it that are letting others pass (setPoolWait). With
+// take it then takes its slot, as TryAdmit does; without, it stays a
+// waiter and keeps its place, so a waiter that must first get something
+// else (capacity) holds the queue without holding a slot. Either way the
+// waiter's lease is renewed when due, and unless told otherwise a full
+// pool is asked to preempt for it.
+//
+// Taking the last free slot clears what the rows of the waiters letting
+// others pass say, in the same transaction: they count again until they
+// next visit, however soon the slot frees. atTurn is what the waiter's own
+// row says, so it can tell that this happened.
+func (l *Ledger) visitPool(id int64, size int, v poolVisit) (standing Standing, turn, atTurn bool, lapsed []HolderInfo, err error) {
+	err = l.write(l.patience(), func(tx *sql.Tx) error {
 		lapsed = nil
-		turn = false
+		turn, atTurn = false, false
 		now := l.uptimeMS()
 		boot := l.clock.BootID()
 
-		var pool, state string
+		var pool, state, own string
 		var priority, queuedUp, expires int64
-		err := tx.QueryRow(`SELECT pool, state, priority, queued_up_ms, expires_up_ms FROM lease WHERE id = ? AND `+leaseCounts,
-			id, boot, now).Scan(&pool, &state, &priority, &queuedUp, &expires)
+		err := tx.QueryRow(`SELECT pool, state, priority, queued_up_ms, expires_up_ms, capacity FROM lease WHERE id = ? AND `+leaseCounts,
+			id, boot, now).Scan(&pool, &state, &priority, &queuedUp, &expires, &own)
 		if errors.Is(err, sql.ErrNoRows) {
 			standing = StandingLapsed
 			return nil
@@ -753,6 +767,9 @@ func (l *Ledger) visitPool(id int64, size int, take bool) (Standing, bool, []Hol
 		if state == leaseHolding {
 			standing = StandingHolding
 			return nil
+		}
+		if g, ok := parseCapacityRecord(own); ok {
+			atTurn = g.AtTurn
 		}
 
 		var holders int
@@ -766,15 +783,23 @@ func (l *Ledger) visitPool(id int64, size int, take bool) (Standing, bool, []Hol
 			if err != nil {
 				return err
 			}
-			for place, waiter := range queue {
+			yields, err := yieldingWaiters(tx, pool, boot, now)
+			if err != nil {
+				return err
+			}
+			place := 0
+			for _, waiter := range queue {
 				if place >= free {
 					break
 				}
 				if waiter != id {
+					if _, ok := yields[waiter]; !ok {
+						place++
+					}
 					continue
 				}
 				turn = true
-				if !take {
+				if !v.take {
 					break
 				}
 				wall := l.wallText()
@@ -807,12 +832,29 @@ func (l *Ledger) visitPool(id int64, size int, take bool) (Standing, bool, []Hol
 						}
 					}
 				}
+				// Taking the last free slot ends every waiter's letting
+				// others pass. With a slot still free they have lost
+				// nothing, and clearing them would leave it idle behind
+				// them (job 9522).
+				if free > 1 {
+					clear(yields)
+				}
+				for waiter, g := range yields {
+					g.AtTurn, g.Yields = false, false
+					data, err := json.Marshal(g)
+					if err != nil {
+						return err
+					}
+					if _, err := tx.Exec(`UPDATE lease SET capacity = ? WHERE id = ?`, string(data), waiter); err != nil {
+						return err
+					}
+				}
 				_, err := tx.Exec(`UPDATE lease SET state = ?, admitted_at = ?, expires_up_ms = ? WHERE id = ?`,
 					leaseHolding, wall, now+leaseTTL.Milliseconds(), id)
 				standing = StandingHolding
 				return err
 			}
-		} else {
+		} else if !v.noPreempt {
 			// Pool is full: if this waiter is at the head of the queue,
 			// request preemption of one lower-priority [preempt: kill]
 			// holder (unless one is already tagged to yield).
@@ -852,9 +894,9 @@ func (l *Ledger) visitPool(id int64, size int, take bool) (Standing, bool, []Hol
 		return err
 	})
 	if err != nil {
-		return 0, false, nil, fmt.Errorf("ledger: lease %d: %w", id, err)
+		return 0, false, false, nil, fmt.Errorf("ledger: lease %d: %w", id, err)
 	}
-	return standing, turn, lapsed, nil
+	return standing, turn, atTurn, lapsed, nil
 }
 
 // queueOrder returns the waiters of a pool in the order they are to be
@@ -892,6 +934,51 @@ func queueOrder(tx *sql.Tx, pool, boot string, now int64) ([]int64, error) {
 		ids[i] = w.id
 	}
 	return ids, nil
+}
+
+// yieldingWaiters returns the waiters of a pool that are letting others
+// pass while they wait for capacity, with what their rows say.
+func yieldingWaiters(tx *sql.Tx, pool, boot string, now int64) (map[int64]capacityGrant, error) {
+	rows, err := tx.Query(`SELECT id, capacity FROM lease WHERE pool = ? AND state = ? AND capacity <> '' AND `+leaseCounts,
+		pool, leaseWaiting, boot, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	yields := map[int64]capacityGrant{}
+	for rows.Next() {
+		var id int64
+		var text string
+		if err := rows.Scan(&id, &text); err != nil {
+			return nil, err
+		}
+		if g, ok := parseCapacityRecord(text); ok && g.Yields {
+			yields[id] = g
+		}
+	}
+	return yields, rows.Err()
+}
+
+// setPoolWait records on a waiter's pool row whether the pool would admit
+// it now, so that it waits only for capacity, and whether it meanwhile
+// lets later waiters pass. Its place and arrival time do not change.
+// wasAtTurn says the row last read as at its turn: if it no longer does,
+// another waiter has taken the last slot (visitPool), and that is left for
+// the next visit to see.
+func (l *Ledger) setPoolWait(id int64, w poolWait, wasAtTurn bool) error {
+	data, err := json.Marshal(capacityGrant{Needs: w.needs, Version: thisBinaryID(), AtTurn: w.atTurn, Yields: w.yields})
+	if err != nil {
+		return err
+	}
+	err = l.write(l.patience(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE lease SET capacity = ? WHERE id = ? AND state = ? AND ended_at IS NULL
+			AND (NOT ? OR COALESCE(json_extract(NULLIF(capacity, ''), '$.at_turn'), 0))`, string(data), id, leaseWaiting, wasAtTurn)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("ledger: recording what lease %d waits for: %w", id, err)
+	}
+	return nil
 }
 
 // Renew pushes a lease's expiry a full term ahead and reports whether the
@@ -1436,6 +1523,11 @@ type LeaseSnapshot struct {
 	HeldMS            int64  `json:"held_ms,omitempty"`   // for holders: how long the slot has been held
 	QueuePos          int    `json:"queue_pos,omitempty"` // 1-based for waiters
 	Binary            string `json:"binary,omitempty"`    // executable of the waiter or holder process
+	// WaitsFor, on a pool's waiter, is the capacity it still needs when the
+	// pool itself would admit it. LetsPass says later waiters may go first
+	// meanwhile; otherwise it holds the pool's turn.
+	WaitsFor string `json:"waits_for,omitempty"`
+	LetsPass bool   `json:"lets_pass,omitempty"`
 }
 
 // PoolSnapshot is a read-only view of one user pool's capacity, live
@@ -1496,6 +1588,9 @@ func (l *Ledger) PoolSnapshots(configured map[string]int) ([]PoolSnapshot, error
 			s.ExpiresInMS = max(0, expiresUp-now)
 			s.EffectivePriority = int64(s.Priority) + s.WaitedMS/agingInterval.Milliseconds()
 			s.Binary = waiterBinary(s.PID, capacity)
+			if g, ok := parseCapacityRecord(capacity); ok && s.State == leaseWaiting && g.AtTurn {
+				s.WaitsFor, s.LetsPass = g.Needs.String(), g.Yields
+			}
 
 			ps := byPool[s.Pool]
 			if ps == nil {
@@ -1583,6 +1678,24 @@ type capacityWaiter struct {
 
 	announcedWait bool
 	fellBack      bool
+	draining      bool // at the last visit, cv was holding capacity back for it
+
+	// The drain cycle's origin and the last visit the row counted at, on
+	// the uptime clock; 0 before the first.
+	drainFromMS, seenMS int64
+}
+
+// resumeDrain is the origin of a drain cycle that began at from, for a
+// waiter that was out of the capacity queue from left until now. The wait
+// before a drain (capacityHeadDrainAfter) goes by meanwhile; the drain
+// window itself does not, or jobs passing a pool head could run through
+// every window it had (🎯T61).
+func resumeDrain(from, left, now int64) int64 {
+	pos := (left - from) % (capacityHeadDrainAfter + capacityDrainLimit).Milliseconds()
+	if wait := capacityHeadDrainAfter.Milliseconds(); pos < wait {
+		pos = min(pos+now-left, wait)
+	}
+	return now - pos
 }
 
 func (l *Ledger) newCapacityWaiter(args *AcquireCapacityArgs) *capacityWaiter {
@@ -1593,18 +1706,35 @@ func (l *Ledger) newCapacityWaiter(args *AcquireCapacityArgs) *capacityWaiter {
 }
 
 // visit joins the queue if need be and tries for admission once. It
-// returns the held lease when admitted, and nil while still waiting.
+// returns the held lease when admitted, and nil while still waiting. A
+// waiter whose row has lapsed rejoins and tries again at once: between
+// the two it is not in the queue, and nothing is held back for it.
 func (w *capacityWaiter) visit() (*Lease, error) {
+	lease, lapsed, err := w.visitOnce()
+	if lapsed && err == nil {
+		lease, _, err = w.visitOnce()
+	}
+	return lease, err
+}
+
+func (w *capacityWaiter) visitOnce() (held *Lease, lapsed bool, err error) {
 	l, args := w.l, w.args
+	now := l.uptimeMS()
 	if w.id == 0 {
 		if w.req.QueuedUpMS <= 0 {
-			w.req.QueuedUpMS = l.uptimeMS()
+			w.req.QueuedUpMS = now
+		}
+		if w.seenMS == 0 {
+			w.drainFromMS = w.req.QueuedUpMS
+		} else {
+			w.drainFromMS = resumeDrain(w.drainFromMS, w.seenMS, now)
+			w.req.drainFromUpMS = w.drainFromMS
 		}
 		id, err := l.enqueuePatiently(&w.req)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		w.id = id
+		w.id, w.seenMS = id, now
 	}
 
 	reading, _ := args.Source.Read()
@@ -1621,15 +1751,19 @@ func (w *capacityWaiter) visit() (*Lease, error) {
 		}
 	}
 
-	standing, reason, err := l.tryAdmitCapacity(w.id, reading, args.Needs)
+	standing, reason, draining, err := l.visitCapacity(w.id, reading, args.Needs)
 	if isBusy(err) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	switch standing {
-	case StandingHolding:
+	if standing == StandingLapsed {
+		// draining stands until the rejoined row says otherwise.
+		return nil, true, w.leave()
+	}
+	w.draining, w.seenMS = draining, l.uptimeMS()
+	if standing == StandingHolding {
 		clearCapacityWait()
 		id := w.id
 		w.id = 0
@@ -1642,10 +1776,7 @@ func (w *capacityWaiter) visit() (*Lease, error) {
 			kept:    make(chan struct{}),
 		}
 		go lease.keep(l.clock.Uptime() + leaseTTL)
-		return lease, nil
-	case StandingLapsed:
-		err := w.leave()
-		return nil, err
+		return lease, false, nil
 	}
 	if reason == "" {
 		reason = "higher-priority work queued ahead"
@@ -1655,7 +1786,7 @@ func (w *capacityWaiter) visit() (*Lease, error) {
 		w.announcedWait = true
 		args.Waiting(reason)
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 // leave takes the waiter out of the queue. Its next visit rejoins with
@@ -1683,12 +1814,18 @@ type AcquirePoolWithCapacityArgs struct {
 // returns both held. The waiter joins the pool's queue once and keeps that
 // place, with its aging, for the whole wait. It joins the capacity queue
 // only when the pool would admit it, so waiting for the pool reserves no
-// capacity; then it holds the pool's turn, without its slot, until
-// capacity comes, and takes the slot. If a higher-ranked waiter takes the
-// turn meanwhile, it gives the capacity back and waits again in the pool,
-// still in its place, and its capacity wait keeps its first arrival too.
-// Nothing is given up on a retry (cv job 7275 lost lab six times, each
-// time going to the back).
+// capacity; then it waits for capacity without taking the pool's slot. If
+// another waiter takes the turn meanwhile, it gives the capacity back and
+// waits again in the pool, still in its place, and its capacity wait keeps
+// its first arrival too. Nothing is given up on a retry (cv job 7275 lost
+// lab six times, each time going to the back).
+//
+// While it waits for capacity with the pool free, it holds the pool's turn
+// only for as long as that can help it: for poolTurnGrace after the pool
+// frees, and whenever the capacity queue is draining for it. Otherwise it
+// lets later waiters pass (🎯T61: lab stood idle for hours behind a head
+// that asked for cpu=6 on a machine with none free). It keeps its place,
+// so each time the pool frees it is asked first.
 func (l *Ledger) AcquirePoolWithCapacity(args *AcquirePoolWithCapacityArgs) (*Lease, *Lease, error) {
 	preq := args.Pool.LeaseRequest
 	if preq.QueuedUpMS <= 0 {
@@ -1705,8 +1842,25 @@ func (l *Ledger) AcquirePoolWithCapacity(args *AcquirePoolWithCapacityArgs) (*Le
 		return nil, nil, err
 	}
 	announced := false
+	var turnSinceMS int64  // when the pool last came free for it; 0 while it is not
+	passed := false        // it has let others pass during this wait
+	recorded := poolWait{} // what its pool row says
+	record := func(w poolWait) error {
+		if w == recorded {
+			return nil
+		}
+		err := l.setPoolWait(id, w, recorded.atTurn)
+		if err == nil {
+			recorded = w
+		} else if isBusy(err) {
+			return nil // the next visit tries again
+		}
+		return err
+	}
 	for {
-		standing, turn, _, err := l.visitPool(id, args.Pool.Size, false)
+		// A waiter that let others pass does not then stop them: capacity,
+		// not the pool, is what it was waiting for.
+		standing, turn, atTurn, _, err := l.visitPool(id, args.Pool.Size, poolVisit{noPreempt: passed})
 		if isBusy(err) {
 			l.sleep(l.jittered(poolPollInterval))
 			continue
@@ -1722,11 +1876,24 @@ func (l *Ledger) AcquirePoolWithCapacity(args *AcquirePoolWithCapacityArgs) (*Le
 			if id, err = l.enqueuePatiently(&preq); err != nil {
 				return fail(err)
 			}
+			recorded, turnSinceMS = poolWait{}, 0
 			continue
+		}
+		if recorded.atTurn && !atTurn {
+			// Another waiter took the last slot: this one is asked first
+			// again, with the whole grace time.
+			recorded, turnSinceMS = poolWait{}, 0
 		}
 		if !turn {
 			// Not the pool's turn: hold no place in the capacity queue,
 			// where a waiter at the head would hold back others.
+			turnSinceMS = 0
+			if err := record(poolWait{}); err != nil {
+				return fail(err)
+			}
+			if cw.id != 0 {
+				clearCapacityWait()
+			}
 			if err := cw.leave(); err != nil {
 				return fail(err)
 			}
@@ -1743,12 +1910,21 @@ func (l *Ledger) AcquirePoolWithCapacity(args *AcquirePoolWithCapacityArgs) (*Le
 			return fail(err)
 		}
 		if capLease == nil {
+			now := l.uptimeMS()
+			if turnSinceMS == 0 {
+				turnSinceMS = now
+			}
+			yields := !cw.draining && now-turnSinceMS >= poolTurnGrace.Milliseconds()
+			passed = passed || yields
+			if err := record(poolWait{needs: args.Capacity.Needs, atTurn: true, yields: yields}); err != nil {
+				return fail(err)
+			}
 			l.sleep(l.jittered(poolPollInterval))
 			continue
 		}
 
 		for {
-			standing, _, lapsed, err := l.visitPool(id, args.Pool.Size, true)
+			standing, _, _, lapsed, err := l.visitPool(id, args.Pool.Size, poolVisit{take: true, noPreempt: passed})
 			if isBusy(err) {
 				l.sleep(l.jittered(poolPollInterval))
 				continue
@@ -1771,6 +1947,18 @@ func (l *Ledger) AcquirePoolWithCapacity(args *AcquirePoolWithCapacityArgs) (*Le
 	}
 }
 
+// poolTurnGrace is how long a waiter that has the pool's turn but not yet
+// its capacity keeps later waiters back. The load of the pool's last holder
+// can stay in the reading for one sample lifetime after it leaves.
+const poolTurnGrace = defaultCapacityMaxAge
+
+// A poolWait is what a pool waiter with needs records on its pool row.
+type poolWait struct {
+	needs  CapacityNeeds
+	atTurn bool // the pool would admit it; it waits only for capacity
+	yields bool // later waiters may pass it meanwhile
+}
+
 // A capacityGrant is what a [needs: …] holder was admitted with: its
 // needs, the machine's free capacity when it was admitted, and when
 // that grant was written.
@@ -1781,6 +1969,12 @@ type capacityGrant struct {
 	Version     string          `json:"version,omitempty"`
 	// A waiting head records when this drain first ran out of holders.
 	EmptySinceMS int64 `json:"empty_since_ms,omitempty"`
+	// DrainFromUpMS is where a capacity waiter's drain cycle began; 0
+	// means when it joined (queued_up_ms).
+	DrainFromUpMS int64 `json:"drain_from_up_ms,omitempty"`
+	// AtTurn and Yields are poolWait's, on a waiter's row in its own pool.
+	AtTurn bool `json:"at_turn,omitempty"`
+	Yields bool `json:"yields,omitempty"`
 }
 
 // A holder that has just started has not yet shown its load in the
@@ -1802,6 +1996,8 @@ func capacityClaimTTL() time.Duration {
 // filler to finish (TestSteadySmallJobsDoNotStarveALargeHead) and one
 // sample lifetime for its load to disappear. Repeat even if a holder
 // never exits. A head that fits always wins, including during backfill.
+// The drain window counts only time the head spends in the queue: a pool
+// head leaves it while another job has its pool (resumeDrain).
 const (
 	capacityHeadDrainAfter = 10 * time.Minute
 	capacityDrainLimit     = 20*time.Minute + defaultCapacityMaxAge
@@ -1814,7 +2010,7 @@ const (
 // new holder) cannot restart the grace period. Count live holders even
 // after their claims expire.
 func drainRemaining(tx *sql.Tx, id, queued, now int64, head capacityGrant, holders int) (time.Duration, error) {
-	waited := time.Duration(now-queued) * time.Millisecond
+	waited := time.Duration(now-cmp.Or(head.DrainFromUpMS, queued)) * time.Millisecond
 	elapsed := waited%(capacityHeadDrainAfter+capacityDrainLimit) - capacityHeadDrainAfter
 	if elapsed < 0 {
 		return 0, nil
@@ -1836,11 +2032,11 @@ func drainRemaining(tx *sql.Tx, id, queued, now int64, head capacityGrant, holde
 	return min(left, defaultCapacityMaxAge-time.Duration(now-head.EmptySinceMS)*time.Millisecond), nil
 }
 
-func waiterNeedsJSON(needs CapacityNeeds) string {
+func waiterNeedsJSON(needs CapacityNeeds, drainFromUpMS int64) string {
 	if needs.Empty() {
 		return ""
 	}
-	b, err := json.Marshal(capacityGrant{Needs: needs, Version: thisBinaryID()})
+	b, err := json.Marshal(capacityGrant{Needs: needs, Version: thisBinaryID(), DrainFromUpMS: drainFromUpMS})
 	if err != nil {
 		return ""
 	}
@@ -1968,9 +2164,19 @@ func firstAdmitted(grants []capacityGrant) capacityGrant {
 // it fits. A later waiter can pass a blocked or unknown head outside
 // the bounded drain windows. While the waiter waits, it returns why.
 func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs CapacityNeeds) (Standing, string, error) {
+	standing, reason, _, err := l.visitCapacity(id, reading, needs)
+	return standing, reason, err
+}
+
+// visitCapacity is tryAdmitCapacity, additionally returning whether the
+// queue is draining for this waiter: it is the head, and cv is holding
+// fitting jobs back so that capacity collects for it.
+func (l *Ledger) visitCapacity(id int64, reading CapacityReading, needs CapacityNeeds) (Standing, string, bool, error) {
 	var standing Standing
 	var reason string
+	var draining bool
 	err := l.write(l.patience(), func(tx *sql.Tx) error {
+		draining = false
 		now := l.uptimeMS()
 		boot := l.clock.BootID()
 
@@ -1990,7 +2196,7 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 			return nil
 		}
 		if stored == "" && !needs.Empty() {
-			stored = waiterNeedsJSON(needs)
+			stored = waiterNeedsJSON(needs, 0)
 			if _, err := tx.Exec(`UPDATE lease SET capacity = ? WHERE id = ? AND state = ?`, stored, id, leaseWaiting); err != nil {
 				return err
 			}
@@ -2055,6 +2261,7 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 					return err
 				}
 				admit = fits && remaining <= 0
+				draining = atHead && remaining > 0
 				if reading.Available && !admit {
 					load := fmt.Sprintf("%d cv capacity holders", holders)
 					if holders == 0 {
@@ -2129,9 +2336,9 @@ func (l *Ledger) tryAdmitCapacity(id int64, reading CapacityReading, needs Capac
 		return err
 	})
 	if err != nil {
-		return 0, "", fmt.Errorf("ledger: capacity lease %d: %w", id, err)
+		return 0, "", false, fmt.Errorf("ledger: capacity lease %d: %w", id, err)
 	}
-	return standing, reason, nil
+	return standing, reason, draining, nil
 }
 
 // JobLeases returns active user-pool leases grouped by detached job id.

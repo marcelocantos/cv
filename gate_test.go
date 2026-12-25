@@ -90,7 +90,7 @@ func (h *gateHarness) buildAsync(target string) chan error {
 // openGate waits for the one open gate.
 func (h *gateHarness) openGate() *GateRecord {
 	h.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testWaitLimit)
 	for time.Now().Before(deadline) {
 		gates, _ := ListGates()
 		for _, g := range gates {
@@ -137,7 +137,7 @@ func waitResult(t *testing.T, done chan error) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(10 * time.Second):
+	case <-time.After(testWaitLimit):
 		t.Fatal("the build did not finish")
 		return nil
 	}

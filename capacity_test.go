@@ -160,7 +160,7 @@ func TestAcquireCapacityWaitsWhenLoadmonUnavailable(t *testing.T) {
 		lease.Release()
 	case err := <-errc:
 		t.Fatal(err)
-	case <-time.After(2 * time.Second):
+	case <-time.After(testWaitLimit):
 		t.Fatal("did not admit after a reading returned")
 	}
 }
@@ -714,7 +714,16 @@ func TestImpossibleNeedIsRejected(t *testing.T) {
 	}
 }
 
+// waitForLoadmon lets a slow reply from a test's fake loadmon arrive: the
+// product's bound would turn it into no reading.
+func waitForLoadmon(t *testing.T) {
+	old := loadmonHTTPTimeout
+	t.Cleanup(func() { loadmonHTTPTimeout = old })
+	loadmonHTTPTimeout = testWaitLimit
+}
+
 func TestNullSampleAgeIsNoReading(t *testing.T) {
+	waitForLoadmon(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/pressure":
@@ -737,6 +746,7 @@ func TestNullSampleAgeIsNoReading(t *testing.T) {
 }
 
 func TestFailedHealthIsNoReading(t *testing.T) {
+	waitForLoadmon(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/pressure" {
 			fmt.Fprint(w, `{"level":"ok","cpu":{"percent":10},"memory":{"percent":10,"free_bytes":16000000000},"disk":{"free_bytes":100000000000}}`)
@@ -756,6 +766,7 @@ func TestFailedHealthIsNoReading(t *testing.T) {
 }
 
 func TestFreshHealthAgeIsAReading(t *testing.T) {
+	waitForLoadmon(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/pressure":

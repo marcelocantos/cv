@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // processBinary is the executable pid is running, or "" if it cannot be read.
@@ -39,13 +41,28 @@ func processHasToken(pid int, token string) bool {
 	return false
 }
 
-// pgidMembers returns the PIDs currently in process group pgid.
-func pgidMembers(pgid int) ([]int, error) {
+// startTick is the unit of the start times in /proc in microseconds:
+// USER_HZ is 100 on every architecture Go runs on.
+const startTick = 10_000
+
+// startClock reads the clock of groupMember.started: on Linux the time since
+// boot, sleep included, in microseconds. If it cannot be read it is 0, by
+// which no unknown process is taken for a group's own.
+func startClock() uint64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+		return 0
+	}
+	return uint64(ts.Nano() / 1000)
+}
+
+// groupMembers returns the processes currently in process group pgid.
+func groupMembers(pgid int) ([]groupMember, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, err
 	}
-	var pids []int
+	var members []groupMember
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 0 {
@@ -57,18 +74,28 @@ func pgidMembers(pgid int) ([]int, error) {
 		}
 		// Process comm is in parentheses and may itself contain spaces or
 		// parentheses, so locate the last ')'. Fields after ") " are:
-		// state (0), ppid (1), pgrp (2).
+		// state (0), ppid (1), pgrp (2), … num_threads (17),
+		// itrealvalue (18), starttime (19).
 		idx := bytes.LastIndexByte(stat, ')')
 		if idx < 0 || idx+2 >= len(stat) {
 			continue
 		}
 		fields := strings.Fields(string(stat[idx+2:]))
-		if len(fields) < 3 {
+		if len(fields) < 20 {
 			continue
 		}
-		if pgrp, err := strconv.Atoi(fields[2]); err == nil && pgrp == pgid {
-			pids = append(pids, pid)
+		if pgrp, err := strconv.Atoi(fields[2]); err != nil || pgrp != pgid {
+			continue
 		}
+		ticks, err := strconv.ParseUint(fields[19], 10, 64)
+		if err != nil {
+			continue
+		}
+		// A process whose first thread has ended also reads Z while its
+		// other threads run on.
+		threads, _ := strconv.Atoi(fields[17])
+		dead := fields[0] == "X" || fields[0] == "Z" && threads <= 1
+		members = append(members, groupMember{pid: pid, started: ticks * startTick, dead: dead})
 	}
-	return pids, nil
+	return members, nil
 }

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -70,6 +71,66 @@ func runJob(t *testing.T, cv, dir string, env, args []string) *JobStatus {
 	return st
 }
 
+// setT3LookupTimeout changes the lookup's bound until the test ends. Call
+// it before mcpSession, so the server is closed before it is restored.
+func setT3LookupTimeout(t *testing.T, d time.Duration) {
+	old := t3LookupTimeout
+	t.Cleanup(func() { t3LookupTimeout = old })
+	t3LookupTimeout = d
+}
+
+// A lookup that does not answer is reported, not shown as a thread with no
+// link; the answer waits for one such lookup only, and the next asks again.
+func TestMCPSaysWhyAThreadLinkIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	cli, sleepers := filepath.Join(dir, "t3"), filepath.Join(dir, "sleepers")
+	script := func(body string) {
+		if err := os.WriteFile(cli, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { // the sleepers this test started, by pid
+		data, _ := os.ReadFile(sleepers)
+		for _, f := range strings.Fields(string(data)) {
+			if pid, err := strconv.Atoi(f); err == nil && pid > 1 {
+				if p, err := os.FindProcess(pid); err == nil {
+					p.Kill()
+				}
+			}
+		}
+	})
+	t.Setenv("T3CODE_CLI_PATH", cli)
+	r := &t3Resolver{cache: map[string]t3Entry{}}
+	ask := func() []mcpJob {
+		jobs := []mcpJob{{T3Thread: &mcpT3Thread{ID: "a"}}, {T3Thread: &mcpT3Thread{ID: "b"}}}
+		r.fill(context.Background(), jobs)
+		return jobs
+	}
+
+	// Never answers, and leaves a child holding its output open.
+	script("sleep 600 & echo $! >>'" + sleepers + "'\nwait")
+	setT3LookupTimeout(t, time.Second)
+	start := time.Now()
+	jobs := ask()
+	if took := time.Since(start); took > testWaitLimit {
+		t.Fatalf("a lookup with a 1s bound took %v", took)
+	}
+	if a, b := jobs[0].T3Thread, jobs[1].T3Thread; a.Link != "" || !strings.Contains(a.LinkError, "did not answer within 1s") || !strings.Contains(b.LinkError, "not looked up") {
+		t.Fatalf("threads = %+v, %+v; want a timeout, then no second lookup", a, b)
+	}
+
+	t3LookupTimeout = testWaitLimit
+	script("exit 1")
+	if a := ask()[0].T3Thread; !strings.Contains(a.LinkError, "exit status 1") {
+		t.Fatalf("thread = %+v; want the failure", a)
+	}
+	r.cache = map[string]t3Entry{}
+	script(`echo '{"thread":{"title":"Owner","link":"https://example.test/x"}}'`)
+	if a := ask()[0].T3Thread; a.Link == "" || a.LinkError != "" {
+		t.Fatalf("thread = %+v; want its link", a)
+	}
+}
+
 // The two questions: which jobs need attention, and what happened to this
 // one. A failed job that a later run of the same command recovered needs
 // none; one nothing recovered does. Nothing private reaches a response.
@@ -81,6 +142,8 @@ func TestMCPAnswersWhichJobsNeedAttentionAndWhatHappened(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("T3CODE_CLI_PATH", fakeT3)
+	// This test wants the answer, however long a loaded machine takes.
+	setT3LookupTimeout(t, testWaitLimit)
 
 	const secret = "s3cr3t-env-value"
 	env := append(os.Environ(), "T3CODE_THREAD_ID=thread-owner", "CV_PROBE_SECRET="+secret)

@@ -390,7 +390,7 @@ func TestEndedJobWasteAndCPUExcludeTheQueue(t *testing.T) {
 	}()
 	job := startImpatientJob(t, cv, repo, "", "gate")
 	const delay = 1200 * time.Millisecond
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testWaitLimit)
 	for {
 		q := l.queuedFor([]string{job.id}, time.Now())[job.id]
 		if q >= delay {
@@ -508,6 +508,9 @@ func nudgesSent(t *testing.T, dir, jobID string) []string {
 type impatientJob struct {
 	id  string
 	dir string
+	// Closed when the job's own process has exited. It sends its notices
+	// after its end is visible, into directories the test will remove.
+	exited chan struct{}
 }
 
 func startImpatientJob(t *testing.T, cv, dir, t3 string, args ...string) impatientJob {
@@ -521,10 +524,14 @@ func startImpatientJob(t *testing.T, cv, dir, t3 string, args ...string) impatie
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cmd != nil {
-		go cmd.Wait()
-	}
-	return impatientJob{job.ID, dir}
+	exited := make(chan struct{})
+	go func() {
+		if cmd != nil {
+			cmd.Wait()
+		}
+		close(exited)
+	}()
+	return impatientJob{job.ID, dir, exited}
 }
 
 func (j impatientJob) wait(t *testing.T, cv string) *JobStatus {
@@ -532,6 +539,11 @@ func (j impatientJob) wait(t *testing.T, cv string) *JobStatus {
 	st, err := WaitJob(cv, j.id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case <-j.exited:
+	case <-time.After(testWaitLimit):
+		t.Fatalf("job %s ended but its process has not exited", j.id)
 	}
 	return st
 }

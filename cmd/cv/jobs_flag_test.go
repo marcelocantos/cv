@@ -64,7 +64,7 @@ func TestOldDaemonAcceptsDetachedJobsFlag(t *testing.T) {
 		_ = daemon.Process.Signal(syscall.SIGTERM)
 		_, _ = daemon.Process.Wait()
 	})
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testWaitLimit)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(sock); err == nil {
 			break

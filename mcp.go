@@ -53,10 +53,13 @@ const (
 	// job that writes one enormous line cannot flood a response.
 	maxLogTailBytes = 64 << 10
 
-	t3LookupTimeout = 3 * time.Second
-	t3CacheHit      = 10 * time.Minute
-	t3CacheMiss     = time.Minute
+	t3CacheHit  = 10 * time.Minute
+	t3CacheMiss = time.Minute
 )
+
+// t3LookupTimeout bounds one t3 thread show. It usually answers in under a
+// second, but 3 s expired on a heavily loaded machine.
+var t3LookupTimeout = 10 * time.Second
 
 // mcpJob is a job as the MCP interface shows it.
 type mcpJob struct {
@@ -137,6 +140,9 @@ type mcpT3Thread struct {
 	ID    string `json:"id"`
 	Title string `json:"title,omitempty"`
 	Link  string `json:"link,omitempty"`
+	// Set when there is no link, so that a lookup that failed is not
+	// read as a thread that has none.
+	LinkError string `json:"link_error,omitempty" jsonschema:"why the thread's link (and perhaps title) is missing; ask again after a timeout"`
 }
 
 // mcpAttempt is one launch of a job.
@@ -665,48 +671,86 @@ type t3Resolver struct {
 }
 
 type t3Entry struct {
-	title, link string
-	expires     time.Time
+	title, link, linkError string
+	expires                time.Time
 }
 
-// fill adds the title and link of each job's thread, where T3 knows it.
+// fill adds the title and link of each job's thread, or why there is no
+// link. Once one lookup times out, the answer starts no more: each could
+// take as long again.
 func (r *t3Resolver) fill(ctx context.Context, jobs []mcpJob) {
+	gaveUp := false
 	for i := range jobs {
 		th := jobs[i].T3Thread
 		if th == nil {
 			continue
 		}
-		e := r.lookup(ctx, th.ID)
-		th.Title, th.Link = e.title, e.link
+		e, ok := r.cached(th.ID)
+		switch {
+		case ok:
+		case gaveUp:
+			e.linkError = "not looked up: an earlier t3 thread show in this answer timed out"
+		default:
+			e, gaveUp = r.lookup(ctx, th.ID)
+		}
+		th.Title, th.Link, th.LinkError = e.title, e.link, e.linkError
 	}
 }
 
-func (r *t3Resolver) lookup(ctx context.Context, id string) t3Entry {
+func (r *t3Resolver) cached(id string) (t3Entry, bool) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	e, ok := r.cache[id]
-	r.mu.Unlock()
-	if ok && time.Now().Before(e.expires) {
-		return e
+	return e, ok && time.Now().Before(e.expires)
+}
+
+// lookup asks t3 about a thread and remembers the answer. A lookup that
+// timed out, or whose caller went away, says nothing about the thread and
+// is not remembered.
+func (r *t3Resolver) lookup(ctx context.Context, id string) (e t3Entry, timedOut bool) {
+	if ctx.Err() != nil {
+		return t3Entry{linkError: "the request ended before the lookup"}, false
 	}
-	e = t3Entry{expires: time.Now().Add(t3CacheMiss)}
-	if cli := t3CLI(); cli != "" {
+	cli := t3CLI()
+	if cli == "" {
+		e.linkError = "no t3 command found"
+	} else {
 		lookupCtx, cancel := context.WithTimeout(ctx, t3LookupTimeout)
 		defer cancel()
-		raw, err := exec.CommandContext(lookupCtx, cli, "thread", "show", id, "--json", "--messages", "0").Output()
+		cmd := exec.CommandContext(lookupCtx, cli, "thread", "show", id, "--json", "--messages", "0")
+		// Children of a stopped client may hold its output open.
+		cmd.WaitDelay = notifyT3PipeGrace
+		raw, err := cmd.Output()
 		var shown struct {
 			Thread struct {
 				Title string `json:"title"`
 				Link  string `json:"link"`
 			} `json:"thread"`
 		}
-		if err == nil && json.Unmarshal(raw, &shown) == nil && shown.Thread.Link != "" {
-			e = t3Entry{title: shown.Thread.Title, link: shown.Thread.Link, expires: time.Now().Add(t3CacheHit)}
+		if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+			err = json.Unmarshal(raw, &shown)
 		}
+		switch {
+		case err == nil && shown.Thread.Link != "":
+			e = t3Entry{title: shown.Thread.Title, link: shown.Thread.Link}
+		case ctx.Err() != nil:
+			return t3Entry{linkError: "the request ended during the lookup"}, false
+		case lookupCtx.Err() != nil:
+			return t3Entry{linkError: fmt.Sprintf("t3 thread show did not answer within %v", t3LookupTimeout)}, true
+		case err != nil:
+			e.linkError = fmt.Sprintf("t3 thread show: %v", err)
+		default:
+			e = t3Entry{title: shown.Thread.Title, linkError: "t3 gave no link for this thread"}
+		}
+	}
+	e.expires = time.Now().Add(t3CacheMiss)
+	if e.link != "" {
+		e.expires = time.Now().Add(t3CacheHit)
 	}
 	r.mu.Lock()
 	r.cache[id] = e
 	r.mu.Unlock()
-	return e
+	return e, false
 }
 
 // t3CLI finds the t3 command: T3CODE_CLI_PATH, then PATH, then T3 Code's

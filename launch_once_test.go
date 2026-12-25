@@ -133,7 +133,7 @@ func TestAWaiterStartsAJobWhoseLauncherDiedAfterClaimingIt(t *testing.T) {
 	// The job's process sends its notice as it exits, which can be just
 	// after the wait has seen the job end: give it a moment.
 	var got []JobNoticePayload
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(testWaitLimit); ; time.Sleep(50 * time.Millisecond) {
 		mu.Lock()
 		got = slices.Clone(notices)
 		mu.Unlock()
