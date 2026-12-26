@@ -116,7 +116,8 @@ func TestPruneRunnerSyncRecords(t *testing.T) {
 	slot := t.TempDir()
 	now := time.Now()
 	expired, active, current, fresh := hashString("expired"), hashString("active"), hashString("current"), hashString("fresh")
-	for _, key := range []string{expired, active, current, fresh, "tree", "active"} {
+	preserved := []string{active, current, fresh, "tree", "active"}
+	for _, key := range append(preserved, expired) {
 		file := filepath.Join(slot, key+".json")
 		if err := writeJSONFile(file, runnerSyncRecord{}); err != nil {
 			t.Fatal(err)
@@ -134,7 +135,7 @@ func TestPruneRunnerSyncRecords(t *testing.T) {
 	if fileExists(filepath.Join(slot, expired+".json")) {
 		t.Fatal("expired record survived")
 	}
-	for _, key := range []string{active, current, fresh, "tree", "active.json"} {
+	for _, key := range preserved {
 		if !fileExists(filepath.Join(slot, key+".json")) {
 			t.Errorf("removed %q", key)
 		}
