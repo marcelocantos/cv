@@ -1044,3 +1044,48 @@ cv -j0 test:release    # no limit on parallel recipes
 | `$(MAKE)` recursive | Scoped includes, single DAG |
 | `export VAR` | All variables exported automatically |
 | `ifeq ($(X),val)` | `if $X == val` |
+
+### Running a portable goal on a named SSH runner
+
+Mark a rule `[portable]` and give it explicitly to `-on`. A whole goal
+runs as one detached job on the runner. Mark each recipe in its dependency
+closure portable as well. Human gates and `[once]` rules must stay local.
+
+```cvfile
+!test [portable]:
+    go test ./...
+```
+
+`cv -d -wait -on winpc test` prints a coordinator job ID. Use it with
+`-status`, `-log`, `-follow`, `-wait`, `-cancel`, or MCP `cv_job`.
+A reachable runner uses its own cv to run the goal. If the SSH link
+drops, cv reconnects to that job and continues reading its log. After
+ten minutes without a connection the coordinator fails naming the
+runner. Cancellation is pending until the runner confirms it.
+
+On the coordinator, put the following in `runners.json` beside
+`pools.yaml` (by default in `~/.config/cv`). Give each runner an exact
+grant for each physical project directory, including worktrees you want
+to use. The destination must already be authorised and verified in
+OpenSSH. The command is the runner owner's setup command, run over SSH
+without a terminal. Create the runner root first and put the matching
+cv binary on both machines, including in the coordinator's cvd. Set the
+runner command's home and cache locations under its workspace root when
+its tools must keep their writes there.
+
+```json
+{
+  "winpc": {
+    "destination": "marce@DESKTOP-23A3QEC.local",
+    "command": "wsl -d Ubuntu -- /home/marcelo/.local/bin/cv -runner-stdio /home/marcelo/cv-runner",
+    "projects": ["/Users/marcelo/work/github.com/marcelocantos/cv"]
+  }
+}
+```
+
+The runner evaluates the synced cvfile using its own toolchain, pools,
+and environment. Explicit `name=value` arguments travel with the goal.
+Keep credentials in withheld or ignored files and keep signing and
+publication in local goals. The runner keeps its build outputs. The
+coordinator records which runner supplied the test result and how many
+source bytes moved. Unchanged source contents transfer zero bytes.

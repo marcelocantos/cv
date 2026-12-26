@@ -91,6 +91,7 @@ type DaemonOptions struct {
 }
 
 type daemonStartReq struct {
+	Runner string            `json:"runner,omitempty"`
 	Dir    string            `json:"dir"`
 	Args   []string          `json:"args"`
 	Env    []string          `json:"env"`
@@ -111,9 +112,10 @@ type daemonResumeResp struct {
 }
 
 type daemonHealthResp struct {
-	OK      bool   `json:"ok"`
-	PID     int    `json:"pid"`
-	Version string `json:"version"`
+	RunnerProtocol int    `json:"runner_protocol,omitempty"`
+	OK             bool   `json:"ok"`
+	PID            int    `json:"pid"`
+	Version        string `json:"version"`
 }
 
 type daemonErrorResp struct {
@@ -319,9 +321,10 @@ func (d *daemonState) resumeInterrupted() {
 
 func (d *daemonState) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeDaemonJSON(w, http.StatusOK, daemonHealthResp{
-		OK:      true,
-		PID:     os.Getpid(),
-		Version: d.version,
+		RunnerProtocol: runnerProtocol,
+		OK:             true,
+		PID:            os.Getpid(),
+		Version:        d.version,
 	})
 }
 
@@ -348,6 +351,7 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	job, cmd, leaseID, err := startJobProcess(&StartJobArgs{
 		Exe:    d.exe,
+		Runner: req.Runner,
 		Dir:    req.Dir,
 		Args:   req.Args,
 		Env:    req.Env,
@@ -510,7 +514,21 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 	if _, err := os.Stat(sockPath); err != nil {
 		return nil, false, nil
 	}
+	if args.Runner != "" {
+		client := daemonHTTPClient(sockPath, daemonStartTimeout)
+		resp, err := client.Get("http://cvd/health")
+		if err != nil {
+			return nil, false, nil
+		}
+		var health daemonHealthResp
+		err = json.NewDecoder(resp.Body).Decode(&health)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || health.RunnerProtocol != runnerProtocol {
+			return nil, true, errors.New("runner placement needs an updated cvd")
+		}
+	}
 	body, err := json.Marshal(daemonStartReq{
+		Runner: args.Runner,
 		Dir:    args.Dir,
 		Args:   args.Args,
 		Env:    args.Env,
@@ -530,6 +548,12 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 		// A request cvd may have received but did not answer in time (a
 		// heavily loaded machine) is started locally under the same
 		// submission key, which makes the two one job (🎯T26).
+		if args.Runner != "" {
+			// Health established a compatible daemon before submission. If
+			// its answer was lost, the same key recovers its launch.
+			job, err := StartJob(args)
+			return job, true, err
+		}
 		if isDaemonUnavailable(err) || args.Submission != "" {
 			return nil, false, nil
 		}

@@ -12,6 +12,7 @@ _cv() {
         '-j[parallel jobs]:jobs:'
         '--priority[standing in pool queues; higher is admitted first]:priority:'
         '(-d --detach)'{-d,--detach}'[run as a detached job and print its id]'
+        '(-on --on)'{-on,--on}'[run a detached portable goal on a named runner]:runner:'
         '--label[with -d, name the job in --status]:name:'
         '--about[with -d, say what the job is for and why]:text:'
         '--baseline[write measurements of the rules into the cvfile baseline]'

@@ -37,7 +37,8 @@ type rawRuleEntry struct {
 }
 
 type resolvedRule struct {
-	input            bool     // an existing file with no rule
+	input            bool // an existing file with no rule
+	portable         bool
 	target           string   // first listed target (for $target)
 	targets          []string // all output targets (for multi-output rules)
 	prereqs          []string
@@ -100,6 +101,7 @@ func (g *Graph) WhyRebuild(target string) ([]string, error) {
 }
 
 type patternRule struct {
+	portable                bool
 	isTask, once            bool
 	targetPatterns          []Pattern
 	prereqPatterns          []Pattern
@@ -474,7 +476,7 @@ func (g *Graph) addRule(r Rule) error {
 
 	if isPattern {
 		pr := patternRule{
-			isTask: r.IsTask, once: r.Once,
+			isTask: r.IsTask, once: r.Once, portable: r.Portable,
 			recipe:      r.Recipe,
 			keep:        r.Keep,
 			fingerprint: r.Fingerprint,
@@ -527,6 +529,7 @@ func (g *Graph) addRule(r Rule) error {
 			orderOnlyPrereqs: expandedOrderOnly,
 			recipe:           r.Recipe,
 			isTask:           r.IsTask,
+			portable:         r.Portable,
 			keep:             r.Keep,
 			once:             r.Once,
 			fingerprint:      r.Fingerprint,
@@ -762,6 +765,7 @@ func (g *Graph) resolve(target string, stack map[string]bool) (*resolvedRule, er
 		if len(pr.recipe) > 0 {
 			merged.isTask = pr.isTask
 			merged.once = pr.once
+			merged.portable = pr.portable
 			// Expand captures in recipe
 			var recipe []string
 			for _, line := range pr.recipe {
@@ -1069,4 +1073,56 @@ func absPath(path string) string {
 		return abs
 	}
 	return path
+}
+
+func (r *resolvedRule) checkPortable() error {
+	if r.gate != "" || r.once || (!r.portable && (len(r.recipe) > 0 || r.scan != "" || r.fingerprint != "")) {
+		return fmt.Errorf("rule %q cannot run on a runner; mark portable recipes [portable] and keep gates and [once] local", r.target)
+	}
+	return nil
+}
+
+// CheckPortable checks the resolved closure before a whole goal leaves the
+// coordinator and again before execution on the runner.
+func (g *Graph) CheckPortable(targets []string) error {
+	seen := map[string]bool{}
+	var visit func(g *Graph, target string, goal bool) error
+	visit = func(g *Graph, target string, goal bool) error {
+		if name, configs, ok := g.configuredRequest(target); ok {
+			view, err := g.configured(configs)
+			if err != nil {
+				return err
+			}
+			g, target = view, name
+		}
+		r, err := g.Resolve(target)
+		if err != nil {
+			return err
+		}
+		if goal && !r.portable {
+			return fmt.Errorf("goal %q must be marked [portable] to run on a runner", target)
+		}
+		id := g.qualified(target)
+		if seen[id] {
+			return nil
+		}
+		seen[id] = true
+		if err := r.checkPortable(); err != nil {
+			return err
+		}
+		for _, deps := range [][]string{g.requirementsBefore(target), r.prereqs, r.orderOnlyPrereqs} {
+			for _, dep := range deps {
+				if err := visit(g, dep, false); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, target := range targets {
+		if err := visit(g, target, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
