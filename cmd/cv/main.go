@@ -36,6 +36,14 @@ func main() {
 }
 
 func realMain() int {
+	if len(os.Args) == 3 && os.Args[1] == "-runner-stdio" {
+		if err := cv.ServeRunnerStdio(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+
 	var (
 		dir         = flag.String("C", "", "change to directory before doing anything")
 		file        = flag.String("f", "cvfile", "cvfile to read")
@@ -52,6 +60,7 @@ func realMain() int {
 		agentsGuide = flag.Bool("help-agent", false, "print the cv agents guide")
 		showVersion = flag.Bool("version", false, "print version and exit")
 
+		runner        = flag.String("on", "", "run a detached portable goal on runner `NAME`")
 		detach        = flag.Bool("detach", false, "run as a detached job: print a job id and return")
 		poolFlag      = flag.String("pool", "", "hold a slot in pool `NAME` when running an ad-hoc command after --")
 		needsFlag     = flag.String("needs", "", "machine capacity `SPEC` required before running an ad-hoc command after -- (e.g. 'mem=8G cpu=4')")
@@ -94,7 +103,13 @@ func realMain() int {
 	// -j8 is the same flag as -j 8. Rewrite it only where it is a flag:
 	// not a flag's value, not a target, and not after --. The daemon is
 	// given this form, which a cv that only accepts -j N can run.
-	normalized := normalizeJobsArgs(os.Args[1:])
+	argv := os.Args[1:]
+	// The stdio helper alone adds this worker marker, before the usual flags.
+	runnerWork := len(argv) > 0 && argv[0] == "-runner-work"
+	if runnerWork {
+		argv = argv[1:]
+	}
+	normalized := normalizeJobsArgs(argv)
 	flagPart, cmdArgv, hasCmd := splitDashDash(normalized)
 	if err := flag.CommandLine.Parse(flagPart); err != nil {
 		return 2
@@ -327,6 +342,59 @@ func realMain() int {
 		return 0
 	}
 
+	if *runner != "" || runnerWork {
+		if hasCmd || *file != "cvfile" || *dryRun || *why || *graph || *showState || *complete || *verify ||
+			runnerWork && (*runner != "" || *detach || cv.CurrentJobID() == "") {
+			fmt.Fprintln(os.Stderr, "cv: runner placement takes one ordinary goal from the project cvfile")
+			return 2
+		}
+		goals := 0
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "-") {
+				fmt.Fprintln(os.Stderr, "cv: runner goal and variable names must not begin with -")
+				return 2
+			}
+			if !strings.Contains(arg, "=") {
+				goals++
+			}
+		}
+		if goals != 1 {
+			fmt.Fprintln(os.Stderr, "cv: runner placement takes one explicit goal")
+			return 2
+		}
+	}
+	if *runner != "" {
+		project, err := os.Getwd()
+		if err == nil {
+			err = cv.CheckRunnerGrant(*runner, project)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		if !*detach {
+			if cv.CurrentJobID() == "" {
+				fmt.Fprintln(os.Stderr, "cv: -on requires -d")
+				return 2
+			}
+			if err := run(*file, false, false, false, *jobs, *priority, false, false, false, false, false, "check", args); err != nil {
+				fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+				return 1
+			}
+			remoteArgs := []string{"-j", strconv.Itoa(*jobs), "-priority", strconv.Itoa(*priority)}
+			if *force {
+				remoteArgs = append(remoteArgs, "-B")
+			}
+			if *verbose {
+				remoteArgs = append(remoteArgs, "-v")
+			}
+			code, err := cv.RunRunnerLeg(*runner, project, append(remoteArgs, args...))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			}
+			return code
+		}
+	}
 	if *detach {
 		// Fail here, in front of the caller, for the mistake that would
 		// otherwise only show up in a job log.
@@ -362,6 +430,7 @@ func realMain() int {
 		}
 		startArgs := &cv.StartJobArgs{
 			Exe:    exe,
+			Runner: *runner,
 			Dir:    startDir,
 			Args:   withoutDetach(normalized),
 			Env:    cv.WithSubmitGroup(withoutNotifySecrets(os.Environ())),
@@ -375,10 +444,18 @@ func realMain() int {
 		}
 		job, viaDaemon, err := cv.TryDaemonStartJob(startArgs)
 		if !viaDaemon {
+			if *runner != "" {
+				fmt.Fprintln(os.Stderr, "cv: runner placement needs cvd")
+				return 1
+			}
 			job, err = cv.StartJob(startArgs)
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		if job.Runner != *runner {
+			fmt.Fprintln(os.Stderr, "cv: runner placement needs an updated cvd")
 			return 1
 		}
 		if viaDaemon && (job.About != *about || len(job.Meta) != len(meta)) {
@@ -432,7 +509,11 @@ func realMain() int {
 		return code
 	}
 
-	if err := run(*file, *verbose, *force, *dryRun, *jobs, *priority, *why, *graph, *showState, *complete, *verify, args); err != nil {
+	mode := ""
+	if runnerWork {
+		mode = "runner"
+	}
+	if err := run(*file, *verbose, *force, *dryRun, *jobs, *priority, *why, *graph, *showState, *complete, *verify, mode, args); err != nil {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 		return 1
 	}
@@ -729,7 +810,12 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 			}
 		} else {
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tSTATE\tEXIT\tPOOL\tSTARTED\tLABEL\tDIR\tARGS")
+			showRunner := slices.ContainsFunc(jobs, func(j *cv.JobStatus) bool { return j.Runner != "" })
+			runnerHeading := ""
+			if showRunner {
+				runnerHeading = "RUNNER\t"
+			}
+			fmt.Fprintf(w, "ID\tSTATE\tEXIT\tPOOL\t%sSTARTED\tLABEL\tDIR\tARGS\n", runnerHeading)
 			for _, j := range jobs {
 				exit := "-"
 				if j.State == cv.JobDone || j.State == cv.JobFailed {
@@ -740,7 +826,11 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 				if label == "" {
 					label = "-"
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.ID, j.State, exit, poolCol,
+				runnerCol := ""
+				if showRunner {
+					runnerCol = j.Runner + "\t"
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s%s\t%s\t%s\t%s\n", j.ID, j.State, exit, poolCol, runnerCol,
 					j.Created.Local().Format("2006-01-02 15:04"), label, j.Dir, strings.Join(j.Args, " "))
 			}
 			w.Flush()
@@ -1007,7 +1097,7 @@ func formatJobPools(leases []cv.LeaseSnapshot) string {
 	return strings.Join(parts, ",")
 }
 
-func run(file string, verbose, force, dryRun bool, jobs, priority int, why, graph, showState, complete, verify bool, args []string) error {
+func run(file string, verbose, force, dryRun bool, jobs, priority int, why, graph, showState, complete, verify bool, mode string, args []string) error {
 	// Process command-line arguments: targets, configs, and variable overrides
 	vars := cv.NewVars()
 	var buildTargets []string
@@ -1144,11 +1234,21 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 		return g.PrintGraph(buildTargets)
 	}
 
+	if mode != "" {
+		if err := g.CheckPortable(buildTargets); err != nil {
+			return err
+		}
+		if mode == "check" {
+			return nil
+		}
+	}
+
 	// Normal build
 	if !dryRun {
 		cv.DeclareJobGoals(g, buildTargets, file)
 	}
 	exec := cv.NewExecutor(g, state, vars, &cv.ExecutorArgs{
+		Remote:       mode == "runner",
 		Verbose:      verbose,
 		Force:        force,
 		DryRun:       dryRun,
@@ -1200,6 +1300,21 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 	}
 	field("dir", j.Dir)
 	field("args", strings.Join(j.Args, " "))
+	field("runner", j.Runner)
+	if leg := j.Leg; leg != nil {
+		field("leg", leg.State)
+		if leg.CoordinatorCPU > 0 {
+			field("local cpu", leg.CoordinatorCPU.String())
+		}
+		field("snapshot", leg.Snapshot)
+		field("sync", fmt.Sprintf("%d bytes in %.3fs", leg.SyncBytes, leg.SyncSeconds))
+		if !leg.UnreachableSince.IsZero() {
+			field("unreachable since", leg.UnreachableSince.Local().Format(time.RFC3339))
+		}
+		if !leg.LastContact.IsZero() {
+			field("contact", leg.LastContact.Local().Format(time.RFC3339))
+		}
+	}
 	field("priority", cv.JobPriority(j))
 	field("note", j.Note)
 	if ji := j.Impatience; ji != nil {

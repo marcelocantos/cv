@@ -34,6 +34,7 @@ type Executor struct {
 // execution owns the invocation-wide scheduler. A configuration changes
 // the graph and checkpoint destination, never the job limit or job table.
 type execution struct {
+	remote  bool
 	views   map[*Graph]*Executor
 	verbose bool
 	force   bool // -B: unconditional rebuild
@@ -71,6 +72,7 @@ type buildResult struct {
 // zero value is a reasonable serial-debug mode (one job at a time, no
 // extras). `Jobs == -1` (the conventional "auto") is mapped to NumCPU.
 type ExecutorArgs struct {
+	Remote         bool // enforce portability on the runner, including discovered prerequisites
 	Verbose        bool
 	Force          bool           // -B: unconditional rebuild
 	DryRun         bool           // -n: print commands without executing
@@ -102,7 +104,7 @@ func NewExecutor(graph *Graph, state *BuildState, vars *Vars, args *ExecutorArgs
 		graph: graph, state: state, vars: vars, configSuffix: args.ConfigSuffix,
 		execution: &execution{
 			verbose: args.Verbose, force: args.Force, dryRun: args.DryRun, verify: args.Verify,
-			priority: args.Priority, capSource: args.CapacitySource,
+			priority: args.Priority, capSource: args.CapacitySource, remote: args.Remote,
 			building: make(map[string]*buildResult), sem: sem, warned: make(map[string]bool),
 		},
 	}
@@ -203,6 +205,11 @@ func (e *Executor) build(target string, path []string) error {
 }
 
 func (e *Executor) doBuild(target string, rule *resolvedRule, path []string) error {
+	if e.remote {
+		if err := rule.checkPortable(); err != nil {
+			return err
+		}
+	}
 	// Build all prerequisites concurrently
 	allPrereqs := make([]string, 0, len(rule.prereqs)+len(rule.orderOnlyPrereqs))
 	allPrereqs = append(allPrereqs, rule.prereqs...)

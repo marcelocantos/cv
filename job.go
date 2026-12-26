@@ -40,6 +40,7 @@ import (
 
 // Job is the stored description of a detached run.
 type Job struct {
+	Runner   string    `json:"runner,omitempty"`
 	ID       string    `json:"id"`
 	Dir      string    `json:"dir"`                // working directory the run starts in
 	Args     []string  `json:"args"`               // cv arguments, without --detach
@@ -83,6 +84,7 @@ const (
 
 // JobStatus is a Job together with its current state and active pool leases.
 type JobStatus struct {
+	Leg *RunnerLeg `json:"leg,omitempty"`
 	Job
 	State    JobState        `json:"state"`
 	ExitCode int             `json:"exit_code"`          // meaningful for JobDone and JobFailed
@@ -167,6 +169,7 @@ func jobDir(id string) (string, error) {
 
 // StartJobArgs describes a run to detach.
 type StartJobArgs struct {
+	Runner string
 	Exe    string      // cv binary to run; os.Executable() of the caller
 	Dir    string      // working directory
 	Args   []string    // cv arguments, without --detach
@@ -240,6 +243,7 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 
 	job := &Job{
 		ID:      strconv.FormatUint(next, 10),
+		Runner:  args.Runner,
 		Dir:     args.Dir,
 		Args:    args.Args,
 		Env:     args.Env,
@@ -522,7 +526,7 @@ func EnterJob() (finish func(exitCode int)) {
 		if ledger != nil {
 			// When cancelled, CancelJob delivers the notice once the process
 			// group has exited, avoiding a race on the single-use claim.
-			if !cancelled {
+			if !cancelled || fileExists(filepath.Join(dir, runnerCancelFile)) {
 				ledger.DeliverJobNotice(jobID)
 			}
 			_ = ledger.Close()
@@ -583,6 +587,9 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 		return nil, err
 	}
 	st.Impatience = readJobImpatience(dir)
+	if st.Runner != "" {
+		st.Leg = readRunnerLeg(dir)
+	}
 	var res jobResult
 	switch {
 	case running:
@@ -614,6 +621,13 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 		}
 	default:
 		st.State = JobInterrupted
+	}
+	if st.Runner != "" && st.State == JobRunning {
+		if fileExists(filepath.Join(dir, runnerCancelFile)) {
+			st.Note = fmt.Sprintf("runner %s: cancellation requested", st.Runner)
+		} else if st.Leg != nil && st.Leg.State != string(JobRunning) {
+			st.Note = fmt.Sprintf("runner %s: %s", st.Runner, st.Leg.State)
+		}
 	}
 	return st, nil
 }
@@ -900,6 +914,13 @@ func CancelJob(id string) error {
 	dir, err := jobDir(id)
 	if err != nil {
 		return err
+	}
+	var job Job
+	if err := readJSONFile(filepath.Join(dir, "job.json"), &job); err != nil {
+		return err
+	}
+	if job.Runner != "" {
+		return requestRunnerCancel(id, dir)
 	}
 	ledger, err := OpenLedger("")
 	if err != nil {

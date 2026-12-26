@@ -96,10 +96,12 @@ type jobStep struct {
 
 // jobPageData is everything a job page shows. Every field is allowlisted.
 type jobPageData struct {
-	ID    string     `json:"id"`
-	Label string     `json:"label,omitempty"`
-	About string     `json:"about,omitempty"`
-	Meta  []metaPair `json:"meta,omitempty"`
+	Runner string     `json:"runner,omitempty"`
+	Leg    *RunnerLeg `json:"leg,omitempty"`
+	ID     string     `json:"id"`
+	Label  string     `json:"label,omitempty"`
+	About  string     `json:"about,omitempty"`
+	Meta   []metaPair `json:"meta,omitempty"`
 	// The cv job it was started from. The agent session that started it
 	// is left to the MCP interface, with the rest of its notice target.
 	ParentJob string     `json:"parent_job,omitempty"`
@@ -138,7 +140,13 @@ func parseSteps(r io.Reader, jobID string) (started, planned []string, err error
 			_, err = br.ReadSlice('\n') // drop the rest of an overlong line
 		}
 		if !long && len(line) <= maxStepLineBytes {
-			switch t := bytes.TrimRight(line, "\r\n"); {
+			t := bytes.TrimRight(line, "\r\n")
+			if bytes.HasPrefix(t, []byte("[")) {
+				if _, content, found := bytes.Cut(t, []byte("] ")); found {
+					t = content // cv prefixes output from each recipe with its rule name
+				}
+			}
+			switch {
 			case bytes.HasPrefix(t, resumed):
 				started, planned = nil, nil
 			case bytes.HasPrefix(t, []byte(stepPrefix)):
@@ -287,6 +295,8 @@ func (p *jobPages) data(id string) (*jobPageData, int, error) {
 	}
 
 	d := &jobPageData{
+		Runner:   st.Runner,
+		Leg:      st.Leg,
 		ID:       st.ID,
 		Label:    st.Label,
 		About:    st.About,
@@ -451,6 +461,8 @@ var jobPageTemplate = template.Must(template.Must(template.New("job").Funcs(page
 <dl>
 <dt>Command</dt><dd><code>{{join .Command}}</code></dd>
 <dt>Directory</dt><dd><code>{{.Dir}}</code></dd>
+{{with .Runner}}<dt>Runner</dt><dd>{{.}}</dd>{{end}}
+{{with .Leg}}<dt>Remote job</dt><dd>{{.State}}{{if .Snapshot}} · {{.SyncBytes}} bytes synced{{end}}</dd>{{end}}
 <dt>Started</dt><dd>{{when .Started}}</dd>
 {{with .Finished}}<dt>Ended</dt><dd>{{when .}}</dd>{{end}}
 {{if gt .Attempts 1}}<dt>Attempts</dt><dd>{{.Attempts}}</dd>{{end}}

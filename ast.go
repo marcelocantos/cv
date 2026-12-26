@@ -32,6 +32,7 @@ const (
 
 // Rule represents a build rule: targets: prerequisites \n recipe.
 type Rule struct {
+	Portable         bool // [portable] permits explicit whole-goal runner placement
 	Targets          []string
 	Prereqs          []string
 	OrderOnlyPrereqs []string // after |

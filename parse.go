@@ -169,7 +169,7 @@ func (p *parser) parseStatement(trimmed string, inBlock bool) (Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("line %d: %w", lineNum, err)
 	}
-	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, targetQ, prereqQ, orderQ, ok := parseRuleHeader(header); ok {
+	if isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnly, targetQ, prereqQ, orderQ, portable, ok := parseRuleHeader(header); ok {
 		// Every annotation cv knows has been taken out of the targets by
 		// now; a bracket left over is one it does not, and would
 		// otherwise become a target of that name (🎯T2.7).
@@ -186,6 +186,7 @@ func (p *parser) parseStatement(trimmed string, inBlock bool) (Node, error) {
 		}
 		recipe := p.parseRecipe()
 		return Rule{
+			Portable:         portable,
 			Gate:             gate.prompt,
 			Until:            gate.until,
 			GateTimeout:      gate.timeout,
@@ -466,9 +467,9 @@ func parseAppend(line string) (string, string, bool) {
 
 // knownAnnotations lists the rule annotations the parser accepts, for
 // the error that names one it does not.
-const knownAnnotations = "[fingerprint:], [deps:], [scan:], [scan-format:], [writes:], [reads:], [pool:], [needs:], [preempt:], [keep], [once], [gate:], [until:] and [gate-timeout:]"
+const knownAnnotations = "[fingerprint:], [deps:], [scan:], [scan-format:], [writes:], [reads:], [pool:], [needs:], [preempt:], [keep], [once], [portable], [gate:], [until:] and [gate-timeout:]"
 
-func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt string, targets, prereqs, orderOnlyPrereqs []string, targetQuoted, prereqQuoted, orderQuoted []bool, ok bool) {
+func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt string, targets, prereqs, orderOnlyPrereqs []string, targetQuoted, prereqQuoted, orderQuoted []bool, portable, ok bool) {
 	if strings.HasPrefix(line, "!") {
 		isTask = true
 		line = line[1:]
@@ -492,14 +493,14 @@ func parseRuleHeader(line string) (isTask, keep, once bool, fingerprint, depsFor
 	}
 found:
 	if colonIdx < 0 {
-		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, nil, nil, nil, false, false
 	}
 
 	targetStr := strings.TrimSpace(line[:colonIdx])
 	prereqStr := strings.TrimSpace(line[colonIdx+1:])
 
 	if targetStr == "" {
-		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, nil, nil, nil, false
+		return false, false, false, "", "", "", "", "", "", "", "", "", nil, nil, nil, nil, nil, nil, false, false
 	}
 
 	// Extract [fingerprint: ...] annotation
@@ -602,6 +603,14 @@ found:
 	}
 
 	targets, targetQuoted = scannedTexts(scanWords(targetStr))
+	for i, target := range targets {
+		if target == "[portable]" && !targetQuoted[i] {
+			portable = true
+			targets = append(targets[:i], targets[i+1:]...)
+			targetQuoted = append(targetQuoted[:i], targetQuoted[i+1:]...)
+			break
+		}
+	}
 
 	// A top-level | separates order-only prerequisites. A | inside double
 	// quotes or a $[function] is part of that word. An apostrophe is not a quote.
@@ -609,7 +618,7 @@ found:
 	prereqs, prereqQuoted = scannedTexts(scanWords(normalStr))
 	orderOnlyPrereqs, orderQuoted = scannedTexts(scanWords(orderOnlyStr))
 
-	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnlyPrereqs, targetQuoted, prereqQuoted, orderQuoted, true
+	return isTask, keep, once, fingerprint, depsFormat, scan, scanFormat, writes, reads, pool, needs, preempt, targets, prereqs, orderOnlyPrereqs, targetQuoted, prereqQuoted, orderQuoted, portable, true
 }
 
 func parseInclude(line string, lineNum int) (Node, error) {
