@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,6 +22,7 @@ const (
 	runnerWait       = 10 * time.Minute
 	runnerPoll       = time.Second
 	runnerRetry      = 3 * time.Second
+	runnerCancelWait = 15 * time.Second
 	runnerProtocol   = 1
 	maxRunnerFrame   = 64 << 20
 	runnerCancelFile = "runner-cancel"
@@ -46,9 +48,13 @@ type RunnerLeg struct {
 
 type runnerRecord struct {
 	RunnerLeg
-	Offset   int64  `json:"offset"`
-	Binding  string `json:"binding"`
-	Accepted bool   `json:"accepted"`
+	Offset      int64  `json:"offset"`
+	Binding     string `json:"binding"`
+	Accepted    bool   `json:"accepted"`
+	Started     bool   `json:"start_sent,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Command     string `json:"command,omitempty"`
+	Project     string `json:"project,omitempty"`
 }
 
 func readRunnerLeg(dir string) *RunnerLeg {
@@ -56,11 +62,17 @@ func readRunnerLeg(dir string) *RunnerLeg {
 	if readJSONFile(filepath.Join(dir, runnerLegFile), &rec) != nil {
 		return nil
 	}
+	rec.State = escapeRunnerText(rec.State)
 	return &rec.RunnerLeg
 }
 
-func requestRunnerCancel(id, dir string) error {
-	st, err := JobStatusOf(id)
+func requestRunnerCancel(ctx context.Context, id, dir string) error {
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return err
+	}
+	st, err := readJobStatusWithLedger(ledger, dir)
+	ledger.Close()
 	if err != nil {
 		return err
 	}
@@ -70,7 +82,11 @@ func requestRunnerCancel(id, dir string) error {
 	if err := os.WriteFile(filepath.Join(dir, runnerCancelFile), nil, 0o600); err != nil {
 		return err
 	}
-	st, err = waitJobLedger(id)
+	stRunner := st.Runner
+	st, err = waitJobLedger(ctx, id)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("cancellation of job %s is still pending on runner %s after %s", id, stRunner, runnerCancelWait)
+	}
 	if err != nil {
 		return err
 	}
@@ -143,11 +159,41 @@ type runnerReply struct {
 	Need        []string `json:"need,omitempty"`
 	Error       string   `json:"error,omitempty"`
 	Busy        bool     `json:"busy,omitempty"`
+	Reclaimed   bool     `json:"reclaimed,omitempty"`
 	State       JobState `json:"state,omitempty"`
 	Exit        int      `json:"exit,omitempty"`
 	SyncBytes   int64    `json:"sync_bytes,omitempty"`
 	SyncSeconds float64  `json:"sync_seconds,omitempty"`
 	Log         []byte   `json:"log,omitempty"`
+}
+
+var errRunnerReply = errors.New("invalid runner reply")
+
+func (reply *runnerReply) UnmarshalJSON(data []byte) error {
+	type wireReply runnerReply
+	if err := json.Unmarshal(data, (*wireReply)(reply)); err != nil {
+		return fmt.Errorf("%w: %v", errRunnerReply, err)
+	}
+	switch reply.State {
+	case "", JobRunning, JobCancelled, JobInterrupted:
+	case JobDone:
+		reply.Exit = 0
+	case JobFailed:
+		if reply.Exit < 1 || reply.Exit > 255 {
+			reply.Exit = 1
+		}
+	default:
+		return fmt.Errorf("%w: unknown job state %q", errRunnerReply, reply.State)
+	}
+	if len(reply.Log) > runnerLogChunk {
+		return fmt.Errorf("%w: log chunk is %d bytes, maximum is %d", errRunnerReply, len(reply.Log), runnerLogChunk)
+	}
+	return nil
+}
+
+func escapeRunnerText(s string) string {
+	quoted := strconv.QuoteToGraphic(s)
+	return quoted[1 : len(quoted)-1]
 }
 
 func sendRunnerFrame(w io.Writer, value any) error {
@@ -184,11 +230,7 @@ func readRunnerFrame(r io.Reader, value any) error {
 // job. Every connection starts by looking up the same submission on the runner.
 // inputs is what the goal declares it reads (Graph.DeclaredInputs): besides
 // what git tracks, it is all the snapshot may carry.
-func RunRunnerLeg(name, dir string, args, inputs []string) (int, error) {
-	runner, project, err := grantedRunner(name, dir)
-	if err != nil {
-		return 1, err
-	}
+func RunRunnerLeg(name, dir string, args, inputs []string) (_ int, legErr error) {
 	job, err := jobDir(CurrentJobID())
 	if err != nil {
 		return 1, err
@@ -205,7 +247,33 @@ func RunRunnerLeg(name, dir string, args, inputs []string) (int, error) {
 	if err := readJSONFile(recordPath, &rec); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return 1, err
 	}
+	runner, project, grantErr := grantedRunner(name, dir)
+	previous := runnerConfig{Destination: rec.Destination, Command: rec.Command}
+	if project == "" { // A removed grant still leaves an existing job to cancel.
+		project = local.Dir
+	}
 	req := runnerRequest{Version: runnerProtocol, Project: hashString(project), Submission: hashString(local.Submission)}
+	cleanupReq := req
+	if rec.Project != "" {
+		cleanupReq.Project = rec.Project
+	}
+	defer func() {
+		if legErr == nil || !(rec.Started || rec.Accepted) {
+			return
+		}
+		if previous.Destination == "" {
+			fmt.Fprintf(os.Stderr, "cv: runner %s: previous connection details unavailable for cancellation\n", name)
+			return
+		}
+		if err := cancelRunnerLeg(previous, cleanupReq); err != nil {
+			legErr = errors.Join(legErr, fmt.Errorf("runner %s: remote cancellation unconfirmed: %w", name, err))
+		} else {
+			fmt.Fprintf(os.Stderr, "cv: runner %s confirmed the remote job is no longer running\n", name)
+		}
+	}()
+	if grantErr != nil {
+		return 1, grantErr
+	}
 	var snapshot *Snapshot
 	binding := hashString(project + "\x00" + runner.Destination + "\x00" + runner.Command)
 	if rec.Binding != "" && rec.Binding != binding {
@@ -214,7 +282,8 @@ func RunRunnerLeg(name, dir string, args, inputs []string) (int, error) {
 	if rec.Binding == "" {
 		fmt.Fprintf(os.Stderr, "cv: running on runner %s\n", name)
 	}
-	rec.Binding = binding
+	previous, cleanupReq = runner, req
+	rec.Binding, rec.Destination, rec.Command, rec.Project = binding, runner.Destination, runner.Command, req.Project
 	var unreachable time.Time
 	rec.State = "connecting"
 	for {
@@ -272,15 +341,66 @@ func RunRunnerLeg(name, dir string, args, inputs []string) (int, error) {
 	}
 }
 
-func talkToRunner(runner runnerConfig, project, job string, args, inputs []string, req runnerRequest, rec *runnerRecord, snapshot **Snapshot, save func() error, unreachable time.Time) (runnerReply, bool, error) {
-	var reply runnerReply
-	cmd := exec.Command("ssh", "-T", "-S", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+// Tests link the CLI fixture with a private stand-in for this fixed path.
+var runnerSSHPath = "/usr/bin/ssh"
+
+func runnerSSH(ctx context.Context, runner runnerConfig) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, runnerSSHPath, "-T", "-S", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+		"-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
 		"-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", "--", runner.Destination, runner.Command)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + os.Getenv("HOME")}
 	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
 		cmd.Env = append(cmd.Env, "SSH_AUTH_SOCK="+sock)
 	}
+	return cmd
+}
+
+func cancelRunnerLeg(runner runnerConfig, req runnerRequest) error {
+	ctx, cancel := context.WithTimeout(context.Background(), runnerCancelWait)
+	defer cancel()
+	cmd := runnerSSH(ctx, runner)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	req.Action = "cancel"
+	for {
+		if err := sendRunnerFrame(in, &req); err != nil {
+			return err
+		}
+		var reply runnerReply
+		if err := readRunnerFrame(out, &reply); err != nil {
+			return err
+		}
+		if reply.Error != "" {
+			return fmt.Errorf("runner replied %q", reply.Error)
+		}
+		if !reply.Busy && reply.State != JobRunning {
+			return nil
+		}
+		req.Offset += int64(len(reply.Log))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(runnerPoll):
+		}
+	}
+}
+
+func talkToRunner(runner runnerConfig, project, job string, args, inputs []string, req runnerRequest, rec *runnerRecord, snapshot **Snapshot, save func() error, unreachable time.Time) (runnerReply, bool, error) {
+	var reply runnerReply
+	cmd := runnerSSH(context.Background(), runner)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return reply, true, err
@@ -316,10 +436,13 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 		}
 		reply = runnerReply{}
 		if err := readRunnerFrame(out, &reply); err != nil {
-			return reply, false, err
+			return reply, errors.Is(err, errRunnerReply), err
 		}
 		if reply.Error != "" {
-			return reply, true, errors.New(reply.Error)
+			return reply, true, fmt.Errorf("runner replied %q", reply.Error)
+		}
+		if reply.Reclaimed {
+			fmt.Fprintln(os.Stderr, "cv: runner reclaimed a workspace whose coordinator stopped checking in")
 		}
 		if reply.State == "" && !reply.Busy {
 			if req.Action == "cancel" {
@@ -332,9 +455,14 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 				var err error
 				// What the inputs name and cannot be sent goes to
 				// this job's log from here.
-				*snapshot, err = TakeSnapshot(context.Background(), &SnapshotArgs{Dir: project, Inputs: inputs})
+				cachePath := filepath.Join(filepath.Dir(filepath.Dir(job)), "runner-snapshot-"+req.Project+".json")
+				cache := LoadSnapshotCache(cachePath)
+				*snapshot, err = TakeSnapshot(context.Background(), &SnapshotArgs{Dir: project, Inputs: inputs, Cache: cache})
 				if err != nil {
 					return reply, true, err
+				}
+				if err := cache.Save(cachePath); err != nil {
+					return reply, true, fmt.Errorf("saving runner snapshot cache: %w", err)
 				}
 				(*snapshot).Withheld = nil // only manifest entries cross the grant
 			}
@@ -342,6 +470,7 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 				continue
 			}
 			rec.State, rec.Snapshot = "syncing", (*snapshot).RootHash
+			rec.Started = true
 			if err := save(); err != nil {
 				return reply, true, err
 			}
@@ -352,7 +481,7 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 			}
 			reply = runnerReply{}
 			if err := readRunnerFrame(out, &reply); err != nil {
-				return reply, false, err
+				return reply, errors.Is(err, errRunnerReply), err
 			}
 			if len(reply.Need) > 0 {
 				if err := sendRunnerBlobs(in, project, *snapshot, reply.Need); err != nil {
@@ -360,11 +489,11 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 				}
 				reply = runnerReply{}
 				if err := readRunnerFrame(out, &reply); err != nil {
-					return reply, false, err
+					return reply, errors.Is(err, errRunnerReply), err
 				}
 			}
 			if reply.Error != "" {
-				return reply, true, errors.New(reply.Error)
+				return reply, true, fmt.Errorf("runner replied %q", reply.Error)
 			}
 		}
 		watchdog.Reset(30 * time.Second)

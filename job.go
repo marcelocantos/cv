@@ -22,6 +22,7 @@
 package cv
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -835,10 +836,10 @@ func WaitJob(exe, id string) (*JobStatus, error) {
 	if st, ok, err := tryDaemonWaitJob(id); ok {
 		return st, err
 	}
-	return waitJobLedger(id)
+	return waitJobLedger(context.Background(), id)
 }
 
-func waitJobLedger(id string) (*JobStatus, error) {
+func waitJobLedger(ctx context.Context, id string) (*JobStatus, error) {
 	dir, err := jobDir(id)
 	if err != nil {
 		return nil, err
@@ -848,6 +849,8 @@ func waitJobLedger(id string) (*JobStatus, error) {
 		return nil, err
 	}
 	defer ledger.Close()
+	ticker := time.NewTicker(jobPollInterval)
+	defer ticker.Stop()
 
 	for {
 		running, err := jobStillRunning(ledger, id)
@@ -864,7 +867,11 @@ func waitJobLedger(id string) (*JobStatus, error) {
 				return st, nil
 			}
 		}
-		time.Sleep(jobPollInterval)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -920,7 +927,9 @@ func CancelJob(id string) error {
 		return err
 	}
 	if job.Runner != "" {
-		return requestRunnerCancel(id, dir)
+		ctx, cancel := context.WithTimeout(context.Background(), runnerCancelWait)
+		defer cancel()
+		return requestRunnerCancel(ctx, id, dir)
 	}
 	ledger, err := OpenLedger("")
 	if err != nil {

@@ -11,11 +11,18 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
 
-const runnerLogChunk = 64 << 10
+const (
+	runnerLogChunk = 64 << 10
+	// Allow a full coordinator reconnect window, including two polls, before replacing a live reservation.
+	runnerWorkspaceLease = runnerWait + 2*runnerPoll
+	runnerHeartbeat      = 5 * time.Second
+	runnerSyncRetention  = 24 * time.Hour
+)
 
 // ServeRunnerStdio is invoked by SSH using the runner owner's command. All
 // writable cv state for this endpoint is kept below its configured root.
@@ -58,6 +65,7 @@ func ServeRunnerStdio(root string, in io.Reader, out io.Writer) error {
 type runnerSyncRecord struct {
 	Bytes   int64
 	Seconds float64
+	Leased  bool `json:"leased,omitempty"`
 }
 
 func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.Reader, out io.Writer) (runnerReply, error) {
@@ -93,28 +101,70 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 	}
 	tree := filepath.Join(slot, "tree")
 	record := filepath.Join(slot, req.Submission+".json")
+	activePath := filepath.Join(slot, "active.json")
+	var active string
+	if err := readJSONFile(activePath, &active); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return reply, err
+	}
 	if owner == "" {
-		var active string
-		err := readJSONFile(filepath.Join(slot, "active.json"), &active)
-		if err == nil {
+		if active != "" && req.Action != "cancel" {
+			if !validDigest(active) {
+				return reply, errors.New("malformed active runner submission")
+			}
 			id, err := ledger.SubmissionOwner(active)
 			if err != nil {
 				return reply, err
 			}
 			if id != "" {
-				st, err := JobStatusOf(id)
+				dir, err := jobDir(id)
 				if err != nil {
 					return reply, err
 				}
-				if st.State == JobRunning && req.Action != "cancel" {
-					return runnerReply{Busy: true}, nil
+				st, err := readJobStatusWithLedger(ledger, dir)
+				if err != nil {
+					return reply, err
+				}
+				if st.Dir != tree {
+					return reply, errors.New("active submission belongs to a different runner workspace")
+				}
+				if st.State == JobRunning {
+					info, err := os.Stat(activePath)
+					if err != nil {
+						return reply, err
+					}
+					if time.Since(info.ModTime()) < runnerWorkspaceLease {
+						return runnerReply{Busy: true}, nil
+					}
+					// A v1 job that predates heartbeats may still have a live coordinator.
+					// Give it a full lease from the first time we see the old reservation.
+					activeRecord := filepath.Join(slot, active+".json")
+					var prior runnerSyncRecord
+					if err := readJSONFile(activeRecord, &prior); err != nil && !errors.Is(err, os.ErrNotExist) {
+						return reply, err
+					}
+					if !prior.Leased {
+						now := time.Now()
+						if err := os.Chtimes(activePath, now, now); err != nil {
+							return reply, err
+						}
+						prior.Leased = true
+						if err := writeJSONFile(activeRecord, &prior); err != nil {
+							return reply, err
+						}
+						return runnerReply{Busy: true}, nil
+					}
+					if err := CancelJob(id); err != nil {
+						return reply, fmt.Errorf("reclaiming runner workspace from job %s: %w", id, err)
+					}
+					reply.Reclaimed = true
 				}
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return reply, err
 		}
 		if req.Action != "start" {
 			return reply, nil
+		}
+		if err := pruneRunnerRecords(slot, active, req.Submission, time.Now()); err != nil {
+			return reply, err
 		}
 		ws, err := OpenWorkspace(tree, filepath.Join(slot, "tree.json"))
 		if err != nil {
@@ -128,12 +178,12 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		if err != nil {
 			return reply, err
 		}
-		if err := writeJSONFile(record, &runnerSyncRecord{stats.FetchedBytes, time.Since(start).Seconds()}); err != nil {
+		if err := writeJSONFile(record, &runnerSyncRecord{Bytes: stats.FetchedBytes, Seconds: time.Since(start).Seconds(), Leased: true}); err != nil {
 			return reply, err
 		}
 		// Publish the reservation before asking cv to start. If the reply
 		// disappears, the reservation and cv's submission key still name it.
-		if err := writeJSONFile(filepath.Join(slot, "active.json"), &req.Submission); err != nil {
+		if err := writeJSONFile(activePath, &req.Submission); err != nil {
 			return reply, err
 		}
 		exe, err := os.Executable()
@@ -166,6 +216,18 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 	if st.Dir != tree {
 		return reply, errors.New("submission belongs to a different runner workspace")
 	}
+	if active == req.Submission && st.State == JobRunning {
+		info, err := os.Stat(activePath)
+		if err != nil {
+			return reply, err
+		}
+		now := time.Now()
+		if now.Sub(info.ModTime()) >= runnerHeartbeat {
+			if err := os.Chtimes(activePath, now, now); err != nil {
+				return reply, err
+			}
+		}
+	}
 	if req.Action == "cancel" && st.State == JobRunning {
 		if err := CancelJob(owner); err != nil {
 			return reply, err
@@ -176,7 +238,7 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		}
 	}
 	var syncRec runnerSyncRecord
-	if err := readJSONFile(record, &syncRec); err != nil {
+	if err := readJSONFile(record, &syncRec); err != nil && !(errors.Is(err, os.ErrNotExist) && st.State != JobRunning) {
 		return reply, err
 	}
 	reply.State, reply.Exit, reply.SyncBytes, reply.SyncSeconds = st.State, st.ExitCode, syncRec.Bytes, syncRec.Seconds
@@ -195,6 +257,30 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		reply.State = JobRunning // drain remaining bytes before the final verdict
 	}
 	return reply, nil
+}
+
+// Old terminal jobs remain available in the ledger after their sync measurements expire.
+func pruneRunnerRecords(slot, active, submission string, now time.Time) error {
+	entries, err := os.ReadDir(slot)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		key, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || !validDigest(key) || key == active || key == submission || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if now.Sub(info.ModTime()) >= runnerSyncRetention {
+			if err := os.Remove(filepath.Join(slot, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type runnerBlobs struct {

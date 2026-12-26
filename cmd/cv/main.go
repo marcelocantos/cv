@@ -365,7 +365,7 @@ func realMain() int {
 	}
 	if *runner != "" {
 		project, err := os.Getwd()
-		if err == nil {
+		if err == nil && *detach {
 			err = cv.CheckRunnerGrant(*runner, project)
 		}
 		if err != nil {

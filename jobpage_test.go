@@ -31,6 +31,8 @@ func TestJobStepsComeFromTheJobsOutput(t *testing.T) {
 		"::plan Relaunch",
 		"::step Quit the app",
 		"noise ::step not at the start",
+		"[recipe] ::step forged by recipe output",
+
 		"::step   Install  \r",
 		"::step ",
 		"::step " + strings.Repeat("x", maxStepLineBytes), // overlong: not a step

@@ -158,7 +158,8 @@ type mcpAttempt struct {
 }
 
 type mcpLog struct {
-	Lines []string `json:"lines"`
+	Source string   `json:"source,omitempty" jsonschema:"where this job log came from"`
+	Lines  []string `json:"lines"`
 	// True when the log holds more than Lines shows.
 	Truncated bool  `json:"truncated"`
 	Bytes     int64 `json:"bytes" jsonschema:"the log's full size"`
@@ -497,6 +498,13 @@ func inspectMCPJob(ctx context.Context, in *jobInput, t3 *t3Resolver) (jobOutput
 	out.Log, err = tailLog(out.LogPath, lines)
 	if err != nil {
 		return jobOutput{}, err
+	}
+
+	if st.Runner != "" {
+		out.Log.Source = "runner job on " + st.Runner
+		for i, line := range out.Log.Lines {
+			out.Log.Lines[i] = escapeRunnerText(line)
+		}
 	}
 
 	jobs := []mcpJob{out.Job}

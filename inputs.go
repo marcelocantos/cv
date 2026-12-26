@@ -137,13 +137,6 @@ func (s inputSet) below(dir string) bool {
 	return slices.ContainsFunc(s.patterns, func(pat []string) bool { return matchesInside(pat, segs) })
 }
 
-// namesInto is below for what is worth reporting: a pattern that starts at
-// any depth ("**/*.go") does not ask for this directory in particular.
-func (s inputSet) namesInto(dir string) bool {
-	segs := strings.Split(dir, "/")
-	return slices.ContainsFunc(s.patterns, func(pat []string) bool { return pat[0] != "**" && matchesInside(pat, segs) })
-}
-
 func matchesInside(pat, dir []string) bool {
 	for _, seg := range dir {
 		if len(pat) == 0 {

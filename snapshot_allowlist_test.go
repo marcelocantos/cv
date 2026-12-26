@@ -228,3 +228,20 @@ func TestWorkspaceUnderWSLMustBeOnExt4(t *testing.T) {
 		t.Errorf("not WSL, so not refused: %v", err)
 	}
 }
+
+func TestSnapshotNamesGlobWithheldInputs(t *testing.T) {
+	dir := trackedRepo(t, map[string]string{".gitignore": "ignored/\n"})
+	put(t, dir, "ignored/data.txt", "fixture")
+	git(t, dir, "init", "-q", "nested")
+	put(t, dir, "nested/source.go", "package nested")
+	git(t, dir, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,missing-submodule")
+	snap, log, err := takeWith(t, dir, "ignored/*.txt", "**/nested/*.go", "**/missing-submodule/*.go")
+	must(t, err)
+	var names []string
+	for _, w := range snap.WithheldInputs() {
+		names = append(names, w.Path)
+	}
+	if want := []string{"ignored/data.txt", "missing-submodule", "nested"}; !slices.Equal(names, want) {
+		t.Fatalf("reported names %q, want %q; log:\n%s", names, want, log)
+	}
+}

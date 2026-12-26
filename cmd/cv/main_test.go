@@ -54,10 +54,18 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	cvBin = filepath.Join(dir, "cv")
-	out, err := exec.Command("go", "build", "-o", cvBin, ".").CombinedOutput()
+	ssh := filepath.Join(dir, "ssh-fixture")
+	// The last argument is the configured runner command. The fixture
+	// executes a single file from the test's temporary directory.
+	if err := os.WriteFile(ssh, []byte("#!/bin/sh\nfor command do :; done\nexec \"$command\"\n"), 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	buildArgs := []string{"build", "-ldflags", "-X github.com/marcelocantos/cv.runnerSSHPath=" + ssh, "-o", cvBin, "."}
+	out, err := exec.Command("go", buildArgs...).CombinedOutput()
 	if err != nil && strings.Contains(string(out), "go-build") && strings.Contains(string(out), "no such file or directory") {
 		// Another process cleared the shared Go build cache mid-build.
-		out, err = exec.Command("go", "build", "-o", cvBin, ".").CombinedOutput()
+		out, err = exec.Command("go", buildArgs...).CombinedOutput()
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "building cv: %v\n%s", err, out)

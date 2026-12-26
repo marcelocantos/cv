@@ -20,7 +20,11 @@ func TestPortableGoalThroughDetachedRunner(t *testing.T) {
 	// ledgers, and the runner reads and writes files in its own workspace.
 	shQuote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 	ssh := "#!/bin/sh\nexec " + shQuote(cvBin) + " -runner-stdio " + shQuote(runner) + "\n"
-	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(ssh), 0o700); err != nil {
+	stdio := filepath.Join(bin, "stdio")
+	if err := os.WriteFile(stdio, []byte(ssh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\nexit 98\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -69,7 +73,7 @@ func TestPortableGoalThroughDetachedRunner(t *testing.T) {
 	}
 	configFile := filepath.Join(m.root, "config", "runners.json")
 	config, err := json.Marshal(map[string]any{"test-runner": map[string]any{
-		"destination": "stdio-fixture", "command": "ignored-by-test-ssh", "projects": []string{physicalDir},
+		"destination": "stdio-fixture", "command": stdio, "projects": []string{physicalDir},
 	}})
 	if err != nil {
 		t.Fatal(err)

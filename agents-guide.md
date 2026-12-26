@@ -807,8 +807,8 @@ cvd serves a live page for each job at `http://127.0.0.1:18748/jobs/<id>`
 and reloads every 2 seconds until the job ends. Use it for a job that takes
 down the app you would otherwise watch it from.
 
-The checklist comes from the job's own output, so a script needs nothing
-from cv to report steps:
+A detached command submitted after `--` can report checklist steps by
+printing lines like these. cvfile jobs report their rules and gates.
 
 ```
 echo "::plan Relaunch"        # optional: a step still to come, shown pending
@@ -1061,7 +1061,10 @@ closure portable as well. Human gates and `[once]` rules must stay local.
 A reachable runner uses its own cv to run the goal. If the SSH link
 drops, cv reconnects to that job and continues reading its log. After
 ten minutes without a connection the coordinator fails naming the
-runner. Cancellation is pending until the runner confirms it.
+runner. Cancellation is pending until the runner confirms it. `cv -cancel`
+reports a pending request if confirmation takes more than 15 seconds. A later
+dispatch can reclaim a runner workspace after the previous coordinator stops
+checking in for a full reconnect window.
 
 On the coordinator, put the following in `runners.json` beside
 `pools.yaml` (by default in `~/.config/cv`). Give each runner an exact

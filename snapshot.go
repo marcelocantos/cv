@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -362,7 +361,8 @@ func (s *Snapshot) markInputs(view *diskNames, inputs inputSet, listing *treeLis
 		if err != nil {
 			return err
 		}
-		w.Input = inputs.match(w.Path) || (entry != nil && entry.IsDir() && inputs.namesInto(w.Path))
+		directory := entry != nil && entry.IsDir() || w.Reason == "submodule not checked out"
+		w.Input = w.Input || inputs.match(w.Path) || directory && inputs.below(w.Path)
 	}
 	if !listing.git {
 		return nil
@@ -548,6 +548,25 @@ func (l *treeListing) addGit(ctx context.Context, view *diskNames, dir *os.Root,
 			l.withheld = append(l.withheld, Withheld{Path: p, Reason: "submodule not checked out"})
 		}
 	}
+	if len(inputs.patterns) > len(inputs.literals) {
+		ignored, err := gitOutput(ctx, dir, "ls-files", "-z", "--others", "--ignored", "--exclude-standard")
+		if err != nil {
+			return err
+		}
+		for name := range strings.SplitSeq(strings.TrimSuffix(string(ignored), "\x00"), "\x00") {
+			if name == "" {
+				continue
+			}
+			p := path.Join(prefix, name)
+			if !inputs.match(p) && !(strings.HasSuffix(name, "/") && inputs.below(p)) {
+				continue
+			}
+			if err := checkSnapshotPath(p); err != nil {
+				continue // git and cv internals are withheld by the normal path classification
+			}
+			l.withheld = append(l.withheld, Withheld{Path: p, Reason: "ignored by git", Input: true})
+		}
+	}
 	return nil
 }
 
@@ -584,7 +603,7 @@ func (l *treeListing) addDeclared(root *os.Root, inputs inputSet) error {
 
 // gitOutput runs git in the directory dir holds. git takes a path and would
 // follow a link put there since, so the shell that starts it first checks
-// that the directory it arrived in is the one held.
+// that the device and inode it arrived at match the held directory.
 func gitOutput(ctx context.Context, dir *os.Root, args ...string) ([]byte, error) {
 	info, err := dir.Stat(".")
 	if err != nil {
@@ -604,13 +623,13 @@ func gitOutput(ctx context.Context, dir *os.Root, args ...string) ([]byte, error
 	if snapshotHooks.git != nil {
 		snapshotHooks.git(dir.Name())
 	}
-	inode := "stat -c %i ." // GNU and busybox
+	identity := "stat -c %d:%i ." // GNU and busybox
 	switch runtime.GOOS {
 	case "darwin", "freebsd", "netbsd", "openbsd", "dragonfly":
-		inode = "/usr/bin/stat -f %i ." // a GNU stat on PATH reads -f otherwise
+		identity = "/usr/bin/stat -f %d:%i ." // a GNU stat on PATH reads -f otherwise
 	}
-	script := `at=$(` + inode + `) || exit 98; [ "$at" = "$1" ] || exit 97; shift; exec git "$@"`
-	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", script, "cv-git", strconv.FormatUint(uint64(held.Ino), 10)}, argv...)...)
+	script := `at=$(` + identity + `) || exit 98; [ "$at" = "$1" ] || exit 97; shift; exec git "$@"`
+	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", script, "cv-git", fmt.Sprintf("%d:%d", held.Dev, held.Ino)}, argv...)...)
 	cmd.Dir = dir.Name()
 	cmd.Env = gitEnv()
 	var stderr bytes.Buffer
