@@ -12,7 +12,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -25,25 +24,21 @@ import (
 	"github.com/marcelocantos/cv"
 )
 
+const resolutionVersion = 2
+
 // Resolution is what one machine makes of one cvfile.
 type Resolution struct {
-	Machine  string          `json:"machine"`
-	Absolute int             `json:"absolute"` // goals whose graph names the tree's own path
-	Goals    map[string]Goal `json:"goals"`
-}
-
-// Goal is one goal's graph: each node and each edge, sorted. The tree's own
-// path is written $ROOT.
-type Goal struct {
-	Graph []string `json:"graph,omitempty"`
-	Error string   `json:"error,omitempty"` // why it does not resolve; Graph is then what came before
+	Version  int    `json:"version"`
+	Machine  string `json:"machine"`
+	Absolute int    `json:"absolute"` // goals whose graph names the tree's own path
+	cv.GraphInspection
 }
 
 // Difference is a goal two resolutions disagree about.
 type Difference struct {
 	Goal           string
 	Missing        string   // "a" or "b" if that side has no such goal
-	OnlyA, OnlyB   []string // graph lines
+	OnlyA, OnlyB   []string // rendered structured differences
 	ErrorA, ErrorB string   // set when they differ
 }
 
@@ -92,6 +87,11 @@ func run(args []string) error {
 				return fmt.Errorf("%s: %w", args[i+1], err)
 			}
 		}
+		for i := range r {
+			if r[i].Version != resolutionVersion || r[i].Goals == nil || r[i].Machine == "" {
+				return fmt.Errorf("%s is not a version-%d graph resolution", args[i+1], resolutionVersion)
+			}
+		}
 		if report(&r[0], &r[1]) {
 			os.Exit(1)
 		}
@@ -103,9 +103,14 @@ func run(args []string) error {
 // Resolve reads dir/cvfile as cv does and resolves every goal it names,
 // alone and under each of its configs.
 func Resolve(dir string) (*Resolution, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
 	if err := os.Chdir(dir); err != nil {
 		return nil, err
 	}
+	defer os.Chdir(cwd)
 	root, err := os.Getwd()
 	if err != nil {
 		return nil, err
@@ -113,7 +118,15 @@ func Resolve(dir string) (*Resolution, error) {
 	if root, err = filepath.EvalSymlinks(root); err != nil {
 		return nil, err
 	}
+	pwd, set := os.LookupEnv("PWD")
 	os.Setenv("PWD", root) // $[shell pwd] prints PWD if it is right
+	defer func() {
+		if set {
+			os.Setenv("PWD", pwd)
+		} else {
+			os.Unsetenv("PWD")
+		}
+	}()
 	f, err := os.Open("cvfile")
 	if err != nil {
 		return nil, err
@@ -123,35 +136,50 @@ func Resolve(dir string) (*Resolution, error) {
 	if err != nil {
 		return nil, err
 	}
-	g, err := cv.BuildGraph(ast, cv.NewVars(), &cv.BuildState{Targets: map[string]*cv.TargetState{}}, nil)
-	if err != nil {
-		return nil, err
+	inspection := cv.InspectGraphs(ast, cv.NewVars())
+	r := &Resolution{
+		Version: resolutionVersion, Machine: runtime.GOOS + "/" + runtime.GOARCH,
+		GraphInspection: cv.GraphInspection{Goals: map[string]cv.GoalGraph{}, Refusals: inspection.Refusals, Diagnostics: inspection.Diagnostics},
 	}
-	r := &Resolution{Machine: runtime.GOOS + "/" + runtime.GOARCH, Goals: map[string]Goal{}}
-	for _, target := range g.Targets() {
-		names := []string{target}
-		for _, c := range g.ConfigNames() {
-			names = append(names, target+":"+c)
+	normalize := func(s string) string { return strings.ReplaceAll(s, root, "$ROOT") }
+	for name, goal := range inspection.Goals {
+		absolute := false
+		rewrite := func(p *string) {
+			n := normalize(*p)
+			absolute = absolute || n != *p
+			*p = n
 		}
-		for _, name := range names {
-			var out bytes.Buffer
-			var goal Goal
-			if err := g.WriteGraph(&out, []string{name}); err != nil {
-				goal.Error = strings.ReplaceAll(err.Error(), root, "$ROOT")
+		rewrite(&name)
+		for i := range goal.Nodes {
+			node := &goal.Nodes[i]
+			rewrite(&node.Name)
+			for j := range node.Outputs {
+				rewrite(&node.Outputs[j])
 			}
-			text := strings.ReplaceAll(out.String(), root, "$ROOT")
-			if text != out.String() {
-				r.Absolute++
-			}
-			for line := range strings.Lines(text) {
-				if strings.HasPrefix(line, "  \"") {
-					goal.Graph = append(goal.Graph, strings.TrimSuffix(strings.TrimSpace(line), ";"))
-				}
-			}
-			slices.Sort(goal.Graph)
-			goal.Graph = slices.Compact(goal.Graph)
-			r.Goals[strings.ReplaceAll(name, root, "$ROOT")] = goal
 		}
+		for i := range goal.Edges {
+			rewrite(&goal.Edges[i].From)
+			rewrite(&goal.Edges[i].To)
+		}
+		if _, exists := r.Goals[name]; exists {
+			return nil, fmt.Errorf("normalizing target name %q makes it ambiguous", name)
+		}
+		for i := range goal.Errors {
+			goal.Errors[i] = normalize(goal.Errors[i])
+		}
+		slices.Sort(goal.Errors)
+		goal.Errors = slices.Compact(goal.Errors)
+		if absolute {
+			r.Absolute++
+		}
+		r.Goals[name] = goal
+	}
+	for config, message := range r.Refusals {
+		r.Refusals[config] = normalize(message)
+	}
+	for i := range r.Diagnostics {
+		r.Diagnostics[i].File = normalize(r.Diagnostics[i].File)
+		r.Diagnostics[i].Detail = normalize(r.Diagnostics[i].Detail)
 	}
 	return r, nil
 }
@@ -169,21 +197,42 @@ func Compare(a, b *Resolution) []Difference {
 	for n := range names {
 		x, inA := a.Goals[n]
 		y, inB := b.Goals[n]
-		d := Difference{Goal: n, OnlyA: without(x.Graph, y.Graph), OnlyB: without(y.Graph, x.Graph)}
+		ax, by := describe(x), describe(y)
+		d := Difference{Goal: n, OnlyA: without(ax, by), OnlyB: without(by, ax)}
+		if !slices.Equal(x.Errors, y.Errors) {
+			d.ErrorA, d.ErrorB = strings.Join(x.Errors, "; "), strings.Join(y.Errors, "; ")
+		}
 		switch {
 		case !inA:
 			d.Missing = "a"
 		case !inB:
 			d.Missing = "b"
-		case x.Error != y.Error:
-			d.ErrorA, d.ErrorB = x.Error, y.Error
-		case len(d.OnlyA)+len(d.OnlyB) == 0:
+		case d.ErrorA == d.ErrorB && len(d.OnlyA)+len(d.OnlyB) == 0:
 			continue
 		}
 		out = append(out, d)
 	}
 	slices.SortFunc(out, func(x, y Difference) int { return strings.Compare(x.Goal, y.Goal) })
 	return out
+}
+
+// Each node and typed edge has an unambiguous rendering. Using those
+// renderings as set keys also produces the lines printed for differences.
+func describe(goal cv.GoalGraph) []string {
+	var out []string
+	for _, node := range goal.Nodes {
+		key, _ := json.Marshal(node)
+		out = append(out, string(key))
+	}
+	for _, edge := range goal.Edges {
+		line := fmt.Sprintf("%q -> %q", edge.From, edge.To)
+		if edge.Kind != "normal" {
+			line += fmt.Sprintf(" [%q]", edge.Kind)
+		}
+		out = append(out, line)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func without(xs, ys []string) []string {
@@ -198,11 +247,51 @@ func without(xs, ys []string) []string {
 
 func report(a, b *Resolution) (differ bool) {
 	diffs := Compare(a, b)
-	fmt.Printf("%d goals (%s) and %d (%s): %d differ; %d name the tree's own path\n",
-		len(a.Goals), a.Machine, len(b.Goals), b.Machine, len(diffs), a.Absolute)
+	incomplete := map[string]bool{}
+	evaluationFailed := func(r *Resolution) bool {
+		return len(r.Refusals) > 0 || slices.ContainsFunc(r.Diagnostics, func(d cv.EvaluationDiagnostic) bool { return !d.Optional })
+	}
+	for _, r := range []*Resolution{a, b} {
+		failed := evaluationFailed(r)
+		for name, goal := range r.Goals {
+			if failed || len(goal.Errors) > 0 {
+				incomplete[name] = true
+			}
+		}
+	}
+	unmatched := map[string]bool{}
+	for _, d := range diffs {
+		unmatched[d.Goal] = true
+	}
+	agree := 0
+	for name := range a.Goals {
+		if !unmatched[name] && !incomplete[name] {
+			agree++
+		}
+	}
+	fmt.Printf("%d goals (%s) and %d (%s): %d agree completely; %d differ; %d incomplete; %d/%d name the tree's own path\n",
+		len(a.Goals), a.Machine, len(b.Goals), b.Machine, agree, len(diffs), len(incomplete), a.Absolute, b.Absolute)
 	// One cause usually shows in many goals. Say each line once.
 	type side struct{ who, line string }
 	count := map[side]int{}
+	for i, r := range []*Resolution{a, b} {
+		who := []string{"a", "b"}[i]
+		for config, message := range r.Refusals {
+			count[side{who + " refused", config + ": " + message}]++
+		}
+		for _, d := range r.Diagnostics {
+			label := "evaluation failure"
+			if d.Optional {
+				label = "optional probe"
+			}
+			count[side{who + " " + label, fmt.Sprintf("%s:%d: %s: %s", d.File, d.Line, d.Kind, d.Detail)}]++
+		}
+		for _, goal := range r.Goals {
+			for _, message := range goal.Errors {
+				count[side{who + " unresolved", message}]++
+			}
+		}
+	}
 	for _, d := range diffs {
 		if d.Missing != "" {
 			count[side{"no goal in " + d.Missing, d.Goal}]++
@@ -229,5 +318,5 @@ func report(a, b *Resolution) (differ bool) {
 	if len(lines) > most {
 		fmt.Printf("  and %d more lines\n", len(lines)-most)
 	}
-	return len(diffs) > 0
+	return len(diffs) > 0 || len(incomplete) > 0 || evaluationFailed(a) || evaluationFailed(b)
 }

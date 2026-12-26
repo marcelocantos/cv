@@ -289,13 +289,19 @@ func TestSnapshotIgnoresTheCallersGitEnvironment(t *testing.T) {
 
 func TestSnapshotWithholdsCredentialNames(t *testing.T) {
 	secret := []string{".env", ".env.local", "sub/.envrc", "a.pem", "b.KEY", "c.p12", "d.keystore", ".netrc",
-		".npmrc", "id_ed25519", "credentials.json", "credentials-prod.json", ".ssh/config", "AuthKey_X.p8"}
-	plain := []string{"environment", "keys.go", "credentials.go", "valid_id.go", "pem.txt"}
+		".npmrc", "id_ed25519", "id_rsa_old", "id_dsa", "id_ecdsa", "credentials.json", "credentials-prod.json", "AuthKey_X.p8",
+		"application_default_credentials.json", "service-account-dev.json", "client_secret_1.json", "cache.keychain", "login.keychain-db",
+		"dev.token", "token.json", "production.env", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".cargo/credentials.toml"}
+	dirs := []string{".ssh", "sub/.azure", "project/.config/gcloud"}
+	plain := []string{"environment", "keys.go", "credentials.go", "valid_id.go", "pem.txt", "id_pool.h", "id_pool.c", "id_test/fixture"}
 	for _, mode := range []string{"git", "no git"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			for _, p := range append(slices.Clone(secret), plain...) {
 				put(t, dir, p, p)
+			}
+			for _, p := range dirs {
+				put(t, dir, p+"/config", "dummy")
 			}
 			put(t, dir, ".cv/state.json", "{}")
 			if mode == "git" {
@@ -308,10 +314,7 @@ func TestSnapshotWithholdsCredentialNames(t *testing.T) {
 				t.Fatalf("sent %q, want %q", got, want)
 			}
 			got := withheld(s)
-			for _, p := range secret {
-				if p == ".ssh/config" {
-					p = ".ssh"
-				}
+			for _, p := range append(slices.Clone(secret), dirs...) {
 				if !slices.Contains(got, p) {
 					t.Errorf("%q was withheld without saying so: %q", p, got)
 				}
@@ -685,8 +688,15 @@ func TestSnapshotCacheSkipsUnchangedFilesOnly(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("hashed %d files at first, want 2", n)
 	}
+	firstRecord, err := os.Stat(file)
+	must(t, err)
 	if again, n := snap(); n != 0 || again.RootHash != first.RootHash {
 		t.Errorf("hashed %d files of an unchanged tree", n)
+	}
+	warmRecord, err := os.Stat(file)
+	must(t, err)
+	if !os.SameFile(firstRecord, warmRecord) {
+		t.Error("rewrote an unchanged snapshot cache")
 	}
 	// Same size and same mtime: (path, mtime, size) cannot see this edit.
 	info, err := os.Stat(filepath.Join(dir, "a"))
@@ -699,5 +709,278 @@ func TestSnapshotCacheSkipsUnchangedFilesOnly(t *testing.T) {
 	must(t, os.WriteFile(file, []byte("not json"), 0o644))
 	if _, n := snap(); n != 2 {
 		t.Errorf("hashed %d files with a corrupt cache, want 2", n)
+	}
+}
+
+func TestSyncVerifiesManifestMetadata(t *testing.T) {
+	src := t.TempDir()
+	put(t, src, "file", "bytes")
+	must(t, os.Symlink("file", filepath.Join(src, "link")))
+	ws := newWorkspace(t)
+	original, _ := syncTo(t, ws, src)
+	for name, edit := range map[string]func([]SnapshotEntry){
+		"file size":   func(es []SnapshotEntry) { es[0].Size++ },
+		"file target": func(es []SnapshotEntry) { es[0].Target = "link" },
+		"link size":   func(es []SnapshotEntry) { es[1].Size++ },
+		"link exec":   func(es []SnapshotEntry) { es[1].Exec = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := *original
+			s.Entries = slices.Clone(s.Entries)
+			edit(s.Entries)
+			s.RootHash = s.computeRoot()
+			if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: &s, Blobs: s.TreeBlobs(src)}); err == nil {
+				t.Fatal("certified an impossible snapshot")
+			}
+		})
+	}
+}
+
+func TestSyncSeparatesHardLinkedModes(t *testing.T) {
+	src := t.TempDir()
+	put(t, src, "a", "same")
+	put(t, src, "b", "same")
+	ws := newWorkspace(t)
+	syncTo(t, ws, src)
+	a, b := filepath.Join(ws.Dir(), "a"), filepath.Join(ws.Dir(), "b")
+	outside := filepath.Join(t.TempDir(), "outside")
+	must(t, os.Link(a, outside))
+	must(t, os.Remove(b))
+	must(t, os.Link(a, b))
+	must(t, os.Chmod(filepath.Join(src, "a"), 0o755))
+	syncTo(t, ws, src)
+	sameTree(t, src, ws.Dir())
+	info, err := os.Stat(outside)
+	must(t, err)
+	if info.Mode().Perm() != 0o644 {
+		t.Fatal("changed the mode of a hard link outside the workspace")
+	}
+}
+
+func TestSyncResumedContentDoesNotShareMetadata(t *testing.T) {
+	src := t.TempDir()
+	put(t, src, "a", "same")
+	s := take(t, src)
+	ws := newWorkspace(t)
+	outside := t.TempDir()
+	put(t, outside, "key", "same")
+	key := filepath.Join(outside, "key")
+	must(t, os.Chmod(key, 0o755))
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	must(t, os.Chtimes(key, past, past))
+	must(t, os.MkdirAll(filepath.Join(ws.Dir(), syncDir), 0o755))
+	must(t, os.Link(key, filepath.Join(ws.Dir(), stagedName(s.Entries[0].SHA256))))
+	_, st := syncTo(t, ws, src)
+	sameTree(t, src, ws.Dir())
+	info, err := os.Stat(key)
+	must(t, err)
+	if st.FetchedFiles != 0 || !info.ModTime().Equal(past) || info.Mode().Perm() != 0o755 {
+		t.Fatalf("resume changed its hard-linked source or fetched again: %+v, %v", st, info)
+	}
+}
+
+func TestSyncRejectsUnsearchableOwnedDirectory(t *testing.T) {
+	src := t.TempDir()
+	put(t, src, "d/sub/file", "owned")
+	ws := newWorkspace(t)
+	syncTo(t, ws, src)
+	dir := filepath.Join(ws.Dir(), "d")
+	must(t, os.Chmod(dir, 0o600))
+	t.Cleanup(func() { must(t, os.Chmod(dir, 0o755)) })
+	if _, err := os.Lstat(filepath.Join(dir, "sub")); !errors.Is(err, fs.ErrPermission) {
+		t.Skip("test identity can search the directory")
+	}
+	if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: take(t, t.TempDir())}); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("wanted the search error, got %v", err)
+	}
+}
+
+func TestSyncRejectsReplacedRoots(t *testing.T) {
+	for _, replacement := range []string{"workspace", "record parent", "record"} {
+		t.Run(replacement, func(t *testing.T) {
+			base, outside := t.TempDir(), t.TempDir()
+			must(t, os.Mkdir(filepath.Join(base, "records"), 0o755))
+			ws, err := OpenWorkspace(filepath.Join(base, "ws"), filepath.Join(base, "records", "ws.json"))
+			must(t, err)
+			switch replacement {
+			case "workspace":
+				must(t, os.Rename(ws.dir, ws.dir+".old"))
+				must(t, os.Symlink(outside, ws.dir))
+			case "record parent":
+				parent := filepath.Dir(ws.statePath)
+				must(t, os.Rename(parent, parent+".old"))
+				must(t, os.Symlink(outside, parent))
+			case "record":
+				must(t, os.Rename(ws.statePath, ws.statePath+".old"))
+				must(t, os.Symlink(filepath.Join(outside, "record"), ws.statePath))
+			}
+			if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: take(t, t.TempDir())}); err == nil {
+				t.Fatal("accepted a substituted path")
+			}
+			if got := readTree(t, outside); len(got) != 0 {
+				t.Fatalf("wrote outside the workspace: %v", got)
+			}
+		})
+	}
+}
+
+func TestSyncProtectsUnownedCollisions(t *testing.T) {
+	for _, target := range []string{"gen", "gen/child"} {
+		t.Run(target, func(t *testing.T) {
+			src := t.TempDir()
+			put(t, src, target, "source")
+			ws := newWorkspace(t)
+			put(t, ws.Dir(), "gen", "output")
+			before := readTree(t, ws.Dir())
+			s := take(t, src)
+			if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: s, Blobs: s.TreeBlobs(src)}); err == nil {
+				t.Fatal("accepted a collision with build output")
+			}
+			reopened, err := OpenWorkspace(ws.dir, ws.statePath)
+			must(t, err)
+			syncTo(t, reopened, t.TempDir())
+			if after := readTree(t, ws.Dir()); !maps.Equal(before, after) {
+				t.Fatalf("changed the build output: %v", after)
+			}
+		})
+	}
+}
+
+func TestSyncPreservesStateDirCollision(t *testing.T) {
+	ws := newWorkspace(t)
+	put(t, ws.Dir(), ".cv", "output")
+	src := t.TempDir()
+	put(t, src, "file", "content")
+	s := take(t, src)
+	put(t, src, "file", "edited")
+	if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: s, Blobs: s.TreeBlobs(src)}); err == nil {
+		t.Fatal("accepted the sync")
+	}
+	b, err := os.ReadFile(filepath.Join(ws.Dir(), ".cv"))
+	must(t, err)
+	if string(b) != "output" {
+		t.Fatal("changed the output")
+	}
+}
+
+func TestSnapshotUsesGitWorkingTreeSpelling(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	git(t, dir, "config", "core.ignorecase", "true")
+	put(t, dir, "Dir/Foo", "tracked")
+	git(t, dir, "add", ".")
+	must(t, os.Rename(filepath.Join(dir, "Dir", "Foo"), filepath.Join(dir, "Dir", "foo")))
+	must(t, os.Rename(filepath.Join(dir, "Dir"), filepath.Join(dir, "dir")))
+	if got := paths(take(t, dir)); !slices.Equal(got, []string{"dir/foo"}) {
+		t.Fatalf("snapshot names %v, want dir/foo", got)
+	}
+}
+
+func TestSyncRefusesFilesystemAliases(t *testing.T) {
+	for _, names := range [][2]string{{"B", "b"}, {"é", "e\u0301"}} {
+		t.Run(names[0], func(t *testing.T) {
+			probe := t.TempDir()
+			put(t, probe, names[0], "one")
+			if _, err := os.Lstat(filepath.Join(probe, names[1])); errors.Is(err, fs.ErrNotExist) {
+				t.Skip("filesystem permits both names")
+			}
+			ws := newWorkspace(t)
+			s := &Snapshot{Entries: []SnapshotEntry{
+				linkEntry(names[0]+"/one", "target"),
+				linkEntry(names[1]+"/two", "target"),
+			}}
+			slices.SortFunc(s.Entries, func(a, b SnapshotEntry) int { return strings.Compare(a.Path, b.Path) })
+			s.RootHash = s.computeRoot()
+			if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: s}); err == nil {
+				t.Fatal("accepted two spellings of the same directory")
+			}
+			if got, err := os.ReadDir(ws.Dir()); err != nil || len(got) != 0 {
+				t.Fatalf("changed workspace before refusing: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestSnapshotWithholdsPrivateKeyContentAndNestedGit(t *testing.T) {
+	dir := t.TempDir()
+	cache := &SnapshotCache{}
+	put(t, dir, "id_pool.c", "source")
+	put(t, dir, "renamed", strings.Repeat("x", 32*1024-3)+"-----BEGIN "+"OPENSSH PRIVATE KEY"+"-----\nfake")
+	put(t, dir, "nested/.gitignore", "ignored\n")
+	put(t, dir, "nested/ignored", "do not send")
+	git(t, filepath.Join(dir, "nested"), "init", "-q")
+	for range 2 {
+		s, err := TakeSnapshot(t.Context(), &SnapshotArgs{Dir: dir, Cache: cache})
+		must(t, err)
+		if !slices.Equal(paths(s), []string{"id_pool.c"}) || !slices.Contains(withheld(s), "renamed") {
+			t.Fatalf("sent %v; withheld %v", paths(s), withheld(s))
+		}
+	}
+}
+
+func TestSyncRecoveryOnlyOwnsInstalledPaths(t *testing.T) {
+	ws := newWorkspace(t)
+	root, err := os.OpenRoot(ws.dir)
+	must(t, err)
+	defer root.Close()
+	records, err := os.OpenRoot(filepath.Dir(ws.statePath))
+	must(t, err)
+	defer records.Close()
+	must(t, root.MkdirAll(syncDir, 0o700))
+	put(t, ws.dir, syncDir+"/owned-a", "first prepared source")
+	put(t, ws.dir, syncDir+"/owned-b", "second prepared source")
+	put(t, ws.dir, "b", "unrelated build output")
+	ws.state.Pending = map[string]string{"a": "owned-a", "b": "owned-b"}
+	must(t, ws.save(records))
+	// The first rename happened. The second one did not.
+	must(t, root.Link(syncDir+"/owned-a", "a"))
+	reopened, err := OpenWorkspace(ws.dir, ws.statePath)
+	must(t, err)
+	syncTo(t, reopened, t.TempDir())
+	if got := readTree(t, ws.dir); !maps.Equal(got, map[string]string{"b": "file unrelated build output"}) {
+		t.Fatalf("recovery claimed a planned path or forgot an installed one: %v", got)
+	}
+}
+
+func TestSnapshotReclassifiesLegacyDigest(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "renamed")
+	put(t, dir, "renamed", "-----BEGIN "+"PRIVATE KEY"+"-----\nfake")
+	time.Sleep(fineTick)
+	info, err := os.Stat(name)
+	must(t, err)
+	legacy, ok := statOf(info)
+	if !ok {
+		t.Skip("hash caching requires filesystem identity")
+	}
+	legacy.SHA256 = hashString("legacy cache")
+	canonical, err := filepath.EvalSymlinks(dir)
+	must(t, err)
+	cache := &SnapshotCache{dir: canonical, files: map[string]hashedFile{"renamed": legacy}}
+	s, err := TakeSnapshot(t.Context(), &SnapshotArgs{Dir: dir, Cache: cache})
+	must(t, err)
+	if len(s.Entries) != 0 || !slices.Equal(withheld(s), []string{"renamed"}) {
+		t.Fatalf("trusted the legacy hash without classifying its content: %v", paths(s))
+	}
+}
+
+func TestSnapshotUsesSubmoduleWorkingTreeSpelling(t *testing.T) {
+	sub := t.TempDir()
+	git(t, sub, "init", "-q")
+	put(t, sub, "source", "content")
+	git(t, sub, "add", ".")
+	git(t, sub, "commit", "-qm", "submodule")
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	git(t, dir, "config", "core.ignorecase", "true")
+	git(t, dir, "submodule", "add", "-q", sub, "Vendor/Sub")
+	// A case-only working-tree change can leave the gitlink spelling unchanged.
+	if _, err := os.Stat(filepath.Join(dir, "vendor")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("filesystem distinguishes directory case")
+	}
+	must(t, os.Rename(filepath.Join(dir, "Vendor", "Sub"), filepath.Join(dir, "Vendor", "sub")))
+	must(t, os.Rename(filepath.Join(dir, "Vendor"), filepath.Join(dir, "vendor")))
+	if got := paths(take(t, dir)); !slices.Equal(got, []string{".gitmodules", "vendor/sub/source"}) {
+		t.Fatalf("snapshot names %q", got)
 	}
 }

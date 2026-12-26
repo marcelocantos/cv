@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -36,26 +37,50 @@ func TestMeasureSnapshot(t *testing.T) {
 			cacheFile, dir := filepath.Join(work, ws+".cache"), filepath.Join(work, ws)
 			start, cpu := time.Now(), cpuSeconds()
 			cache := LoadSnapshotCache(cacheFile)
-			s, err := TakeSnapshot(context.Background(), &SnapshotArgs{Dir: src, Cache: cache})
+			load := time.Since(start)
+			var timing snapshotTimings
+			s, err := takeSnapshot(context.Background(), &SnapshotArgs{Dir: src, Cache: cache}, &timing)
 			must(t, err)
+			saveStart := time.Now()
 			must(t, cache.Save(cacheFile))
+			save := time.Since(saveStart)
 			taken := time.Since(start)
 			w, err := OpenWorkspace(dir, dir+".json")
 			must(t, err)
+			syncStart := time.Now()
 			st, err := w.Sync(context.Background(), &SyncArgs{Snapshot: s, Blobs: s.TreeBlobs(src)})
 			must(t, err)
+			synced := time.Since(syncStart)
 			t.Logf("| %s | %s | %d | %.1f | %d | %d | %d | %.2f (snapshot %.2f) | %.2f | %s |", name, label, st.Files, float64(s.Size())/1e6,
 				st.Written, st.FetchedFiles, st.FetchedBytes, time.Since(start).Seconds(), taken.Seconds(), cpuSeconds()-cpu, currentLoad())
+			t.Logf("%s %s: cache load %v, enumerate %v, stat/hash %v, manifest %v, cache save %v, workspace open %v, sync %v",
+				name, label, load, timing.enumerate, timing.read, timing.manifest, save, syncStart.Sub(start)-taken, synced)
 			for _, e := range s.Entries {
 				sameFile(t, filepath.Join(src, e.Path), filepath.Join(dir, e.Path), e)
 			}
-			if got := len(readTree(t, dir)); got != len(s.Entries) {
+			got := 0
+			must(t, filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if p == filepath.Join(dir, stateDir) {
+					return filepath.SkipDir
+				}
+				if !d.IsDir() {
+					got++
+				}
+				return nil
+			}))
+			if got != len(s.Entries) {
 				t.Errorf("%s holds %d files, want %d", dir, got, len(s.Entries))
 			}
 			return s
 		}
 		s := step("first", src, "copy")
 		step("unchanged", src, "copy")
+		if os.Getenv("CV_SNAPSHOT_WARM_ONLY") != "" {
+			continue
+		}
 		reasons := map[string]int{}
 		for _, w := range s.Withheld {
 			reasons[w.Reason]++
@@ -87,12 +112,20 @@ func TestMeasureSnapshot(t *testing.T) {
 
 func sameFile(t *testing.T, a, b string, e SnapshotEntry) {
 	t.Helper()
+	info, err := os.Lstat(b)
+	must(t, err)
 	if e.Type == EntrySymlink {
+		if info.Mode()&fs.ModeSymlink == 0 {
+			t.Errorf("%s is not a link", e.Path)
+		}
 		x, _ := os.Readlink(a)
 		if y, err := os.Readlink(b); err != nil || x != y {
 			t.Errorf("link %s: %q, %q, %v", e.Path, x, y, err)
 		}
 		return
+	}
+	if !info.Mode().IsRegular() || fileEntry(e.Path, info, e.SHA256) != e {
+		t.Errorf("%s does not have the expected type, size or mode", e.Path)
 	}
 	x, err := os.ReadFile(a)
 	must(t, err)

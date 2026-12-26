@@ -11,10 +11,10 @@ import (
 
 // inodeChange returns a file's inode and the time its inode last changed.
 // Unlike the mtime, no program can set the change time back.
-func inodeChange(info fs.FileInfo) (ino uint64, changed time.Time, ok bool) {
+func inodeChange(info fs.FileInfo) (id fileID, changed time.Time, ok bool) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return 0, time.Time{}, false
+		return fileID{}, time.Time{}, false
 	}
-	return st.Ino, time.Unix(st.Ctimespec.Unix()), true
+	return fileID{uint64(st.Dev), st.Ino}, time.Unix(st.Ctimespec.Unix()), true
 }

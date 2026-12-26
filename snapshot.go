@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -87,6 +88,7 @@ func (s *Snapshot) validate() error {
 		return fmt.Errorf("snapshot: the manifest hashes to %s, not its stated root %s", got, s.RootHash)
 	}
 	seen := make(map[string]bool, len(s.Entries))
+	sizes := make(map[string]int64)
 	for i, e := range s.Entries {
 		if err := checkSnapshotPath(e.Path); err != nil {
 			return err
@@ -94,11 +96,18 @@ func (s *Snapshot) validate() error {
 		if e.Type != EntryFile && e.Type != EntrySymlink {
 			return fmt.Errorf("snapshot: %q has unknown type %q", e.Path, e.Type)
 		}
-		if !validDigest(e.SHA256) || e.Size < 0 {
+		if !validDigest(e.SHA256) || e.SHA256 != strings.ToLower(e.SHA256) || e.Size < 0 {
 			return fmt.Errorf("snapshot: %q has a malformed hash or size", e.Path)
 		}
-		if e.Type == EntrySymlink && (e.Target == "" || strings.ContainsRune(e.Target, 0) || hashString(e.Target) != e.SHA256) {
-			return fmt.Errorf("snapshot: symlink %q does not match its hash", e.Path)
+		if e.Type == EntrySymlink {
+			if e.Exec || e.Size != int64(len(e.Target)) || e.Target == "" || !utf8.ValidString(e.Target) || strings.ContainsRune(e.Target, 0) || hashString(e.Target) != e.SHA256 {
+				return fmt.Errorf("snapshot: symlink %q has inconsistent metadata", e.Path)
+			}
+		} else {
+			if size, ok := sizes[e.SHA256]; e.Target != "" || (ok && size != e.Size) {
+				return fmt.Errorf("snapshot: file %q has inconsistent metadata", e.Path)
+			}
+			sizes[e.SHA256] = e.Size
 		}
 		if i > 0 && s.Entries[i-1].Path >= e.Path {
 			return fmt.Errorf("snapshot: %q is out of order", e.Path)
@@ -136,10 +145,14 @@ func cvOrGitDir(name string) bool {
 // They match whatever their case: "KEY.PEM" is one too. Only a runner's
 // grant can release one (🎯T72.3); the project cannot.
 var credentialNames = []string{
-	".env*", "*.pem", "*.key", "*.p12", "*.keystore", ".netrc", ".npmrc", "id_*", "credentials*.json",
-	// Of the same kind as the design's list.
-	"*.p8", "*.pfx", "*.jks", "_netrc", ".pypirc", ".git-credentials", ".ssh", ".aws", ".gnupg",
+	".env*", "*.env", "*.pem", "*.key", "*.p12", "*.keystore", ".netrc", ".npmrc",
+	"id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials*.json",
+	"*.p8", "*.pfx", "*.jks", "_netrc", ".pypirc", ".git-credentials", ".ssh", ".aws", ".gnupg", ".azure",
+	"application_default_credentials.json", "service-account*.json", "client_secret*.json",
+	"*.keychain", "*.keychain-db", "*.token", "token.json",
 }
+
+var credentialPaths = []string{".config/gcloud", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".cargo/credentials*"}
 
 // withholding decides which paths stay behind. It remembers directories,
 // which many paths share.
@@ -168,6 +181,15 @@ func (dirs withholding) of(p string) *Withheld {
 			return &Withheld{p, "looks like a credential (" + pattern + ")"}
 		}
 	}
+	for tail := strings.ToLower(p); strings.Contains(tail, "/"); {
+		for _, pattern := range credentialPaths {
+			ok, _ := path.Match(pattern, tail)
+			if ok {
+				return &Withheld{p, "looks like a credential (" + pattern + ")"}
+			}
+		}
+		_, tail, _ = strings.Cut(tail, "/")
+	}
 	return nil
 }
 
@@ -179,13 +201,24 @@ type SnapshotArgs struct {
 
 // TakeSnapshot lists the working tree at args.Dir and hashes each file.
 // Under git that is the tracked files plus the untracked files git does not
-// ignore, submodules included, as they are on disk. With no git it is every
-// file.
+// ignore, submodules included, as they are on disk. A standalone tree
+// excludes nested repositories. Both modes apply the withholding rules.
 //
 // Each entry is exact: a file that changes while it is read is read again.
 // The files are not all read at one instant, so an edit made meanwhile to
 // two files can be half in the snapshot, as it can be in a local build.
 func TakeSnapshot(ctx context.Context, args *SnapshotArgs) (*Snapshot, error) {
+	return takeSnapshot(ctx, args, nil)
+}
+
+type snapshotTimings struct {
+	enumerate time.Duration
+	read      time.Duration
+	manifest  time.Duration
+}
+
+func takeSnapshot(ctx context.Context, args *SnapshotArgs, timing *snapshotTimings) (*Snapshot, error) {
+	start := time.Now()
 	dir, err := filepath.Abs(args.Dir)
 	if err != nil {
 		return nil, err
@@ -193,7 +226,13 @@ func TakeSnapshot(ctx context.Context, args *SnapshotArgs) (*Snapshot, error) {
 	if dir, err = filepath.EvalSymlinks(dir); err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
 	}
-	listing, err := listTree(ctx, dir)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	view := diskNames{root: root}
+	listing, err := listTree(ctx, &view)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot of %s: %w", dir, err)
 	}
@@ -213,25 +252,40 @@ func TakeSnapshot(ctx context.Context, args *SnapshotArgs) (*Snapshot, error) {
 		}
 		names = append(names, p)
 	}
+	if timing != nil {
+		timing.enumerate = time.Since(start)
+		start = time.Now()
+	}
 
 	cache := args.Cache
 	if cache == nil {
 		cache = &SnapshotCache{}
 	}
-	found, err := cache.read(ctx, dir, names)
+	found, err := cache.readRoot(ctx, &view, names)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot of %s: %w", dir, err)
+	}
+	if timing != nil {
+		timing.read = time.Since(start)
+		start = time.Now()
 	}
 	for _, p := range names {
 		switch f := found[p]; f.state {
 		case onDisk:
-			s.Entries = append(s.Entries, f.entry)
+			if f.privateKey {
+				s.Withheld = append(s.Withheld, Withheld{p, "contains a private-key header"})
+			} else {
+				s.Entries = append(s.Entries, f.entry)
+			}
 		case otherKind:
 			s.Withheld = append(s.Withheld, Withheld{p, "not a file, a directory or a symlink"})
 		}
 	}
 	slices.SortFunc(s.Withheld, func(a, b Withheld) int { return strings.Compare(a.Path, b.Path) })
 	s.RootHash = s.computeRoot()
+	if timing != nil {
+		timing.manifest = time.Since(start)
+	}
 	return s, nil
 }
 
@@ -242,14 +296,15 @@ type treeListing struct {
 	withheld []Withheld
 }
 
-func listTree(ctx context.Context, dir string) (*treeListing, error) {
+func listTree(ctx context.Context, view *diskNames) (*treeListing, error) {
 	l := &treeListing{}
+	dir := view.root.Name()
 	inGit, err := gitOwns(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
 	if inGit {
-		return l, l.addGit(ctx, dir, "")
+		return l, l.addGit(ctx, view, "")
 	}
 	return l, l.addAll(dir)
 }
@@ -264,6 +319,8 @@ func gitOwns(ctx context.Context, dir string) (bool, error) {
 				return true, nil
 			}
 			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, err
 		}
 		if d == filepath.Dir(d) {
 			return false, nil
@@ -286,38 +343,66 @@ func gitOwns(ctx context.Context, dir string) (bool, error) {
 	return false, err
 }
 
-func (l *treeListing) addGit(ctx context.Context, root, prefix string) error {
-	dir := filepath.Join(root, filepath.FromSlash(prefix))
-	out, err := gitOutput(ctx, dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+func (l *treeListing) addGit(ctx context.Context, view *diskNames, prefix string) error {
+	dir := filepath.Join(view.root.Name(), filepath.FromSlash(prefix))
+	out, err := gitOutput(ctx, dir, "ls-files", "-z", "-t", "--stage", "--cached", "--others", "--exclude-standard")
 	if err != nil {
 		return err
 	}
-	var dirs []string
-	for name := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
-		if name == "" {
+	withheld := withholding{}
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		if line == "" {
 			continue
 		}
+		tag, name, _ := strings.Cut(line, " ")
+		submodule := false
+		if tag != "?" {
+			var fields string
+			fields, name, _ = strings.Cut(name, "\t")
+			submodule = strings.HasPrefix(fields, "160000 ")
+		}
 		p := path.Join(prefix, name)
+		if err := checkSnapshotPath(p); err != nil {
+			// The withholding pass handles Git and cv state.
+			if withheld.of(p) != nil {
+				l.paths = append(l.paths, p)
+				continue
+			}
+			return err
+		}
+		actual, entry, err := view.lookup(p)
+		if err != nil {
+			return err
+		}
+		if entry != nil {
+			p = actual
+		}
+		if w := withheld.of(p); w != nil {
+			l.paths = append(l.paths, p)
+			continue
+		}
 		if strings.HasSuffix(name, "/") {
 			// git lists an untracked repository as one name and does not
 			// look inside, so neither do we.
 			l.withheld = append(l.withheld, Withheld{p, "a separate git repository, not a submodule"})
 			continue
 		}
-		if info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(p))); err == nil && info.IsDir() {
-			dirs = append(dirs, p)
+		if entry != nil && entry.IsDir() {
+			if submodule {
+				if _, err := view.root.Lstat(path.Join(p, ".git")); err == nil {
+					if err := l.addGit(ctx, view, p); err != nil {
+						return err
+					}
+					continue
+				} else if !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+			}
+		} else if entry != nil {
+			l.paths = append(l.paths, p)
 			continue
 		}
-		l.paths = append(l.paths, p)
-	}
-	for _, p := range dirs {
-		// A tracked path that is a directory is a submodule, or a file
-		// that a directory has replaced, whose files git listed above.
-		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(p), ".git")); err == nil {
-			if err := l.addGit(ctx, root, p); err != nil {
-				return err
-			}
-		} else if !slices.ContainsFunc(l.paths, func(q string) bool { return strings.HasPrefix(q, p+"/") }) {
+		if submodule {
 			l.withheld = append(l.withheld, Withheld{p, "submodule not checked out"})
 		}
 	}
@@ -348,6 +433,12 @@ func (l *treeListing) addAll(dir string) error {
 		if w := withheld.of(rel); w != nil {
 			l.withheld = append(l.withheld, *w)
 			return filepath.SkipDir
+		}
+		if _, err := os.Lstat(filepath.Join(full, ".git")); err == nil {
+			l.withheld = append(l.withheld, Withheld{rel, "a separate git repository, not a submodule"})
+			return filepath.SkipDir
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 		return nil
 	})
@@ -386,23 +477,37 @@ func gitEnv() []string {
 // that restores both (cp -p, tar, touch -r). Locally that costs a rebuild
 // not done; here it would send the wrong bytes and vouch for them.
 type SnapshotCache struct {
-	mu    sync.Mutex
-	dir   string
-	files map[string]hashedFile
+	mu        sync.Mutex
+	dir       string
+	files     map[string]hashedFile
+	workspace bool // the workspace may cache digests without classifying credentials
+	savedPath string
+	savedInfo fs.FileInfo
+}
+
+type fileID struct {
+	Device uint64 `json:"dev"`
+	Inode  uint64 `json:"ino"`
 }
 
 // hashedFile is a file's stat when its content had this hash.
 type hashedFile struct {
-	Inode   uint64    `json:"i"`
+	ID      fileID    `json:"id"`
 	Changed time.Time `json:"c"`
 	MTime   time.Time `json:"m"`
 	Size    int64     `json:"s"`
 	SHA256  string    `json:"h"`
+	Class   string    `json:"class"`
 }
 
 func (f hashedFile) sameStat(g hashedFile) bool {
-	return f.Inode == g.Inode && f.Size == g.Size && f.Changed.Equal(g.Changed) && f.MTime.Equal(g.MTime)
+	return f.ID == g.ID && f.Size == g.Size && f.Changed.Equal(g.Changed) && f.MTime.Equal(g.MTime)
 }
+
+const (
+	classOrdinary   = "ordinary-v1"
+	classPrivateKey = "private-key-v1"
+)
 
 type snapshotCacheFile struct {
 	Dir   string                `json:"dir"`
@@ -413,18 +518,35 @@ type snapshotCacheFile struct {
 // empty: the next snapshot reads every file.
 func LoadSnapshotCache(file string) *SnapshotCache {
 	var saved snapshotCacheFile
-	data, err := os.ReadFile(file)
+	f, err := os.Open(file)
+	if err != nil {
+		return &SnapshotCache{}
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return &SnapshotCache{}
+	}
+	data, err := io.ReadAll(f)
 	if err != nil || json.Unmarshal(data, &saved) != nil {
 		return &SnapshotCache{}
 	}
-	return &SnapshotCache{dir: saved.Dir, files: saved.Files}
+	return &SnapshotCache{dir: saved.Dir, files: saved.Files, savedPath: file, savedInfo: info}
 }
 
 // Save writes the cache to file.
 func (c *SnapshotCache) Save(file string) error {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.savedInfo != nil && c.savedPath == file {
+		if info, err := os.Stat(file); err == nil {
+			before, ok := statOf(c.savedInfo)
+			if after, _ := statOf(info); ok && before.sameStat(after) {
+				return nil
+			}
+		}
+	}
 	data, err := json.Marshal(snapshotCacheFile{c.dir, c.files})
-	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -458,9 +580,10 @@ const (
 )
 
 type diskFile struct {
-	state diskState
-	entry SnapshotEntry
-	inode uint64
+	state      diskState
+	entry      SnapshotEntry
+	info       fs.FileInfo
+	privateKey bool
 }
 
 // eachParallel calls do for each item, a few at a time, and returns the
@@ -492,68 +615,138 @@ send:
 	return context.Cause(ctx)
 }
 
-// read describes each named file under dir, hashing those the cache does
-// not know, and leaves the cache holding exactly them.
-func (c *SnapshotCache) read(ctx context.Context, dir string, names []string) (map[string]diskFile, error) {
+// readRoot describes each exact name under the root, hashing those the
+// cache does not know, and leaves the cache holding exactly them.
+func (c *SnapshotCache) readRoot(ctx context.Context, view *diskNames, names []string) (map[string]diskFile, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	root := view.root
+	dir := root.Name()
 	if c.dir != dir {
 		c.dir, c.files = dir, nil
+		c.savedInfo = nil
 	}
 	known := make(map[string]hashedFile, len(names))
 	found := make(map[string]diskFile, len(names))
-	dirs := realDirs{root: dir}
-	var visible []string
+	byDirectory := map[string][]string{}
 	for _, p := range names {
 		// A file below a symlink is not in this tree, though its path
 		// opens: a tracked directory may have been replaced by a link.
-		if dirs.holds(path.Dir(p)) {
-			visible = append(visible, p)
+		actual, entry, err := view.lookup(p)
+		if err != nil {
+			return nil, err
+		}
+		if actual == p && !entry.IsDir() {
+			dir := path.Dir(p)
+			byDirectory[dir] = append(byDirectory[dir], p)
 		}
 	}
 
-	err := eachParallel(ctx, visible, func(p string) error {
-		f, h, err := c.readFile(filepath.Join(dir, filepath.FromSlash(p)), p)
+	var mu sync.Mutex
+	err := eachParallel(ctx, slices.Sorted(maps.Keys(byDirectory)), func(dir string) error {
+		// Pin the directory once. Lstat on a deep path inside an os.Root
+		// otherwise opens every ancestor again for each file.
+		files, err := root.OpenRoot(dir)
 		if err != nil {
 			return err
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		found[p] = f
-		if h.SHA256 != "" {
-			known[p] = h
+		defer files.Close()
+		for _, p := range byDirectory[dir] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			f, h, err := c.readFile(files, p)
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			found[p] = f
+			if h.SHA256 != "" {
+				known[p] = h
+			}
+			mu.Unlock()
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	if c.savedInfo != nil && !maps.Equal(c.files, known) {
+		c.savedInfo = nil
+	}
 	c.files = known
 	return found, nil
 }
 
-// realDirs answers whether a path below root is reached through real
-// directories only.
-type realDirs struct {
-	root string
-	seen map[string]bool
+// diskNames resolves a spelling as the volume sees it, with no traversal
+// through symlinks. ReadDir supplies exact spellings and entry types in bulk.
+type diskNames struct {
+	root *os.Root
+	dirs map[string]map[string]fs.DirEntry
 }
 
-func (r *realDirs) holds(p string) bool {
+func (r *diskNames) children(dir string) (map[string]fs.DirEntry, error) {
+	if entries, ok := r.dirs[dir]; ok {
+		return entries, nil
+	}
+	list, err := fs.ReadDir(r.root.FS(), dir)
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]fs.DirEntry, len(list))
+	for _, entry := range list {
+		entries[entry.Name()] = entry
+	}
+	if r.dirs == nil {
+		r.dirs = map[string]map[string]fs.DirEntry{}
+	}
+	r.dirs[dir] = entries
+	return entries, nil
+}
+
+func (r *diskNames) lookup(p string) (string, fs.DirEntry, error) {
 	if p == "." {
-		return true
+		return ".", nil, nil
 	}
-	if ok, seen := r.seen[p]; seen {
-		return ok
+	parent := path.Dir(p)
+	dir, ancestor, err := r.lookup(parent)
+	if err != nil || (parent != "." && (ancestor == nil || !ancestor.IsDir())) {
+		return "", nil, err
 	}
-	ok := r.holds(path.Dir(p))
-	if ok {
-		info, err := os.Lstat(filepath.Join(r.root, filepath.FromSlash(p)))
-		ok = err == nil && info.IsDir()
+	entries, err := r.children(dir)
+	if err != nil {
+		return "", nil, err
 	}
-	if r.seen == nil {
-		r.seen = map[string]bool{}
+	name := path.Base(p)
+	if entry := entries[name]; entry != nil {
+		return path.Join(dir, name), entry, nil
 	}
-	r.seen[p] = ok
-	return ok
+	info, err := r.root.Lstat(path.Join(dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	var match fs.DirEntry
+	for _, entry := range entries {
+		// Only aliases need a stat per candidate. On case-sensitive
+		// volumes, the lookup above normally ends with ENOENT.
+		other, err := r.root.Lstat(path.Join(dir, entry.Name()))
+		if err != nil {
+			return "", nil, err
+		}
+		if os.SameFile(info, other) {
+			if match != nil {
+				return "", nil, fmt.Errorf("%q has ambiguous on-disk spelling", p)
+			}
+			match = entry
+		}
+	}
+	if match == nil {
+		return "", nil, fmt.Errorf("%q changed while its spelling was resolved", p)
+	}
+	return path.Join(dir, match.Name()), match, nil
 }
 
 // A file system stamps a write with a clock that ticks, so a second write
@@ -583,9 +776,10 @@ var (
 	snapshotHashedMu sync.Mutex
 )
 
-func (c *SnapshotCache) readFile(full, rel string) (diskFile, hashedFile, error) {
+func (c *SnapshotCache) readFile(root *os.Root, rel string) (diskFile, hashedFile, error) {
+	name := path.Base(rel)
 	for range 10 {
-		info, err := os.Lstat(full)
+		info, err := root.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return diskFile{}, hashedFile{}, nil
 		}
@@ -596,48 +790,64 @@ func (c *SnapshotCache) readFile(full, rel string) (diskFile, hashedFile, error)
 		case info.IsDir():
 			return diskFile{}, hashedFile{}, nil
 		case info.Mode()&fs.ModeSymlink != 0:
-			target, err := os.Readlink(full)
-			if err != nil {
+			target, err := root.Readlink(name)
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EINVAL) {
 				continue // replaced since the stat
 			}
-			ino, _, _ := inodeChange(info)
-			return diskFile{onDisk, linkEntry(rel, target), ino}, hashedFile{}, nil
+			if err != nil {
+				return diskFile{}, hashedFile{}, err
+			}
+			if !utf8.ValidString(target) {
+				return diskFile{}, hashedFile{}, fmt.Errorf("symlink %q target is not UTF-8", rel)
+			}
+			return diskFile{state: onDisk, entry: linkEntry(rel, target), info: info}, hashedFile{}, nil
 		case !info.Mode().IsRegular():
 			return diskFile{state: otherKind}, hashedFile{}, nil
 		}
 
 		stat, keep := statOf(info)
 		if keep {
-			if old, ok := c.files[rel]; ok && old.sameStat(stat) {
-				return diskFile{onDisk, fileEntry(rel, info, old.SHA256), stat.Inode}, old, nil
+			if old, ok := c.files[rel]; ok && old.sameStat(stat) && validDigest(old.SHA256) && (c.workspace || old.Class == classOrdinary || old.Class == classPrivateKey) {
+				return diskFile{onDisk, fileEntry(rel, info, old.SHA256), info, old.Class == classPrivateKey}, old, nil
 			}
 			var wait time.Duration
 			wait, keep = settled(stat.Changed)
 			time.Sleep(wait)
 		}
-		sum, n, after, err := hashOpenFile(full)
+		sum, n, privateKey, after, err := hashOpenFile(root, name)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
 			continue
 		}
 		if err != nil {
 			return diskFile{}, hashedFile{}, err
 		}
-		if now, _ := statOf(after); !now.sameStat(stat) || n != stat.Size || after.Mode() != info.Mode() {
+		current, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		f := diskFile{onDisk, fileEntry(rel, info, sum), stat.Inode}
+		if err != nil {
+			return diskFile{}, hashedFile{}, err
+		}
+		if now, _ := statOf(current); !os.SameFile(info, after) || !os.SameFile(after, current) || !now.sameStat(stat) || n != stat.Size || current.Mode() != info.Mode() {
+			continue
+		}
+		f := diskFile{onDisk, fileEntry(rel, info, sum), info, privateKey}
 		if !keep {
 			return f, hashedFile{}, nil
 		}
 		stat.SHA256 = sum
+		stat.Class = classOrdinary
+		if privateKey {
+			stat.Class = classPrivateKey
+		}
 		return f, stat, nil
 	}
 	return diskFile{}, hashedFile{}, fmt.Errorf("%q kept changing while it was read; ignore it in git, or try again when it is still", rel)
 }
 
 func statOf(info fs.FileInfo) (hashedFile, bool) {
-	ino, changed, ok := inodeChange(info)
-	return hashedFile{Inode: ino, Changed: changed, MTime: info.ModTime(), Size: info.Size()}, ok
+	id, changed, ok := inodeChange(info)
+	return hashedFile{ID: id, Changed: changed, MTime: info.ModTime(), Size: info.Size()}, ok
 }
 
 func fileEntry(rel string, info fs.FileInfo, sum string) SnapshotEntry {
@@ -648,27 +858,72 @@ func linkEntry(rel, target string) SnapshotEntry {
 	return SnapshotEntry{Path: rel, Type: EntrySymlink, Size: int64(len(target)), SHA256: hashString(target), Target: target}
 }
 
-// openRegular opens a file without following a link or waiting on a pipe
-// that took its place.
-func openRegular(full string) (*os.File, error) {
-	return os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-}
-
-func hashOpenFile(full string) (sum string, n int64, after fs.FileInfo, err error) {
-	f, err := openRegular(full)
+func hashOpenFile(root *os.Root, rel string) (sum string, n int64, privateKey bool, after fs.FileInfo, err error) {
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", 0, nil, err
+		return "", 0, false, nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, false, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, false, nil, fmt.Errorf("%q is no longer a regular file", rel)
+	}
 	h := sha256.New()
-	if n, err = io.Copy(h, f); err != nil {
-		return "", 0, nil, err
+	scan := keyHeaderScan{}
+	if n, err = io.Copy(io.MultiWriter(h, &scan), f); err != nil {
+		return "", 0, false, nil, err
 	}
 	snapshotHashedMu.Lock()
 	if snapshotHashed != nil {
-		snapshotHashed(full)
+		snapshotHashed(filepath.Join(root.Name(), filepath.FromSlash(rel)))
 	}
 	snapshotHashedMu.Unlock()
 	after, err = f.Stat()
-	return hex.EncodeToString(h.Sum(nil)), n, after, err
+	return hex.EncodeToString(h.Sum(nil)), n, scan.found, after, err
+}
+
+// keyHeaderScan looks for textual private-key headers while hashing. It
+// carries only the last possible header prefix across writes.
+type keyHeaderScan struct {
+	tail  [128]byte
+	n     int
+	found bool
+}
+
+var keyHeaderStart = []byte("-----" + "BEGIN ")
+var keyHeaderEnd = []byte("PRIVATE KEY")
+
+func (s *keyHeaderScan) Write(p []byte) (int, error) {
+	if s.found {
+		return len(p), nil
+	}
+	// Check the overlap without copying the rest of the hash buffer.
+	var overlap [256]byte
+	n := copy(overlap[:], s.tail[:s.n])
+	n += copy(overlap[n:], p[:min(len(p), len(s.tail))])
+	s.found = hasKeyHeader(overlap[:n]) || hasKeyHeader(p)
+	if len(p) >= len(s.tail) {
+		s.n = copy(s.tail[:], p[len(p)-len(s.tail):])
+	} else {
+		s.n = copy(s.tail[:], overlap[max(0, n-len(s.tail)):n])
+	}
+	return len(p), nil
+}
+
+func hasKeyHeader(p []byte) bool {
+	for {
+		_, rest, ok := bytes.Cut(p, keyHeaderStart)
+		if !ok {
+			return false
+		}
+		label, _, closed := bytes.Cut(rest[:min(len(rest), 96)], []byte("-----"))
+		if closed && !bytes.ContainsAny(label, "\r\n") &&
+			(bytes.HasSuffix(label, keyHeaderEnd) || bytes.Equal(label, []byte("PGP PRIVATE KEY BLOCK"))) {
+			return true
+		}
+		p = rest
+	}
 }

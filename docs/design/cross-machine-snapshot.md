@@ -4,7 +4,7 @@
 code is `snapshot.go` (what is in the tree) and `workspace.go` (bring another
 directory to it). Everything ran on the Mac, against a second directory.
 
-Measured 2026-12-26 on the M4 Max with:
+The prototype was initially measured on the M4 Max on 2026-12-26 with:
 
     CV_SNAPSHOT_MEASURE=$HOME/a:$HOME/b go test -run TestMeasureSnapshot -v .
 
@@ -52,11 +52,11 @@ the owner's tree. A second workspace followed that copy.
 | Hashing reuses cv's `(path, mtime, size)` cache. | That cache lives in one process, and each job is a process, so every job would hash everything. It also misses an edit that restores size and mtime, and would vouch for the wrong bytes. The snapshot's own cache is kept in a file and adds the inode and the change time, which no program can set back. |
 | The Mac computes the difference from the manifest it last sent. | A leg can rewrite or delete a source file. The workspace compares the snapshot with its files, and asks for what differs. |
 | The runner asks for blobs by hash. | One request a file would be 44,205 for spyder. `Blobs.Fetch` takes the whole list, so one response can carry it. |
-| Blobs are read from the live tree during dispatch. | A file edited in between no longer matches. `Sync` fails with `ErrBlobMismatch`, naming the file and having changed nothing, and the caller takes a new snapshot. |
-| `id_*` is a credential name. | It withholds `id_pool.c` and `id_pool.h` of box2d in the yourworld2 trees, so they would not compile on a runner, and two test directories in jago. The rule is built as written. Narrowing it to the names ssh uses (`id_rsa*`, `id_ecdsa*`, `id_ed25519*`, `id_dsa*`) is the owner's decision. |
+| Blobs are read from the live tree during dispatch. | A requested blob with different bytes fails with `ErrBlobMismatch` and names the file. Fetching changes only private staging. Content already available by hash can satisfy the snapshot without reading the current source again. |
+| `id_*` is a credential name. | The filename rule uses `id_rsa*`, `id_dsa*`, `id_ecdsa*` and `id_ed25519*`. Checked box2d's `id_pool.c` and `id_pool.h` in yourworld2 and yourworld2-iap, and both jago fixtures `id_corners_reviewer` and `id_hidden_reviewer`. Their files are present in snapshots. The yourworld2-playlisting checkout has no box2d files to include. |
 | (nothing) | `*.pem`, `*.key`, `*.p12` and `*.pfx` withhold 735 files in spyder. A grant would have to release any that a build there reads. |
-| (nothing) | A git repository inside the tree that is not a submodule, and a submodule that is not checked out, are left out and reported. |
-| (nothing) | On a case-insensitive disk, renaming `Foo` to `foo` and removing `Foo` removes both. `Sync` writes such a file afresh. |
+| (nothing) | Nested repositories outside the submodule list and absent submodules are reported and withheld. This also applies when the outer tree is standalone. |
+| (nothing) | Snapshot paths use actual directory-entry spelling. Sync checks case and Unicode aliases on the destination filesystem and refuses names it cannot represent before installation. |
 | (nothing) | If git fails, the snapshot fails. Listing every file instead would send the ignored ones. |
 
 ## Limits
@@ -64,5 +64,12 @@ the owner's tree. A second workspace followed that copy.
 - The files are not read at one instant. Each entry is exact, but an edit to
   two files during the pass can be half in the snapshot.
 - A file that never stops changing fails the snapshot, by name.
-- A build output directory in the way of a new file fails the sync; it is
-  not deleted.
+- An unowned file, directory or symlink in the way of an install fails the
+  sync. The record tracks prior ownership and uses a hard-link identity
+  witness to recover each new file that made it through installation.
+- The workspace and its external record are bound to the original
+  directories. Existing prototype records without those identities
+  require a new workspace. The existing directory and record can be kept.
+- The filter withholds known credential names and recognized textual
+  private-key headers. Other files can contain secrets. A source fixture
+  that includes a literal header is withheld even if its key is synthetic.

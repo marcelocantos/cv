@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/marcelocantos/cv"
 )
 
 const fixture = `
@@ -74,8 +76,8 @@ func TestSameTreeInTwoPlacesAgrees(t *testing.T) {
 	if a.Absolute == 0 {
 		t.Error("a node named by the tree's own path went unreported")
 	}
-	if g := a.Goals["broken"]; !strings.Contains(g.Error, "nowhere.h") {
-		t.Errorf("an unresolvable goal says %q", g.Error)
+	if g := a.Goals["broken"]; !strings.Contains(strings.Join(g.Errors, "\n"), "nowhere.h") {
+		t.Errorf("an unresolvable goal says %q", g.Errors)
 	}
 	if _, ok := a.Goals["all:debug"]; !ok {
 		t.Error("goals were not resolved under the cvfile's config")
@@ -99,15 +101,57 @@ func TestEachKindOfDifferenceIsReported(t *testing.T) {
 		t.Errorf("a wildcard over one more file: %+v", d)
 	}
 
-	// $[shell] turns a missing tool into an empty string and no error.
+	// A working tool adds an edge and clears the evaluation failure.
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "list-inputs"), []byte("#!/bin/sh\necho a.h\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	d = Compare(resolved(t, tree(t, "a.h"), "mac"), mac)
-	if len(d) == 0 || !slices.Contains(d[0].OnlyA, `"build/app" -> "a.h"`) {
+	if !slices.ContainsFunc(d, func(d Difference) bool {
+		return d.Goal == "build/app" && slices.Contains(d.OnlyA, `"build/app" -> "a.h"`)
+	}) {
 		t.Errorf("a tool only one machine has: %+v", d)
+	}
+}
+
+func TestConfiguredGraphsEnumerateExpandedTargetsAndSetupEdges(t *testing.T) {
+	dir := t.TempDir()
+	config := "builddir = build\n!prepare:\nconfig dev:\n    requires prepare\nend\n$builddir/out:\n"
+	if err := os.WriteFile(filepath.Join(dir, "cvfile"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := resolved(t, dir, "mac")
+	if len(r.Refusals) != 0 {
+		t.Fatal(r.Refusals)
+	}
+	g, ok := r.Goals["build-dev/out:dev"]
+	if !ok || len(g.Errors) != 0 || !slices.Contains(g.Edges, cv.GraphEdge{From: "build-dev/out:dev", To: "prepare:dev", Kind: "config"}) {
+		t.Fatalf("configured goal or setup edge missing: %+v", r.Goals)
+	}
+}
+
+func TestGraphEvaluationDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "locked")
+	if err := os.Mkdir(lock, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(lock, 0o700) })
+	cvfile := "unused = $[shell? false]\nbad = [\n!build: $undefined $[unknown] $[wildcard $bad] $[wildcard locked/*] $[wildcard locked/**/*]\n"
+	if err := os.WriteFile(filepath.Join(dir, "cvfile"), []byte(cvfile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := resolved(t, dir, "mac")
+	for _, kind := range []string{"shell", "undefined variable", "unknown function", "wildcard"} {
+		if !slices.ContainsFunc(r.Diagnostics, func(d cv.EvaluationDiagnostic) bool { return d.Kind == kind && d.Optional == (kind == "shell") }) {
+			t.Errorf("missing %s diagnostic: %+v", kind, r.Diagnostics)
+		}
+	}
+	if _, err := os.ReadDir(lock); err != nil && !slices.ContainsFunc(r.Diagnostics, func(d cv.EvaluationDiagnostic) bool {
+		return d.Kind == "wildcard" && strings.Contains(d.Detail, "permission denied")
+	}) {
+		t.Errorf("missing permissions diagnostic: %+v", r.Diagnostics)
 	}
 }
 
@@ -120,5 +164,30 @@ func TestResolvingRunsNothing(t *testing.T) {
 	}
 	if len(left) != 2 {
 		t.Errorf("resolving left %v in the tree", left)
+	}
+}
+
+func TestCompareChecksOrderOnlyAndContinuesAfterMissingInput(t *testing.T) {
+	var roots [2]string
+	for i, prereqs := range []string{"absent a", "absent | a"} {
+		roots[i] = t.TempDir()
+		if err := os.WriteFile(filepath.Join(roots[i], "cvfile"), []byte("!build: "+prereqs+"\n!a:\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := Compare(resolved(t, roots[0], "mac"), resolved(t, roots[1], "mac"))
+	if len(d) != 1 || d[0].Goal != "build" || len(d[0].OnlyA) == 0 || len(d[0].OnlyB) == 0 {
+		t.Fatalf("order-only prerequisite hidden by missing input: %+v", d)
+	}
+}
+
+func TestCompareReportsMatchingIncompleteGoals(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cvfile"), []byte("!build: $[shell false]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := resolved(t, dir, "mac")
+	if !report(r, r) {
+		t.Fatal("failed evaluation counted as complete agreement")
 	}
 }

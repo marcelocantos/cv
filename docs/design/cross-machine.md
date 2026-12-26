@@ -34,13 +34,14 @@ slice measured, and where it corrected this document, is in
   across the cuts between them, and reports one result.
 - The runner receives the **working tree as it is on disk**, uncommitted
   edits included, addressed by content hash. It receives no git history, no
-  ignored files, no environment and no credentials.
+  ignored files by default and no submitting environment. The snapshot
+  filters known credential paths and recognized textual private-key headers.
 - Each machine keeps admitting work with its own ledger, pools and
   `[needs:]` check. The Mac only chooses where to send a leg.
 - A runner is trusted with the projects its **grant** names and nothing
   else. A compromised runner can read those trees and lie about its
-  results; it cannot reach secrets, other projects, source files on the
-  Mac, or cvd's other interfaces.
+  results. The grant bounds the project content it receives. Any credential
+  embedded in an eligible file can travel with that file.
 - First slice: one goal (a Go test target) run whole on one runner. It is
   built and tested on the Mac alone, against a second cv state directory and
   a Linux container, before any other machine is involved.
@@ -274,20 +275,19 @@ can add a node on Linux that the Mac never saw. The rule:
   the machine that discovered it.
 
 The same loop serves a `[scan:]` rule that discovers an in-graph dependency
-on the runner. 
-None of the 23 cvfiles on the Mac needs this loop today: given the same
-tree, macOS and Linux resolve every goal alike
-([cross-machine-resolution.md](cross-machine-resolution.md)). What does
-differ, the loop cannot see. A `$[shell ...]` whose command fails becomes an
-empty string and no error, so a runner without `python3`, or a snapshot
-without the repository the command asks, gives a smaller graph that then
-builds with inputs missing. So:
+on the runner. In the prototype, missing tools and repository metadata
+caused evaluation failures and dropped edges. The comparison now reports
+incomplete graphs separately from complete agreement
+([cross-machine-resolution.md](cross-machine-resolution.md)).
 
-- The runner reports the leg's graph (its nodes and edges) before it runs
-  anything. If the coordinator's graph has an edge that the runner's lacks,
-  the leg stops as a `placement` fault that names the edge.
-- cv must also say when a `$[shell ...]` command fails. It cannot be an
-  error outright: `$[shell command -v ccache]` fails by design.
+- The runner reports the leg's graph before it runs anything. The
+  coordinator compares the nodes, normal prerequisites, order-only
+  prerequisites and configuration requirements in both directions.
+  A missing or additional node or edge makes placement fail by name.
+- Compare required evaluation diagnostics as well. A failed
+  `$[shell ...]` still expands to an empty string. Use
+  `$[shell? command -v ccache]` for a probe whose failure is expected,
+  or `$[optional ...]` around an intentionally optional expansion.
 - `[needs:]` must be checked against the machine when a rule is about to
   run there, not when the cvfile is read. Today one rule with
   `[needs: mem=16G]` makes jago's whole cvfile unreadable on a machine with
@@ -332,10 +332,10 @@ A job that never places a leg takes no snapshot and costs nothing new.
 
 | Part | Rule |
 |---|---|
-| File set, git directory | `git ls-files -co --exclude-standard` from the project root, submodules walked the same way: tracked files, plus untracked files that are not ignored. |
-| File set, no git | Every file under the directory, less the cvfile's exclusions. |
+| File set, git directory | Tracked files and unignored files, spelled as they are on disk. Git's index identifies submodules, which are listed in the same way. |
+| File set, no git | Every eligible file under the directory. Nested repositories are withheld. |
 | Adjustments | `sync` statements in the cvfile add ignored paths the build needs (a vendored SDK) and drop paths it does not (raw assets). |
-| Withheld, always | `.git`, `.cv`, and names that look like credentials: `.env*`, `*.pem`, `*.key`, `*.p12`, `*.keystore`, `.netrc`, `.npmrc`, `id_*`, `credentials*.json` and the like. Only the runner's grant can release one; the project cannot. `id_*` also catches source files (box2d's `id_pool.c`), so the owner may want it narrowed to the names ssh uses. |
+| Withheld by the snapshot | `.git`, `.cv`, known credential names and paths, and files containing recognized textual private-key headers. OpenSSH filename patterns use `id_rsa*`, `id_dsa*`, `id_ecdsa*` and `id_ed25519*`. The broader policy includes cloud, registry and cluster configuration, keychains, tokens and environment files. |
 | Not carried, and reported | A git repository inside the tree that is not a submodule, a submodule that is not checked out, sockets and pipes. Empty directories are not carried, as in git. |
 | Entry | Path relative to the root with `/` separators, type (file, symlink), executable bit, size, SHA-256. Symlinks are recorded, not followed. |
 | Root | SHA-256 of the sorted manifest. The job records it; `cv -status ID` shows it. |
@@ -343,8 +343,8 @@ A job that never places a leg takes no snapshot and costs nothing new.
 | Git facts | The leg's recipes see `CV_SNAPSHOT`, `CV_GIT_COMMIT` and `CV_GIT_DIRTY`. There is no repository on the runner. |
 | Report | The job log says how many files were sent and lists what was withheld, so a remote failure for a missing file is explained where it is read. |
 
-Hashes are remembered between jobs in a file, keyed by inode, change time,
-mtime and size, so an unchanged tree costs a stat per file. cv's own
+Hashes and private-key classifications are remembered between jobs in a
+file, keyed by device, inode, change time, mtime and size. cv's own
 `(path, mtime, size)` cache would not do: it lives in one process, and it
 misses an edit that restores size and mtime.
 
@@ -399,10 +399,13 @@ worktree's first leg moves only what differs.
 - The slot's path is stable (`<root>/ws/<repo>/<n>`), so tools that key
   caches by absolute path stay warm.
 - Syncing a slot writes new and changed files, and removes files that the
-  previous snapshot had and this one does not. It leaves everything else
-  alone: build outputs, `.cv/`, `target/`, `node_modules/`. That residue is
-  the warm cache, and it is what an incremental build on the Mac has too.
+  previous snapshot had and this one does not. It refuses collisions with
+  unowned files and links before fetching. Build outputs are the slot's
+  warm cache.
 - Unchanged files keep their mtimes.
+- Installation replaces file inodes when content or executable bits change.
+  A journal distinguishes prepared files from installed files after an
+  interruption. Its record and the workspace have stable directory identities.
 - The slot chosen is the free one whose manifest is nearest the new
   snapshot. A new slot is seeded by copying from a sibling slot before
   anything is fetched.
@@ -524,7 +527,7 @@ Two keys must turn before a rule runs elsewhere: the project marks the rule
 | Ignored files, `.git`, withheld names | No, unless the grant releases a name. |
 | The submitting environment | No. A leg runs in the runner's own environment, plus cvfile variables (the cvfile is in the tree) and `name=value` arguments given to cv. Environment variable names in the grant's `env` list are the only others. |
 | Webhook tokens, T3 thread ids, the job's `-about` text | No. Notices are sent by the Mac. |
-| Credentials of any kind | No. A runner holds no token for GitHub, a registry, a store or the Mac. A rule that needs one stays local. |
+| Credentials in project files | The snapshot withholds known names and recognized textual private-key headers. Arbitrary JSON, other text, and binary data may contain credentials outside that filter. Only grant a runner project trees it is trusted to read. |
 
 ### What a compromised runner can do
 
@@ -732,10 +735,11 @@ the new cv (🎯T69 and 🎯T70 record what stale waiters cost).
 
 ## 13. The hard problems
 
-1. **The graph may differ between machines.** Section 5 handles it with
-   "needed" nodes and a re-run. Measured (🎯T72.2), the operating system
-   makes no difference to any of the 23 cvfiles; a missing repository or
-   tool does, silently, in the three yourworld2 trees.
+1. **The graph may differ between machines.** Compare complete typed
+   graphs and their evaluation diagnostics before placement. A missing
+   repository view or tool can remove a dependency, and a required probe
+   that fails on both machines can leave matching but incomplete graphs.
+   The needed-node loop serves only dependencies that are named.
 2. **"What is on disk" is more than the tree.** Toolchains, global caches,
    local services, devices, ignored inputs and git state do not travel.
    `[on:]` makes each project say which rules do not need them, and the

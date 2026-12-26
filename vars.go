@@ -17,6 +17,26 @@ type Vars struct {
 	lazy      map[string]string   // unevaluated lazy expressions
 	funcs     map[string]*FuncDef // user-defined functions
 	undefined func(name string)   // recipe expansion reports a name that was never set; nil stays quiet
+	diagnose  func(EvaluationDiagnostic)
+	source    string
+	line      int
+	optional  bool
+}
+
+// EvaluationDiagnostic records an evaluation failure even when expansion
+// returns an empty value for compatibility with existing cvfiles.
+type EvaluationDiagnostic struct {
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Kind     string `json:"kind"`
+	Detail   string `json:"detail"`
+	Optional bool   `json:"optional,omitempty"`
+}
+
+func (v *Vars) report(kind, detail string) {
+	if v.diagnose != nil {
+		v.diagnose(EvaluationDiagnostic{v.source, v.line, kind, detail, v.optional})
+	}
 }
 
 func NewVars() *Vars {
@@ -84,8 +104,11 @@ func (v *Vars) lookup(name string) (string, bool) {
 }
 
 func (v *Vars) noteUndefined(name string) {
-	if name != "" && v.undefined != nil {
-		v.undefined(name)
+	if name != "" {
+		v.report("undefined variable", name)
+		if v.undefined != nil {
+			v.undefined(name)
+		}
 	}
 }
 
@@ -140,6 +163,7 @@ func (v *Vars) Expand(s string) string {
 			// $[func args] — cv built-in functions
 			end := findMatchingBracket(s[i:])
 			if end < 0 {
+				v.report("unclosed function expansion", "expected ]")
 				b.WriteByte('$')
 				b.WriteByte('[')
 				i++
@@ -288,6 +312,7 @@ func (v *Vars) Clone() *Vars {
 		c.funcs[k] = val
 	}
 	c.undefined = v.undefined
+	c.diagnose, c.source, c.line, c.optional = v.diagnose, v.source, v.line, v.optional
 	return c
 }
 
@@ -298,6 +323,14 @@ func (v *Vars) evalFunc(inner string) string {
 		return v.funcWildcard(strings.TrimSpace(args))
 	case "shell":
 		return v.funcShell(strings.TrimSpace(args))
+	case "shell?", "optional":
+		previous := v.optional
+		v.optional = true
+		defer func() { v.optional = previous }()
+		if name == "shell?" {
+			return v.funcShell(strings.TrimSpace(args))
+		}
+		return v.Expand(strings.TrimSpace(args))
 	case "patsubst":
 		return v.funcPatsubst(strings.TrimSpace(args))
 	case "subst":
@@ -335,6 +368,7 @@ func (v *Vars) evalFunc(inner string) string {
 		if fn, ok := v.funcs[name]; ok {
 			return v.callUserFunc(fn, strings.TrimSpace(args))
 		}
+		v.report("unknown function", name)
 		return ""
 	}
 }
@@ -366,9 +400,14 @@ func (v *Vars) callUserFunc(fn *FuncDef, args string) string {
 
 func (v *Vars) funcWildcard(pattern string) string {
 	pattern = v.Expand(pattern)
-	matches, err := wildcardGlob(pattern)
-	if err != nil {
-		return ""
+	var matches []string
+	for _, word := range strings.Fields(pattern) {
+		out, err := v.glob(word)
+		if err != nil {
+			v.report("wildcard", err.Error())
+			return ""
+		}
+		matches = append(matches, out...)
 	}
 	return strings.Join(matches, " ")
 }
@@ -377,11 +416,21 @@ func (v *Vars) funcShell(cmd string) string {
 	cmd = v.Expand(cmd)
 	out, err := runShellCapture(cmd)
 	if err != nil {
+		// The exit status is sufficient for graph comparison. The command
+		// and its stdout/stderr may contain expanded secrets.
+		v.report("shell", err.Error())
 		return ""
 	}
 	// Replace newlines with spaces, trim
 	out = strings.ReplaceAll(strings.TrimSpace(out), "\n", " ")
 	return out
+}
+
+func (v *Vars) glob(pattern string) ([]string, error) {
+	if v.diagnose != nil {
+		return globStarReport(pattern, func(err error) { v.report("wildcard", err.Error()) })
+	}
+	return globStar(pattern)
 }
 
 func (v *Vars) funcPatsubst(args string) string {

@@ -20,21 +20,33 @@ bare_image=${BARE_IMAGE:-alpine:3}
 cd "$(dirname "$0")/../.."
 export GOWORK=off PYTHONDONTWRITEBYTECODE=1
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/graphdiff.XXXXXX")
+tmp=$(mktemp -d "${GRAPHDIFF_SCRATCH_ROOT:-${TMPDIR:-/tmp}}/graphdiff.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+readonly_profile='(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))'
 
 go build -o "$tmp/graphdiff" ./scripts/graphdiff
 docker run --rm -v "$PWD:/src:ro" -v "$(go env GOMODCACHE):/go/pkg/mod:ro" -v "$tmp:/out" -w /src \
     -e GOWORK=off "$linux_image" go build -buildvcs=false -tags "sqlite_omit_load_extension osusergo netgo" \
     -ldflags "-linkmode external -extldflags -static" -o /out/graphdiff-linux ./scripts/graphdiff
 
+status=0
+collect() {
+    local rc=0
+    "$@" || rc=$?
+    if [ "$rc" -gt "$status" ]; then status=$rc; fi
+    return "$rc"
+}
 for tree in "$@"; do
     echo "=== $tree"
     copy=$(mktemp -d "$tmp/tree.XXXXXX")
-    resolve() { "$@" > "$copy/$place.json" || echo "$place: the cvfile was refused"; }
-    place=live resolve "$tmp/graphdiff" resolve "$tree"
-    "$tmp/graphdiff" snapshot "$tree" "$copy/work"
-    place=mac resolve "$tmp/graphdiff" resolve "$copy/work"
+    resolve() {
+        if ! collect "$@" > "$copy/$place.json"; then
+            echo "$place: graph resolution failed" >&2
+        fi
+    }
+    place=live resolve sandbox-exec -p "$readonly_profile" "$tmp/graphdiff" resolve "$tree"
+    if ! collect "$tmp/graphdiff" snapshot "$tree" "$copy/work"; then continue; fi
+    place=mac resolve sandbox-exec -p "$readonly_profile" "$tmp/graphdiff" resolve "$copy/work"
     for place in linux bare; do
         image=$linux_image
         [ "$place" = linux ] || image=$bare_image
@@ -45,7 +57,10 @@ for tree in "$@"; do
     for pair in "live mac" "mac linux" "linux bare"; do
         set -- $pair
         echo "-- $1 (a) and $2 (b)"
-        "$tmp/graphdiff" compare "$copy/$1.json" "$copy/$2.json" || true
+        if ! collect "$tmp/graphdiff" compare "$copy/$1.json" "$copy/$2.json"; then
+            echo "$1 and $2: comparison did not establish complete agreement" >&2
+        fi
     done
     rm -rf "$copy"
 done
+exit "$status"

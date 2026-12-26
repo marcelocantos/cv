@@ -37,6 +37,7 @@ type rawRuleEntry struct {
 }
 
 type resolvedRule struct {
+	input            bool     // an existing file with no rule
 	target           string   // first listed target (for $target)
 	targets          []string // all output targets (for multi-output rules)
 	prereqs          []string
@@ -158,6 +159,7 @@ func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []strin
 type configurations struct {
 	mu       sync.Mutex
 	bySuffix map[string]*Graph
+	inspect  bool // dependency inspection does not read build databases
 }
 
 func (g *Graph) configured(configs []string) (*Graph, error) {
@@ -171,9 +173,13 @@ func (g *Graph) configured(configs []string) (*Graph, error) {
 		}
 		return existing, nil
 	}
-	state, err := ReadState(suffix)
-	if err != nil {
-		return nil, err
+	var state *BuildState
+	if !family.inspect {
+		var err error
+		state, err = ReadState(suffix)
+		if err != nil {
+			return nil, err
+		}
 	}
 	view, err := BuildGraph(&File{Stmts: g.source}, g.baseVars.Clone(), state, configs)
 	if err != nil {
@@ -311,8 +317,11 @@ func (g *Graph) evaluate(stmts []Node) error {
 }
 
 func (g *Graph) evalNode(node Node) error {
+	oldLine := g.vars.line
+	defer func() { g.vars.line = oldLine }()
 	switch n := node.(type) {
 	case VarAssign:
+		g.vars.line = n.Line
 		name := g.vars.Expand(n.Name)
 		value := n.Value
 		if !n.Lazy {
@@ -337,9 +346,11 @@ func (g *Graph) evalNode(node Node) error {
 		return g.addRule(n)
 
 	case Conditional:
+		g.vars.line = n.Line
 		return g.evalConditional(n)
 
 	case Include:
+		g.vars.line = n.Line
 		return g.evalInclude(n)
 
 	case FuncDef:
@@ -349,6 +360,7 @@ func (g *Graph) evalNode(node Node) error {
 		g.configs[n.Name] = &n
 
 	case Loop:
+		g.vars.line = n.Line
 		return g.evalLoop(n)
 	}
 
@@ -368,6 +380,9 @@ func (g *Graph) evalLoop(loop Loop) error {
 }
 
 func (g *Graph) addRule(r Rule) error {
+	oldLine := g.vars.line
+	g.vars.line = r.Line
+	defer func() { g.vars.line = oldLine }()
 	// Store raw rule for re-expansion after config application
 	g.rawRules = append(g.rawRules, rawRuleEntry{rule: r, scopePrefix: g.scopePrefix})
 
@@ -590,7 +605,7 @@ func (g *Graph) evalPatternInclude(pattern, _ string) error {
 		globPattern = filepath.Join(g.scopePrefix, globPattern)
 	}
 
-	matches, err := globStar(globPattern)
+	matches, err := g.vars.glob(globPattern)
 	if err != nil {
 		return fmt.Errorf("include glob %q: %w", globPattern, err)
 	}
@@ -610,6 +625,9 @@ func (g *Graph) evalPatternInclude(pattern, _ string) error {
 }
 
 func (g *Graph) doInclude(path, alias string) error {
+	oldSource := g.vars.source
+	g.vars.source = path
+	defer func() { g.vars.source = oldSource }()
 	f, err := os.Open(path)
 	if err != nil {
 		// Try embedded stdlib
@@ -788,7 +806,7 @@ func (g *Graph) resolve(target string, stack map[string]bool) (*resolvedRule, er
 
 	// Check if the target exists as a file (leaf node)
 	if fileExists(target) {
-		return &resolvedRule{target: target, targets: []string{target}}, nil
+		return &resolvedRule{input: true, target: target, targets: []string{target}}, nil
 	}
 
 	return nil, fmt.Errorf("no rule to build %q", target)
