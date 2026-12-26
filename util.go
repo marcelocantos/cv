@@ -3,24 +3,7 @@
 
 package cv
 
-import (
-	"os/exec"
-	"strings"
-)
-
-func wildcardGlob(pattern string) ([]string, error) {
-	// Support space-separated patterns
-	patterns := strings.Fields(pattern)
-	var all []string
-	for _, p := range patterns {
-		matches, err := globStar(p)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, matches...)
-	}
-	return all, nil
-}
+import "os/exec"
 
 func runShellCapture(cmd string) (string, error) {
 	out, err := exec.Command("sh", "-c", cmd).Output()

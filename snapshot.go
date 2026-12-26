@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,11 +49,12 @@ type SnapshotEntry struct {
 	Target string `json:"target,omitempty"` // of a symlink, as written; never followed
 }
 
-// Withheld is something in the tree that the snapshot leaves out, other
-// than files git ignores.
+// Withheld is something in the tree that the snapshot leaves out. Files git
+// ignores are listed only when a declared input names one.
 type Withheld struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
+	Input  bool   `json:"input,omitempty"` // a declared input names it, or names into it
 }
 
 // Snapshot is a manifest of a working tree.
@@ -60,6 +62,12 @@ type Snapshot struct {
 	RootHash string          `json:"root"`    // SHA-256 over Entries
 	Entries  []SnapshotEntry `json:"entries"` // sorted by Path
 	Withheld []Withheld      `json:"withheld,omitempty"`
+}
+
+// WithheldInputs is what the declared inputs name and the snapshot leaves
+// out: what a build of it elsewhere will miss.
+func (s *Snapshot) WithheldInputs() []Withheld {
+	return slices.DeleteFunc(slices.Clone(s.Withheld), func(w Withheld) bool { return !w.Input })
 }
 
 // Size is the number of content bytes the snapshot names.
@@ -152,9 +160,12 @@ var credentialNames = []string{
 	"*.p8", "*.pfx", "*.jks", "_netrc", ".pypirc", ".git-credentials", ".ssh", ".aws", ".gnupg", ".azure",
 	"application_default_credentials.json", "service-account*.json", "client_secret*.json",
 	"*.keychain", "*.keychain-db", "*.token", "token.json",
+	".credentials.json", ".dev.vars", ".mcp.json", ".pgpass", ".vault-token", ".*_history", "*.tfstate", "*.tfstate.*",
 }
 
 var credentialPaths = []string{".config/gcloud", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".cargo/credentials*"}
+
+const neverSent = "never sent"
 
 // withholding decides which paths stay behind. It remembers directories,
 // which many paths share.
@@ -175,19 +186,19 @@ func (dirs withholding) of(p string) *Withheld {
 		}
 	}
 	if cvOrGitDir(name) {
-		return &Withheld{p, "never sent"}
+		return &Withheld{Path: p, Reason: neverSent}
 	}
 	name = strings.ToLower(name)
 	for _, pattern := range credentialNames {
 		if ok, _ := path.Match(pattern, name); ok {
-			return &Withheld{p, "looks like a credential (" + pattern + ")"}
+			return &Withheld{Path: p, Reason: "looks like a credential (" + pattern + ")"}
 		}
 	}
 	for tail := strings.ToLower(p); strings.Contains(tail, "/"); {
 		for _, pattern := range credentialPaths {
 			ok, _ := path.Match(pattern, tail)
 			if ok {
-				return &Withheld{p, "looks like a credential (" + pattern + ")"}
+				return &Withheld{Path: p, Reason: "looks like a credential (" + pattern + ")"}
 			}
 		}
 		_, tail, _ = strings.Cut(tail, "/")
@@ -199,12 +210,45 @@ func (dirs withholding) of(p string) *Withheld {
 type SnapshotArgs struct {
 	Dir   string         // the project root
 	Cache *SnapshotCache // hashes from the previous snapshot of Dir; nil hashes every file
+	// Inputs are the files the project declares it reads: paths or globs
+	// relative to Dir, "**" matching any depth. Graph.DeclaredInputs
+	// supplies them. A pattern of nothing but wildcards declares nothing.
+	Inputs []string
+	Log    io.Writer // where withheld declared inputs are reported; nil is stderr
+}
+
+// ErrNothingDeclared refuses a tree that no repository describes and that
+// declares no inputs. Its every file is never sent.
+var ErrNothingDeclared = errors.New("not a git repository, and no inputs are declared: cv does not send every file; declare what the build reads ([reads: <glob>] or prerequisites), or git init and git add the project")
+
+// UndeclaredFilesError reports files that are neither tracked nor declared.
+// They may be part of the work or may be anyone's notes, so no snapshot is
+// taken rather than one that silently leaves them out.
+type UndeclaredFilesError struct {
+	Paths []string
+}
+
+func (e *UndeclaredFilesError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d untracked file(s) are neither in git nor declared as inputs, so no snapshot was taken:", len(e.Paths))
+	const shown = 40
+	for _, p := range e.Paths[:min(len(e.Paths), shown)] {
+		fmt.Fprintf(&b, "\n  %q", p)
+	}
+	if n := len(e.Paths) - shown; n > 0 {
+		fmt.Fprintf(&b, "\n  and %d more (git status --porcelain --untracked-files=all)", n)
+	}
+	b.WriteString("\nTrack what the build needs (git add -N <file> is enough), declare it ([reads: <glob>] or a prerequisite), ignore the rest in git, or run the goal here without a runner.")
+	return b.String()
 }
 
 // TakeSnapshot lists the working tree at args.Dir and hashes each file.
-// Under git that is the tracked files plus the untracked files git does not
-// ignore, submodules included, as they are on disk. A standalone tree
-// excludes nested repositories. Both modes apply the withholding rules.
+// Under git that is the tracked files, intent-to-add included, and the
+// untracked files that a declared input matches, submodules included, as
+// they are on disk; any other untracked file that git does not ignore is an
+// UndeclaredFilesError. A tree with no repository is what its declared
+// inputs match, and ErrNothingDeclared without any. In both, the
+// withholding rules then apply.
 //
 // Each entry is exact: a file that changes while it is read is read again.
 // The files are not all read at one instant, so an edit made meanwhile to
@@ -234,9 +278,13 @@ func takeSnapshot(ctx context.Context, args *SnapshotArgs, timing *snapshotTimin
 	}
 	defer root.Close()
 	view := diskNames{root: root}
-	listing, err := listTree(ctx, &view)
+	inputs := parseInputs(args.Inputs)
+	listing, err := listTree(ctx, &view, inputs)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot of %s: %w", dir, err)
+	}
+	if snapshotHooks.listed != nil {
+		snapshotHooks.listed()
 	}
 	s := &Snapshot{Withheld: listing.withheld}
 	withheld, reported := withholding{}, map[string]bool{}
@@ -275,46 +323,127 @@ func takeSnapshot(ctx context.Context, args *SnapshotArgs, timing *snapshotTimin
 		switch f := found[p]; f.state {
 		case onDisk:
 			if f.privateKey {
-				s.Withheld = append(s.Withheld, Withheld{p, "contains a private-key header"})
+				s.Withheld = append(s.Withheld, Withheld{Path: p, Reason: "contains a private-key header"})
 			} else {
 				s.Entries = append(s.Entries, f.entry)
 			}
 		case otherKind:
-			s.Withheld = append(s.Withheld, Withheld{p, "not a file, a directory or a symlink"})
+			s.Withheld = append(s.Withheld, Withheld{Path: p, Reason: "not a file, a directory or a symlink"})
 		}
+	}
+	if err := s.markInputs(&view, inputs, listing); err != nil {
+		return nil, fmt.Errorf("snapshot of %s: %w", dir, err)
 	}
 	slices.SortFunc(s.Withheld, func(a, b Withheld) int { return strings.Compare(a.Path, b.Path) })
 	s.RootHash = s.computeRoot()
+	s.reportWithheld(args.Log)
 	if timing != nil {
 		timing.manifest = time.Since(start)
 	}
 	return s, nil
 }
 
+// snapshotHooks, set only by tests, change a tree at the moments a
+// concurrent process could.
+var snapshotHooks struct {
+	listed func()           // the names are known and no content is read
+	git    func(dir string) // git is about to run in dir
+	dir    func(rel string) // the walk is about to read directory rel
+}
+
 // --- which files ---
 
+// markInputs flags what is withheld and declared, and adds the declared
+// files that git ignores, which are otherwise not listed at all.
+func (s *Snapshot) markInputs(view *diskNames, inputs inputSet, listing *treeListing) error {
+	for i := range s.Withheld {
+		w := &s.Withheld[i]
+		_, entry, err := view.lookup(w.Path)
+		if err != nil {
+			return err
+		}
+		w.Input = inputs.match(w.Path) || (entry != nil && entry.IsDir() && inputs.below(w.Path))
+	}
+	if !listing.git {
+		return nil
+	}
+	listed := make(map[string]bool, len(listing.paths))
+	for _, p := range listing.paths {
+		listed[p] = true
+	}
+	for _, w := range s.Withheld {
+		listed[w.Path] = true
+	}
+	withheld := withholding{}
+	for _, p := range inputs.literals {
+		actual, entry, err := view.lookup(p)
+		if err != nil {
+			return err
+		}
+		// Anything under a path already reported is covered by it.
+		covered := false
+		for at := actual; entry != nil && at != "." && !covered; at = path.Dir(at) {
+			covered = listed[at]
+		}
+		if entry != nil && !entry.IsDir() && !covered && withheld.of(actual) == nil {
+			listed[actual] = true
+			s.Withheld = append(s.Withheld, Withheld{Path: actual, Reason: "ignored by git", Input: true})
+		}
+	}
+	return nil
+}
+
+func (s *Snapshot) reportWithheld(log io.Writer) {
+	if log == nil {
+		log = os.Stderr
+	}
+	others := 0
+	for _, w := range s.Withheld {
+		if w.Input {
+			fmt.Fprintf(log, "cv: snapshot leaves out %q, which the declared inputs name: %s\n", w.Path, w.Reason)
+		} else if w.Reason != neverSent {
+			others++
+		}
+	}
+	if others > 0 {
+		fmt.Fprintf(log, "cv: snapshot leaves out %d other path(s) as credentials or as not sendable\n", others)
+	}
+}
+
 type treeListing struct {
+	git      bool
 	paths    []string
 	withheld []Withheld
 }
 
-func listTree(ctx context.Context, view *diskNames) (*treeListing, error) {
-	l := &treeListing{}
-	dir := view.root.Name()
-	inGit, err := gitOwns(ctx, dir)
+func listTree(ctx context.Context, view *diskNames, inputs inputSet) (*treeListing, error) {
+	inGit, err := gitOwns(ctx, view.root)
 	if err != nil {
 		return nil, err
 	}
-	if inGit {
-		return l, l.addGit(ctx, view, "")
+	l := &treeListing{git: inGit}
+	if !inGit {
+		if len(inputs.patterns) == 0 {
+			return nil, ErrNothingDeclared
+		}
+		return l, l.addDeclared(view.root, inputs)
 	}
-	return l, l.addAll(dir)
+	var undeclared []string
+	if err := l.addGit(ctx, view, view.root, "", inputs, &undeclared); err != nil {
+		return nil, err
+	}
+	if len(undeclared) > 0 {
+		slices.Sort(undeclared)
+		return nil, &UndeclaredFilesError{Paths: undeclared}
+	}
+	return l, nil
 }
 
 // gitOwns reports whether a repository's rules decide which files of dir
 // count. Once a repository is found, git's failing is an error: the
 // alternative, every file, would include the ignored ones.
-func gitOwns(ctx context.Context, dir string) (bool, error) {
+func gitOwns(ctx context.Context, root *os.Root) (bool, error) {
+	dir := root.Name()
 	for d := dir; ; d = filepath.Dir(d) {
 		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
 			if d == dir {
@@ -330,14 +459,14 @@ func gitOwns(ctx context.Context, dir string) (bool, error) {
 	}
 	// dir is below another project's root. If that repository ignores dir
 	// and tracks nothing in it, dir is not that project's.
-	out, err := gitOutput(ctx, dir, "ls-files", "-z")
+	out, err := gitOutput(ctx, root, "ls-files", "-z")
 	if err != nil {
 		return false, err
 	}
 	if len(out) > 0 {
 		return true, nil
 	}
-	_, err = gitOutput(ctx, dir, "check-ignore", "-q", ".")
+	_, err = gitOutput(ctx, root, "check-ignore", "-q", ".")
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 {
 		return true, nil // not ignored
@@ -345,8 +474,9 @@ func gitOwns(ctx context.Context, dir string) (bool, error) {
 	return false, err
 }
 
-func (l *treeListing) addGit(ctx context.Context, view *diskNames, prefix string) error {
-	dir := filepath.Join(view.root.Name(), filepath.FromSlash(prefix))
+// addGit lists the repository whose working tree is the pinned handle dir,
+// which the snapshot calls prefix.
+func (l *treeListing) addGit(ctx context.Context, view *diskNames, dir *os.Root, prefix string, inputs inputSet, undeclared *[]string) error {
 	out, err := gitOutput(ctx, dir, "ls-files", "-z", "-t", "--stage", "--cached", "--others", "--exclude-standard")
 	if err != nil {
 		return err
@@ -386,13 +516,19 @@ func (l *treeListing) addGit(ctx context.Context, view *diskNames, prefix string
 		if strings.HasSuffix(name, "/") {
 			// git lists an untracked repository as one name and does not
 			// look inside, so neither do we.
-			l.withheld = append(l.withheld, Withheld{p, "a separate git repository, not a submodule"})
+			l.withheld = append(l.withheld, Withheld{Path: p, Reason: "a separate git repository, not a submodule"})
 			continue
 		}
 		if entry != nil && entry.IsDir() {
 			if submodule {
 				if _, err := view.root.Lstat(path.Join(p, ".git")); err == nil {
-					if err := l.addGit(ctx, view, p); err != nil {
+					sub, err := openDirPath(view.root, p)
+					if err != nil {
+						return fmt.Errorf("reading %q: %w", p, err)
+					}
+					err = l.addGit(ctx, view, sub, p, inputs, undeclared)
+					sub.Close()
+					if err != nil {
 						return err
 					}
 					continue
@@ -401,57 +537,84 @@ func (l *treeListing) addGit(ctx context.Context, view *diskNames, prefix string
 				}
 			}
 		} else if entry != nil {
-			l.paths = append(l.paths, p)
+			if tag == "?" && !inputs.match(p) {
+				*undeclared = append(*undeclared, p)
+			} else {
+				l.paths = append(l.paths, p)
+			}
 			continue
 		}
 		if submodule {
-			l.withheld = append(l.withheld, Withheld{p, "submodule not checked out"})
+			l.withheld = append(l.withheld, Withheld{Path: p, Reason: "submodule not checked out"})
 		}
 	}
 	return nil
 }
 
-func (l *treeListing) addAll(dir string) error {
+// addDeclared lists what the declared inputs match in a tree that no
+// repository describes, and looks nowhere they cannot match.
+func (l *treeListing) addDeclared(root *os.Root, inputs inputSet) error {
 	withheld := withholding{}
-	return filepath.WalkDir(dir, func(full string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if full == dir {
-			return nil
-		}
-		rel, err := filepath.Rel(dir, full)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if !d.IsDir() {
-			l.paths = append(l.paths, rel)
-			return nil
+	enter := func(rel string) bool {
+		if !inputs.below(rel) {
+			return false
 		}
 		if w := withheld.of(rel); w != nil {
 			l.withheld = append(l.withheld, *w)
-			return filepath.SkipDir
+			return false
 		}
-		if _, err := os.Lstat(filepath.Join(full, ".git")); err == nil {
-			l.withheld = append(l.withheld, Withheld{rel, "a separate git repository, not a submodule"})
-			return filepath.SkipDir
+		return true
+	}
+	return walkPinned(root, "", enter, func(rel string, sub *os.Root) (bool, error) {
+		if sub == nil {
+			if inputs.match(rel) {
+				l.paths = append(l.paths, rel)
+			}
+			return false, nil
+		}
+		if _, err := sub.Lstat(".git"); err == nil {
+			l.withheld = append(l.withheld, Withheld{Path: rel, Reason: "a separate git repository, not a submodule"})
+			return false, nil
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
+			return false, err
 		}
-		return nil
+		return true, nil
 	})
 }
 
-func gitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+// gitOutput runs git in the directory dir holds. git takes a path and would
+// follow a link put there since, so the shell that starts it first checks
+// that the directory it arrived in is the one held.
+func gitOutput(ctx context.Context, dir *os.Root, args ...string) ([]byte, error) {
+	info, err := dir.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	held, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("%s has no inode", dir.Name())
+	}
+	argv := args
+	// A submodule's configuration names its working tree by path.
+	if _, err := dir.Lstat(".git"); err == nil {
+		argv = append([]string{"--work-tree=."}, args...)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if snapshotHooks.git != nil {
+		snapshotHooks.git(dir.Name())
+	}
+	script := `[ "$(` + statInode + `)" = "$1" ] || exit 97; shift; exec git "$@"`
+	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", script, "cv-git", strconv.FormatUint(uint64(held.Ino), 10)}, argv...)...)
+	cmd.Dir = dir.Name()
 	cmd.Env = gitEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 97 {
+		return nil, fmt.Errorf("%s %w", dir.Name(), errNotPinned)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
@@ -646,11 +809,11 @@ func (c *SnapshotCache) readRoot(ctx context.Context, view *diskNames, names []s
 
 	var mu sync.Mutex
 	err := eachParallel(ctx, slices.Sorted(maps.Keys(byDirectory)), func(dir string) error {
-		// Pin the directory once. Lstat on a deep path inside an os.Root
-		// otherwise opens every ancestor again for each file.
-		files, err := root.OpenRoot(dir)
+		// Pin the directory once, and take each name from the handle:
+		// what was listed may be a link by now.
+		files, err := openDirPath(root, dir)
 		if err != nil {
-			return err
+			return fmt.Errorf("reading %q: %w", dir, err)
 		}
 		defer files.Close()
 		for _, p := range byDirectory[dir] {
@@ -680,8 +843,10 @@ func (c *SnapshotCache) readRoot(ctx context.Context, view *diskNames, names []s
 	return found, nil
 }
 
-// diskNames resolves a spelling as the volume sees it, with no traversal
-// through symlinks. ReadDir supplies exact spellings and entry types in bulk.
+// diskNames resolves a spelling as the volume sees it, listing each
+// directory from a pinned handle. ReadDir supplies exact spellings and entry
+// types in bulk. It is a cache: whoever reads or changes a file pins its
+// directory again.
 type diskNames struct {
 	root *os.Root
 	dirs map[string]map[string]fs.DirEntry
@@ -691,7 +856,12 @@ func (r *diskNames) children(dir string) (map[string]fs.DirEntry, error) {
 	if entries, ok := r.dirs[dir]; ok {
 		return entries, nil
 	}
-	list, err := fs.ReadDir(r.root.FS(), dir)
+	held, err := openDirPath(r.root, dir)
+	if err != nil {
+		return nil, fmt.Errorf("reading %q: %w", dir, err)
+	}
+	defer held.Close()
+	list, err := fs.ReadDir(held.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
@@ -817,7 +987,7 @@ func (c *SnapshotCache) readFile(root *os.Root, rel string) (diskFile, hashedFil
 			time.Sleep(wait)
 		}
 		sum, n, privateKey, after, err := hashOpenFile(root, name)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, errNotRegular) {
 			continue
 		}
 		if err != nil {
@@ -861,18 +1031,11 @@ func linkEntry(rel, target string) SnapshotEntry {
 }
 
 func hashOpenFile(root *os.Root, rel string) (sum string, n int64, privateKey bool, after fs.FileInfo, err error) {
-	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, _, err := openRegular(root, rel)
 	if err != nil {
 		return "", 0, false, nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", 0, false, nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return "", 0, false, nil, fmt.Errorf("%q is no longer a regular file", rel)
-	}
 	h := sha256.New()
 	scan := keyHeaderScan{}
 	if n, err = io.Copy(io.MultiWriter(h, &scan), f); err != nil {

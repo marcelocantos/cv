@@ -40,7 +40,7 @@ func TestGlobStarRecursive(t *testing.T) {
 		"a/b/**":      {"a/b/b.go", "a/b/c", "a/b/c/c.go", "a/b/notes.txt"},
 	}
 	for pat, want := range cases {
-		got, err := wildcardGlob(pat)
+		got, err := globStar(pat)
 		if err != nil {
 			t.Fatalf("%s: %v", pat, err)
 		}
@@ -48,7 +48,7 @@ func TestGlobStarRecursive(t *testing.T) {
 			want[i] = filepath.FromSlash(want[i])
 		}
 		if !reflect.DeepEqual(got, want) {
-			t.Errorf("wildcardGlob(%q) = %v, want %v", pat, got, want)
+			t.Errorf("globStar(%q) = %v, want %v", pat, got, want)
 		}
 	}
 }

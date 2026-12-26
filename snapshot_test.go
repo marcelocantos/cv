@@ -54,9 +54,31 @@ func git(t testing.TB, dir string, args ...string) {
 	}
 }
 
+// declareAll names every file under dir outright, as a project that reads
+// them all would. "cvfile" is there so that an empty tree declares something.
+func declareAll(t testing.TB, dir string) []string {
+	t.Helper()
+	inputs := []string{"cvfile"}
+	must(t, filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		inputs = append(inputs, escapeGlob(filepath.ToSlash(rel)))
+		return err
+	}))
+	return inputs
+}
+
 func take(t testing.TB, dir string) *Snapshot {
 	t.Helper()
-	s, err := TakeSnapshot(context.Background(), &SnapshotArgs{Dir: dir})
+	s, err := TakeSnapshot(context.Background(), &SnapshotArgs{Dir: dir, Inputs: declareAll(t, dir), Log: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,9 +209,10 @@ func TestSnapshotListsTrackedAndUnignoredFiles(t *testing.T) {
 	if got := paths(s); !slices.Equal(got, want) {
 		t.Fatalf("paths = %q\nwant    %q", got, want)
 	}
-	// A file that is left out is always named, never silently missing.
-	if got := withheld(s); !slices.Equal(got, []string{"clone"}) {
-		t.Errorf("withheld = %q, want the nested repository", got)
+	// A file that is left out is always named, never silently missing: the
+	// nested repository, and the ignored files the inputs name.
+	if got := withheld(s); !slices.Equal(got, []string{"clone", "out/ignored", "vendor/sub/x.o"}) {
+		t.Errorf("withheld = %q", got)
 	}
 	for _, e := range s.Entries {
 		sum := func(b string) string { h := sha256.Sum256([]byte(b)); return hex.EncodeToString(h[:]) }
@@ -680,7 +703,7 @@ func TestSnapshotCacheSkipsUnchangedFilesOnly(t *testing.T) {
 		snapshotHashed = func(string) { n++ }
 		defer func() { snapshotHashed = nil }()
 		cache := LoadSnapshotCache(file) // as a new process would
-		s, err := TakeSnapshot(context.Background(), &SnapshotArgs{Dir: dir, Cache: cache})
+		s, err := TakeSnapshot(context.Background(), &SnapshotArgs{Dir: dir, Cache: cache, Inputs: declareAll(t, dir)})
 		must(t, err)
 		must(t, cache.Save(file))
 		return s, n
@@ -870,6 +893,9 @@ func TestSnapshotUsesGitWorkingTreeSpelling(t *testing.T) {
 	git(t, dir, "config", "core.ignorecase", "true")
 	put(t, dir, "Dir/Foo", "tracked")
 	git(t, dir, "add", ".")
+	if _, err := os.Stat(filepath.Join(dir, "dir")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("filesystem distinguishes directory case")
+	}
 	must(t, os.Rename(filepath.Join(dir, "Dir", "Foo"), filepath.Join(dir, "Dir", "foo")))
 	must(t, os.Rename(filepath.Join(dir, "Dir"), filepath.Join(dir, "dir")))
 	if got := paths(take(t, dir)); !slices.Equal(got, []string{"dir/foo"}) {
@@ -936,7 +962,7 @@ func TestSnapshotWithholdsPrivateKeyContentAndNestedGit(t *testing.T) {
 	put(t, dir, "nested/ignored", "do not send")
 	git(t, filepath.Join(dir, "nested"), "init", "-q")
 	for range 2 { // the second pass answers from the cache
-		s, err := TakeSnapshot(t.Context(), &SnapshotArgs{Dir: dir, Cache: cache})
+		s, err := TakeSnapshot(t.Context(), &SnapshotArgs{Dir: dir, Cache: cache, Inputs: declareAll(t, dir)})
 		must(t, err)
 		if want := slices.Sorted(maps.Keys(plain)); !slices.Equal(paths(s), want) {
 			t.Errorf("sent %q, want %q", paths(s), want)
@@ -988,7 +1014,7 @@ func TestSnapshotReclassifiesLegacyDigest(t *testing.T) {
 	canonical, err := filepath.EvalSymlinks(dir)
 	must(t, err)
 	cache := &SnapshotCache{dir: canonical, files: map[string]hashedFile{"renamed": legacy}}
-	s, err := TakeSnapshot(t.Context(), &SnapshotArgs{Dir: dir, Cache: cache})
+	s, err := TakeSnapshot(t.Context(), &SnapshotArgs{Dir: dir, Cache: cache, Inputs: declareAll(t, dir)})
 	must(t, err)
 	if len(s.Entries) != 0 || !slices.Equal(withheld(s), []string{"renamed"}) {
 		t.Fatalf("trusted the legacy hash without classifying its content: %v", paths(s))

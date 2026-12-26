@@ -157,6 +157,7 @@ func BuildGraph(file *File, vars *Vars, state *BuildState, activeConfigs []strin
 
 // All views of a cvfile share one graph and state database per suffix.
 type configurations struct {
+	includes []string // the files the cvfile includes, for DeclaredInputs
 	mu       sync.Mutex
 	bySuffix map[string]*Graph
 	inspect  bool // dependency inspection does not read build databases
@@ -645,6 +646,7 @@ func (g *Graph) doInclude(path, alias string) error {
 		return fmt.Errorf("cannot open %s: %w", path, err)
 	}
 	defer f.Close()
+	g.family.includes = append(g.family.includes, path)
 
 	ast, err := Parse(f)
 	if err != nil {

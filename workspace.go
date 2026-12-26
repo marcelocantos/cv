@@ -4,6 +4,7 @@
 package cv
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -76,20 +77,19 @@ func OpenWorkspace(dir, statePath string) (*Workspace, error) {
 	}
 	defer records.Close()
 	name := filepath.Base(statePath)
-	record, err := records.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	record, info, err := openRegular(records, name)
+	if errors.Is(err, errNotRegular) {
+		return nil, fmt.Errorf("workspace record %s must be a regular file", statePath)
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err := requireWorkspaceFS(dir); err != nil {
 		return nil, err
 	}
 	ws := &Workspace{dir: dir, statePath: statePath}
 	if record != nil {
 		defer record.Close()
-		info, err := record.Stat()
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("workspace record %s must be a regular file", statePath)
-		}
 		if err := json.NewDecoder(record).Decode(&ws.state); err != nil {
 			return nil, fmt.Errorf("reading workspace record %s: %w", statePath, err)
 		}
@@ -255,15 +255,17 @@ var ErrBlobMismatch = errors.New("content does not match the snapshot")
 
 type treeBlobs struct {
 	dir    string
-	byHash map[string]string
+	byHash map[string]SnapshotEntry
 }
 
-// TreeBlobs reads the snapshot's content from the tree it was taken of.
+// TreeBlobs reads the snapshot's content from the tree it was taken of. What
+// it hands to put is a copy already checked to be the content asked for and
+// no private key, so a tree that changes meanwhile sends nothing else.
 func (s *Snapshot) TreeBlobs(dir string) Blobs {
-	b := treeBlobs{dir, make(map[string]string, len(s.Entries))}
+	b := treeBlobs{dir, make(map[string]SnapshotEntry, len(s.Entries))}
 	for _, e := range s.Entries {
 		if e.Type == EntryFile {
-			b.byHash[e.SHA256] = e.Path
+			b.byHash[e.SHA256] = e
 		}
 	}
 	return b
@@ -276,27 +278,71 @@ func (b treeBlobs) Fetch(ctx context.Context, sha256s []string, put func(string,
 	}
 	defer root.Close()
 	return eachParallel(ctx, sha256s, func(h string) error {
-		p, ok := b.byHash[h]
+		e, ok := b.byHash[h]
 		if !ok {
 			return fmt.Errorf("the snapshot has no content %s", h)
 		}
-		f, err := root.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
-			return fmt.Errorf("%w: %v", ErrBlobMismatch, err)
-		}
+		content, done, err := checkedContent(root, e)
 		if err != nil {
-			return err
+			return fmt.Errorf("%q: %w", e.Path, err)
 		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: %q is no longer a regular file", ErrBlobMismatch, p)
-		}
-		return put(h, f)
+		defer done()
+		return put(h, content)
 	})
+}
+
+// blobInMemory is the largest content checked in memory rather than in an
+// unlinked temporary file.
+const blobInMemory = 1 << 20
+
+// checkedContent copies the file e names out of the tree, and returns the
+// copy only if it is what e says and what may be sent.
+func checkedContent(root *os.Root, e SnapshotEntry) (io.Reader, func(), error) {
+	dir, err := openDirPath(root, path.Dir(e.Path))
+	var f *os.File
+	if err == nil {
+		defer dir.Close()
+		f, _, err = openRegular(dir, path.Base(e.Path))
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotPinned) || errors.Is(err, errNotRegular) {
+		return nil, nil, fmt.Errorf("%w: %v", ErrBlobMismatch, err)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	var memory bytes.Buffer
+	var spool *os.File
+	var to io.Writer = &memory
+	done := func() {}
+	if e.Size > blobInMemory {
+		if spool, err = os.CreateTemp("", "cv-blob-*"); err != nil {
+			return nil, nil, err
+		}
+		// Unlinked at once, so that nothing is left behind however cv ends.
+		if err := os.Remove(spool.Name()); err != nil {
+			spool.Close()
+			return nil, nil, err
+		}
+		to, done = spool, func() { spool.Close() }
+	}
+	scan := keyHeaderScan{}
+	err = copyContent(io.MultiWriter(to, &scan), f, e)
+	if err == nil && scan.private() {
+		err = fmt.Errorf("%w: it holds a private key", ErrBlobMismatch)
+	}
+	if err == nil && spool != nil {
+		_, err = spool.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	if spool != nil {
+		return spool, done, nil
+	}
+	return bytes.NewReader(memory.Bytes()), done, nil
 }
 
 // SyncArgs says what to bring a workspace to.
@@ -311,7 +357,7 @@ type SyncStats struct {
 	Written      int   // files and links put in place
 	FetchedFiles int   // distinct contents asked of Blobs
 	FetchedBytes int64 // their size
-	ModeChanged  int   // files whose executable bit alone changed
+	ModeChanged  int   // files whose permissions alone were wrong
 	Removed      int   // files of an earlier snapshot taken away
 }
 
@@ -384,7 +430,6 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 		return nil, err
 	}
 	if stage != nil {
-		defer stage.Close()
 		for p, marker := range ws.state.Pending {
 			f := have[p]
 			if f.info == nil {
@@ -399,6 +444,11 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 			}
 		}
 	}
+	defer func() {
+		if stage != nil {
+			stage.Close()
+		}
+	}()
 	remove, err := checkConflicts(view, want.Entries, owned, wanted)
 	if err != nil {
 		return nil, err
@@ -415,7 +465,7 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 	var writes []SnapshotEntry
 	for _, e := range want.Entries {
 		f := have[e.Path]
-		if f.state == onDisk && f.entry == e && !remove[e.Path] {
+		if f.state == onDisk && f.entry == e && rightMode(f.info, e) && !remove[e.Path] {
 			continue
 		}
 		if f.state == onDisk && f.entry.Type == EntryFile && f.entry.SHA256 == e.SHA256 && f.entry.Size != e.Size {
@@ -435,7 +485,17 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 		return stats, nil
 	}
 	if len(install) > 0 {
-		if err := ws.stage(ctx, root, args.Blobs, writes, local, stats); err != nil {
+		if stage == nil {
+			// Refuse collisions with recipe outputs at the staging boundary.
+			stage, err = makeDirPath(root, syncDir, 0o700)
+			if errors.Is(err, errNotPinned) {
+				return nil, workspaceConflict(syncDir, stateDir)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := ws.stage(ctx, root, stage, args.Blobs, writes, local, stats); err != nil {
 			return nil, err
 		}
 	}
@@ -455,14 +515,14 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 			return nil, fmt.Errorf("directory %s was replaced during staging", pinned.Name())
 		}
 	}
-	if err := prepareInstall(root, install); err != nil {
+	if err := prepareInstall(root, stage, install); err != nil {
 		return nil, err
 	}
 	pending := make(map[string]string)
 	for _, put := range install {
 		if !owned[put.entry.Path] {
 			marker := "owned-" + rand.Text()
-			if err := root.Link(put.tmp, path.Join(syncDir, marker)); err != nil {
+			if err := stage.Link(put.tmp, marker); err != nil {
 				return nil, err
 			}
 			pending[put.entry.Path] = marker
@@ -475,7 +535,7 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 		ws.state = previous
 		return nil, err
 	}
-	if err := ws.apply(ctx, root, install, remove, stats); err != nil {
+	if err := ws.apply(ctx, root, stage, install, remove, stats); err != nil {
 		return nil, err
 	}
 	journal := ws.state
@@ -492,8 +552,14 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 			return nil, err
 		}
 	}
-	if stage != nil || len(install) != 0 {
-		if err := root.RemoveAll(syncDir); err != nil {
+	if stage != nil {
+		state, err := openSubdir(root, stateDir)
+		if err != nil {
+			return nil, err
+		}
+		err = state.RemoveAll(path.Base(syncDir))
+		state.Close()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -511,16 +577,11 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 // Recovery checks marker identities only through real directories. Keeping
 // a link until the ownership record commits also precludes inode reuse.
 func openStage(root *os.Root) (*os.Root, error) {
-	for _, dir := range []string{stateDir, syncDir} {
-		info, err := root.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
+	stage, err := openDirPath(root, syncDir)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotPinned) {
+		return nil, nil
 	}
-	return root.OpenRoot(syncDir)
+	return stage, err
 }
 
 // checkAliases uses the destination filesystem to decide whether sibling
@@ -600,6 +661,10 @@ func isASCII(name string) bool {
 // checkConflicts accounts for what is on disk before any blobs are fetched.
 // Directory-to-file and spelling changes can remove a directory only if
 // every file below it is owned and due to be replaced or removed.
+//
+// One unowned entry is deleted: a file or link standing where a directory of
+// owned files was. It is what took that directory's place, and it has to go
+// for the directory to come back.
 func checkConflicts(view *diskNames, entries []SnapshotEntry, owned, wanted map[string]bool) (map[string]bool, error) {
 	ownedDirs := map[string]bool{}
 	remove := map[string]bool{}
@@ -635,22 +700,24 @@ func checkConflicts(view *diskNames, entries []SnapshotEntry, owned, wanted map[
 				}
 				continue
 			}
-			err = fs.WalkDir(view.root.FS(), actual, func(p string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				if d.IsDir() {
-					if p != actual && !ownedDirs[p] && !owned[p] {
-						return workspaceConflict(e.Path, p)
+			held, err := openDirPath(view.root, actual)
+			if err != nil {
+				return nil, err
+			}
+			err = walkPinned(held, actual, func(string) bool { return true }, func(p string, sub *os.Root) (bool, error) {
+				if sub != nil {
+					if !ownedDirs[p] && !owned[p] {
+						return false, workspaceConflict(e.Path, p)
 					}
-					return nil
+					return true, nil
 				}
 				if !owned[p] || wanted[p] {
-					return workspaceConflict(e.Path, p)
+					return false, workspaceConflict(e.Path, p)
 				}
 				remove[p] = true
-				return nil
+				return false, nil
 			})
+			held.Close()
 			if err != nil {
 				return nil, err
 			}
@@ -671,24 +738,11 @@ func workspaceConflict(wanted, existing string) error {
 	return fmt.Errorf("the snapshot needs %q, and unowned workspace entry %q is in the way; use a new workspace", wanted, existing)
 }
 
-// stage brings each content that write needs into syncDir, checked, from
-// the workspace itself where it can (a file renamed or copied) and from
-// blobs otherwise. Content left by a sync that stopped is used.
-func (ws *Workspace) stage(ctx context.Context, root *os.Root, blobs Blobs, write []SnapshotEntry, local map[string]string, stats *SyncStats) error {
-	// Refuse collisions with recipe outputs at the staging boundary.
-	for _, d := range []string{stateDir, syncDir} {
-		info, err := root.Lstat(d)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			if err := root.Mkdir(d, 0o700); err != nil {
-				return err
-			}
-		case err != nil:
-			return err
-		case !info.IsDir():
-			return workspaceConflict(syncDir, d)
-		}
-	}
+// stage brings each content that write needs into the pinned staging
+// directory, checked, from the workspace itself where it can (a file renamed
+// or copied) and from blobs otherwise. Content left by a sync that stopped is
+// used.
+func (ws *Workspace) stage(ctx context.Context, root, stage *os.Root, blobs Blobs, write []SnapshotEntry, local map[string]string, stats *SyncStats) error {
 	missing := map[string]SnapshotEntry{}
 	for _, e := range write {
 		if e.Type == EntryFile {
@@ -701,14 +755,13 @@ func (ws *Workspace) stage(ctx context.Context, root *os.Root, blobs Blobs, writ
 		}
 		// Resume by validating into a fresh private file. The old stage
 		// may have the wrong mode, a stale mtime or a hard-linked inode.
-		staged := stagedName(h)
-		info, err := root.Lstat(staged)
+		info, err := stage.Lstat(h)
 		switch {
 		case err == nil && info.Mode().IsRegular():
-			tmp := syncDir + "/resume-" + rand.Text()
-			err := copyInside(root, staged, tmp, e)
+			tmp := "resume-" + rand.Text()
+			err := copyInside(stage, h, stage, tmp, e)
 			if err == nil {
-				if err := root.Rename(tmp, staged); err != nil {
+				if err := stage.Rename(tmp, h); err != nil {
 					return err
 				}
 				delete(missing, h)
@@ -720,10 +773,15 @@ func (ws *Workspace) stage(ctx context.Context, root *os.Root, blobs Blobs, writ
 		case err != nil && !errors.Is(err, fs.ErrNotExist):
 			return err
 		case err == nil && info.IsDir():
-			return workspaceConflict(staged, staged)
+			return workspaceConflict(stagedName(h), stagedName(h))
 		}
 		if p, ok := local[h]; ok {
-			err := copyInside(root, p, staged, e)
+			from, err := openDirPath(root, path.Dir(p))
+			if err != nil {
+				return err
+			}
+			err = copyInside(from, path.Base(p), stage, h, e)
+			from.Close()
 			if err == nil {
 				delete(missing, h)
 			} else if !errors.Is(err, ErrBlobMismatch) {
@@ -749,7 +807,7 @@ func (ws *Workspace) stage(ctx context.Context, root *os.Root, blobs Blobs, writ
 		if !asked || again {
 			return fmt.Errorf("was sent content nobody asked for: %s", h)
 		}
-		if err := writeContent(root, stagedName(h), r, e); err != nil {
+		if err := writeContent(stage, h, r, e); err != nil {
 			return fmt.Errorf("fetching %q: %w", e.Path, err)
 		}
 		mu.Lock()
@@ -769,20 +827,18 @@ func (ws *Workspace) stage(ctx context.Context, root *os.Root, blobs Blobs, writ
 
 func stagedName(sha256 string) string { return syncDir + "/" + sha256 }
 
-func copyInside(root *os.Root, from, to string, e SnapshotEntry) error {
-	f, err := root.OpenFile(from, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+// copyInside copies one pinned directory's file to another's, if it is the
+// content e names.
+func copyInside(fromDir *os.Root, from string, toDir *os.Root, to string, e SnapshotEntry) error {
+	f, _, err := openRegular(fromDir, from)
+	if errors.Is(err, errNotRegular) {
+		return ErrBlobMismatch
+	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return ErrBlobMismatch
-	}
-	return writeContent(root, to, f, e)
+	return writeContent(toDir, to, f, e)
 }
 
 // writeContent writes r to the new file name, and keeps it only if it is the
@@ -840,7 +896,22 @@ type installation struct {
 	info     fs.FileInfo
 }
 
-func prepareInstall(root *os.Root, installs []installation) error {
+// modeBits are the mode bits a workspace file has to match, all of them: a
+// recipe that leaves a source unreadable or setuid has changed it.
+const modeBits = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
+func installedMode(e SnapshotEntry) fs.FileMode {
+	if e.Exec {
+		return 0o755
+	}
+	return 0o644
+}
+
+func rightMode(info fs.FileInfo, e SnapshotEntry) bool {
+	return e.Type != EntryFile || info.Mode()&modeBits == installedMode(e)
+}
+
+func prepareInstall(root, stage *os.Root, installs []installation) error {
 	uses := map[string]int{}
 	for _, put := range installs {
 		if put.entry.Type == EntryFile && put.modeOnly == nil {
@@ -850,36 +921,42 @@ func prepareInstall(root *os.Root, installs []installation) error {
 	for i := range installs {
 		put := &installs[i]
 		e := put.entry
-		tmp := syncDir + "/place-" + rand.Text()
+		tmp := "place-" + rand.Text()
 		switch {
 		case e.Type == EntrySymlink:
-			if err := root.Symlink(e.Target, tmp); err != nil {
+			if err := stage.Symlink(e.Target, tmp); err != nil {
 				return err
 			}
 		case put.modeOnly != nil:
-			if err := copyInside(root, e.Path, tmp, e); err != nil {
+			from, err := openDirPath(root, path.Dir(e.Path))
+			if err != nil {
+				return err
+			}
+			err = copyInside(from, path.Base(e.Path), stage, tmp, e)
+			from.Close()
+			if err != nil {
 				return err
 			}
 			modTime := put.modeOnly.ModTime()
-			if err := root.Chtimes(tmp, modTime, modTime); err != nil {
+			if err := stage.Chtimes(tmp, modTime, modTime); err != nil {
 				return err
 			}
 		default:
 			uses[e.SHA256]--
 			if uses[e.SHA256] == 0 {
-				tmp = stagedName(e.SHA256)
-			} else if err := copyInside(root, stagedName(e.SHA256), tmp, e); err != nil {
+				tmp = e.SHA256
+			} else if err := copyInside(stage, e.SHA256, stage, tmp, e); err != nil {
 				return err
 			}
 		}
 		if e.Type == EntryFile && e.Exec {
-			if err := root.Chmod(tmp, 0o755); err != nil {
+			if err := stage.Chmod(tmp, installedMode(e)); err != nil {
 				return err
 			}
 		}
 		var err error
 		put.tmp = tmp
-		put.info, err = root.Lstat(tmp)
+		put.info, err = stage.Lstat(tmp)
 		if err != nil {
 			return err
 		}
@@ -887,33 +964,51 @@ func prepareInstall(root *os.Root, installs []installation) error {
 	return nil
 }
 
-func (ws *Workspace) apply(ctx context.Context, root *os.Root, installs []installation, remove map[string]bool, stats *SyncStats) error {
+// apply changes the workspace. Every name it removes or writes is in a
+// directory pinned at that moment, so a directory that has become a link
+// stops the sync and nothing behind the link is touched.
+func (ws *Workspace) apply(ctx context.Context, root, stage *os.Root, installs []installation, remove map[string]bool, stats *SyncStats) error {
 	// A directory whose spelling changes follows its contents.
 	removals := slices.Sorted(maps.Keys(remove))
 	slices.Reverse(removals)
 	for _, p := range removals {
-		info, err := root.Lstat(p)
+		dir, err := openDirPath(root, path.Dir(p))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("removing %q: %w", p, err)
 		}
-		if info.IsDir() {
-			if err := removeEmptyDirs(root, p); err != nil {
-				return err
+		name := path.Base(p)
+		info, err := dir.Lstat(name)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			err = nil
+		case err != nil:
+		case info.IsDir():
+			err = removeEmptyDirs(dir, name)
+		default:
+			if err = dir.Remove(name); err == nil {
+				stats.Removed++
 			}
-		} else {
-			if err := root.Remove(p); err != nil {
-				return err
-			}
-			stats.Removed++
+		}
+		dir.Close()
+		if err != nil {
+			return err
 		}
 		delete(ws.cache.files, p)
 	}
 	for _, p := range removals {
 		for d := path.Dir(p); d != "."; d = path.Dir(d) {
-			err := root.Remove(d)
+			dir, err := openDirPath(root, path.Dir(d))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("removing %q: %w", d, err)
+			}
+			err = dir.Remove(path.Base(d))
+			dir.Close()
 			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
 				break
 			}
@@ -922,29 +1017,13 @@ func (ws *Workspace) apply(ctx context.Context, root *os.Root, installs []instal
 			}
 		}
 	}
-	ready := map[string]bool{}
 	for _, put := range installs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		e := put.entry
-		dir := path.Dir(e.Path)
-		if !ready[dir] {
-			if err := root.MkdirAll(dir, 0o755); err != nil {
-				return err
-			}
-			ready[dir] = true
-		}
-		info, err := root.Lstat(e.Path)
-		if err == nil && info.IsDir() {
-			if err := removeEmptyDirs(root, e.Path); err != nil {
-				return err
-			}
-		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if err := root.Rename(put.tmp, e.Path); err != nil {
-			return err
+		if err := installOne(root, stage, put.tmp, e.Path); err != nil {
+			return fmt.Errorf("installing %q: %w", e.Path, err)
 		}
 		if put.modeOnly == nil {
 			stats.Written++
@@ -956,21 +1035,44 @@ func (ws *Workspace) apply(ctx context.Context, root *os.Root, installs []instal
 	return nil
 }
 
+func installOne(root, stage *os.Root, tmp, p string) error {
+	dir, err := makeDirPath(root, path.Dir(p), 0o755)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	name := path.Base(p)
+	info, err := dir.Lstat(name)
+	if err == nil && info.IsDir() {
+		if err := removeEmptyDirs(dir, name); err != nil {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return renameBetween(stage, tmp, dir, name)
+}
+
 // removeEmptyDirs removes a directory that holds only directories. Any
 // files that were there had to be in the checked removal set.
-func removeEmptyDirs(root *os.Root, dir string) error {
-	entries, err := fs.ReadDir(root.FS(), dir)
+func removeEmptyDirs(parent *os.Root, name string) error {
+	dir, err := openSubdir(parent, name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return err
 	}
 	for _, d := range entries {
 		if d.IsDir() {
-			if err := removeEmptyDirs(root, path.Join(dir, d.Name())); err != nil {
+			if err := removeEmptyDirs(dir, d.Name()); err != nil {
 				return err
 			}
 		}
 	}
-	return root.Remove(dir)
+	return parent.Remove(name)
 }
 
 // verifyInstall ties the checked bytes to the final directory entry and
@@ -988,7 +1090,16 @@ func (ws *Workspace) verifyInstall(root *os.Root, installs []installation) error
 		if err != nil {
 			return err
 		}
-		info, err := root.Lstat(e.Path)
+		dir, err := openDirPath(root, path.Dir(e.Path))
+		if err != nil {
+			return fmt.Errorf("checking %q: %w", e.Path, err)
+		}
+		info, err := dir.Lstat(path.Base(e.Path))
+		var target string
+		if err == nil && e.Type == EntrySymlink {
+			target, err = dir.Readlink(path.Base(e.Path))
+		}
+		dir.Close()
 		if err != nil {
 			return err
 		}
@@ -997,16 +1108,12 @@ func (ws *Workspace) verifyInstall(root *os.Root, installs []installation) error
 		}
 		delete(ws.cache.files, e.Path)
 		if e.Type == EntrySymlink {
-			target, err := root.Readlink(e.Path)
-			if err != nil {
-				return err
-			}
 			if linkEntry(e.Path, target) != e {
 				return fmt.Errorf("installed link %q does not match the snapshot", e.Path)
 			}
 			continue
 		}
-		if !info.Mode().IsRegular() || fileEntry(e.Path, info, e.SHA256) != e {
+		if !info.Mode().IsRegular() || fileEntry(e.Path, info, e.SHA256) != e || !rightMode(info, e) {
 			return fmt.Errorf("installed file %q does not match the snapshot", e.Path)
 		}
 		stat, ok := statOf(info)
