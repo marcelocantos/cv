@@ -50,7 +50,7 @@ func TestRunnerHelperProcess(t *testing.T) {
 				status++ // unknown submission: send the snapshot
 			case mode == "failing":
 				reply = runnerReply{Error: "boom"}
-			case status < 40:
+			case status < 7: // past the cap; polls after it wait a second each
 				status++
 				tail := "\x1b]0;forged\x07\x1b[2J\r\u009b1m\xff"
 				chunk := strings.Repeat("y", runnerLogChunk-len(tail)) + tail
