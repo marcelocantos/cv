@@ -1073,11 +1073,18 @@ cv binary on both machines, including in the coordinator's cvd. Set the
 runner command's home and cache locations under its workspace root when
 its tools must keep their writes there.
 
+For the Windows example, create a dedicated Ubuntu WSL distro named
+`cv-runner` and a non-admin Linux user named `cv`. Give `cv` ownership of
+`/home/cv/workspace` on the distro's ext4 disk. In that distro's
+`/etc/wsl.conf`, set `[automount]` `enabled=false` and `mountFsTab=false`,
+and `[interop]` `enabled=false` and `appendWindowsPath=false`. A Windows
+startup task can keep the distro running with `wsl -d cv-runner -u cv -- /usr/bin/sleep infinity`.
+
 ```json
 {
   "winpc": {
     "destination": "marce@DESKTOP-23A3QEC.local",
-    "command": "wsl -d Ubuntu -- /home/marcelo/.local/bin/cv -runner-stdio /home/marcelo/cv-runner",
+    "command": "wsl -d cv-runner -u cv --cd /home/cv -- /usr/local/bin/cv -runner-stdio /home/cv/workspace",
     "projects": ["/Users/marcelo/work/github.com/marcelocantos/cv"]
   }
 }
