@@ -64,6 +64,9 @@ type Job struct {
 	// submitted from. A job recorded before cv kept it gets it from Env
 	// when read.
 	Origin *JobOrigin `json:"origin,omitempty"`
+	// Guarded says the job was submitted from inside a sandbox, so every
+	// attempt runs its commands through the guard shell (guard.go).
+	Guarded bool `json:"guarded,omitempty"`
 }
 
 // errJobNotClaimed marks a job directory whose submission key the ledger
@@ -184,6 +187,8 @@ type StartJobArgs struct {
 	// cv -d sets it, because a request the daemon received but did not
 	// answer is retried locally.
 	Submission string
+	// Guarded marks a job submitted from inside a sandbox (guard.go).
+	Guarded bool
 }
 
 // StartJob registers a new job and starts it. It returns once the job's
@@ -209,6 +214,13 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 // of the same submission got there first, it returns that job and a nil
 // cmd, and launches nothing.
 func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
+	if args.Guarded {
+		// Before anything is recorded: a guarded job that cannot be
+		// guarded leaves no job behind.
+		if _, err := guardShellPath(); err != nil {
+			return nil, nil, 0, err
+		}
+	}
 	home, err := JobsHome()
 	if err != nil {
 		return nil, nil, 0, err
@@ -255,6 +267,7 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		About:      args.About,
 		Meta:       args.Meta,
 		Origin:     jobOriginFromEnv(args.Env),
+		Guarded:    args.Guarded,
 	}
 	// The record and its notice are written before the key is claimed, so
 	// a job that owns its key always has them, and whoever finishes a
@@ -346,6 +359,16 @@ func launchNeverStarted(exe, id string) (*Job, *exec.Cmd, int64, error) {
 // launchers that saw the same history cannot both start the job, even
 // one after the other.
 func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64, error) {
+	// Resolved here, by the launcher, on every attempt: never taken from
+	// the job's own environment. Empty for a job that is not guarded, so
+	// a value in the submitted environment counts for nothing.
+	guard := ""
+	if job.Guarded {
+		var err error
+		if guard, err = guardShellPath(); err != nil {
+			return nil, 0, err
+		}
+	}
 	ledger, err := OpenLedger("")
 	if err != nil {
 		return nil, 0, err
@@ -420,6 +443,7 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 		jobDirEnv+"="+dir,
 		jobLeaseEnv+"="+strconv.FormatInt(leaseID, 10),
 		jobTokenEnv+"="+token,
+		guardShellEnv+"="+guard,
 	)
 	cmd.Stdout = log
 	cmd.Stderr = log
@@ -455,6 +479,13 @@ func EnterJob() (finish func(exitCode int)) {
 	// is never mistaken for the job supervisor.
 	os.Unsetenv(jobDirEnv)
 	os.Unsetenv(jobLeaseEnv)
+	// A guarded job: every command this process starts goes through the
+	// guard shell. Said once in the job's log, which is where a failure
+	// under the guard will be read.
+	if guardShell = os.Getenv(guardShellEnv); guardShell != "" {
+		fmt.Fprintf(os.Stderr, "cv: guarded job (submitted from inside a sandbox): commands run through %s\n", guardShell)
+	}
+	os.Unsetenv(guardShellEnv)
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID

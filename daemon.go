@@ -101,6 +101,8 @@ type daemonStartReq struct {
 	Meta   map[string]string `json:"meta,omitempty"`
 	// Submission makes the start idempotent (StartJobArgs.Submission).
 	Submission string `json:"submission,omitempty"`
+	// Guarded marks a job submitted from inside a sandbox (guard.go).
+	Guarded bool `json:"guarded,omitempty"`
 }
 
 type daemonResumeReq struct {
@@ -112,6 +114,9 @@ type daemonResumeResp struct {
 }
 
 type daemonHealthResp struct {
+	// Guard is guardProtocol in a cvd that keeps a submission's guarded
+	// mark. One without it would run the job unguarded.
+	Guard          int    `json:"guard,omitempty"`
 	RunnerProtocol int    `json:"runner_protocol,omitempty"`
 	OK             bool   `json:"ok"`
 	PID            int    `json:"pid"`
@@ -321,6 +326,7 @@ func (d *daemonState) resumeInterrupted() {
 
 func (d *daemonState) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeDaemonJSON(w, http.StatusOK, daemonHealthResp{
+		Guard:          guardProtocol,
 		RunnerProtocol: runnerProtocol,
 		OK:             true,
 		PID:            os.Getpid(),
@@ -361,6 +367,7 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 		Meta:   req.Meta,
 
 		Submission: req.Submission,
+		Guarded:    req.Guarded,
 	})
 	if err != nil {
 		writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
@@ -514,6 +521,23 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 	if _, err := os.Stat(sockPath); err != nil {
 		return nil, false, nil
 	}
+	if args.Guarded {
+		// A cvd that does not know the mark would drop it and run the job
+		// outside any guard. Ask first; a cvd that does not answer is
+		// treated as absent, and the job then starts from this process,
+		// inside the sandbox it was submitted from.
+		client := daemonHTTPClient(sockPath, daemonStartTimeout)
+		resp, err := client.Get("http://cvd/health")
+		if err != nil {
+			return nil, false, nil
+		}
+		var health daemonHealthResp
+		err = json.NewDecoder(resp.Body).Decode(&health)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || health.Guard != guardProtocol {
+			return nil, true, errors.New("this job was submitted from inside a sandbox and must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
+		}
+	}
 	if args.Runner != "" {
 		client := daemonHTTPClient(sockPath, daemonStartTimeout)
 		resp, err := client.Get("http://cvd/health")
@@ -538,6 +562,7 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 		Meta:   args.Meta,
 
 		Submission: args.Submission,
+		Guarded:    args.Guarded,
 	})
 	if err != nil {
 		return nil, false, err

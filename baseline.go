@@ -403,7 +403,7 @@ func orEmpty(b *Baseline) *Baseline {
 func countVolume(dir, command string) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd := shellCommandContext(ctx, command)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {

@@ -80,6 +80,7 @@ func realMain() int {
 		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
 		daemon        = flag.Bool("daemon", false, "run the thin cv daemon on cvd.sock (restart-safe over ledger.db)")
 		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")
+		guardShellArg = flag.String("guard-shell", "", "with -daemon, the guard shell at `PATH` runs the commands of jobs submitted from inside a sandbox (default ~/.config/safesh/safesh)")
 		observe       = flag.Bool("observe", false, "run one pass of the notice observer: check ended jobs' T3 notices and follow-through, and file actionable findings in cv's support ledger")
 		observeDry    = flag.Bool("observe-dry-run", false, "with -observe, print findings and file nothing")
 		observeGrace  = flag.Duration("observe-grace", 0, "with -observe, how long after a job ends before its notice is judged (default 10m)")
@@ -152,6 +153,9 @@ func realMain() int {
 	}
 
 	if *daemon {
+		if *guardShellArg != "" {
+			cv.SetGuardShell(*guardShellArg)
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 		defer stop()
 		if err := cv.RunDaemon(ctx, &cv.DaemonOptions{
@@ -442,6 +446,9 @@ func realMain() int {
 			// A request the daemon received but did not answer is retried
 			// locally below; the key makes the two one job.
 			Submission: cv.NewSubmissionKey(),
+			// cvd runs outside every sandbox. A job handed to it from
+			// inside one keeps the guard: see guard.go.
+			Guarded: cv.SubmitterGuarded(),
 		}
 		job, viaDaemon, err := cv.TryDaemonStartJob(startArgs)
 		if !viaDaemon {
@@ -458,6 +465,15 @@ func realMain() int {
 		if job.Runner != *runner {
 			fmt.Fprintln(os.Stderr, "cv: runner placement needs an updated cvd")
 			return 1
+		}
+		if startArgs.Guarded && !job.Guarded {
+			// Not reachable through a cvd that answered /health with the
+			// guard protocol; said, not assumed.
+			fmt.Fprintf(os.Stderr, "cv: job %s was submitted from inside a sandbox but is NOT guarded: cvd is older than this cv (svc restart cvd)\n", job.ID)
+			return 1
+		}
+		if job.Guarded {
+			fmt.Fprintf(os.Stderr, "cv: job %s is guarded: its commands run through the guard shell\n", job.ID)
 		}
 		if viaDaemon && (job.About != *about || len(job.Meta) != len(meta)) {
 			// A cvd older than this cv drops fields it does not know.
@@ -1355,6 +1371,9 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 	}
 	if pools := formatJobPools(j.Leases); pools != "-" {
 		field("pools", pools)
+	}
+	if j.Guarded {
+		field("guard", "submitted from inside a sandbox; commands run through the guard shell")
 	}
 	if o := j.Origin; o != nil {
 		field("t3", o.T3Thread)

@@ -45,6 +45,7 @@ job, pool and notice flags are still settling):
 | `--cancel` | job id | `""` | stop a job and its recipes |
 | `--resume` | bool | `false` | restart interrupted jobs, or the ids given as arguments |
 | `--resume-on-start` | bool | `true` | with `--daemon`, resume interrupted jobs at startup |
+| `--guard-shell` | path | `~/.config/safesh/safesh` | with `--daemon`, the guard shell for jobs submitted from inside a sandbox |
 | `--clean-jobs` | bool | `false` | delete records of jobs that are not running |
 | `--open` | bool | `false` | open a job's live page in the browser |
 | `--json` | bool | `false` | JSON output for `--status` and `--pools` |
@@ -283,6 +284,15 @@ Stability: **Needs review** — added since v0.10; tool names and output shapes 
 the job itself and polls.
 
 Stability: **Needs review** — added since v0.10; the wire protocol is internal.
+
+### Guarded jobs
+
+A job submitted with `-d` from inside a sandbox (detected on macOS, or asked
+for with `CV_GUARDED=1`) is marked `guarded` in its record, and every command
+it starts runs through the guard shell instead of `sh`. A guarded job with no
+guard shell does not start. See "Guarded jobs" in `agents-guide.md`.
+
+Stability: **Needs review** — new; not yet security-reviewed or released.
 
 ### Go exported API
 

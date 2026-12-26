@@ -13,7 +13,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -479,7 +478,7 @@ func newRunStamp() string {
 
 // runFingerprint executes the fingerprint command and returns the hash of its output.
 func runFingerprint(command string) (string, error) {
-	cmd := exec.Command("sh", "-c", command)
+	cmd := shellCommand(command)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = os.Stderr

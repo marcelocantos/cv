@@ -39,6 +39,7 @@ _cv() {
         '--clean-jobs[delete records of jobs that are not running]'
         '--daemon[run the thin restart-safe cv daemon on cvd.sock]'
         '--resume-on-start[with --daemon, automatically resume interrupted jobs on startup]'
+        '--guard-shell[with --daemon, the guard shell for jobs submitted from inside a sandbox]:path:_files'
         '--mcp[serve the read-only MCP interface at http://ADDR/mcp]:addr:'
         '--observe[run one pass of the notice observer]'
         '--observe-dry-run[with --observe, print findings and file nothing]'
