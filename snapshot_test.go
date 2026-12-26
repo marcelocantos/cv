@@ -289,11 +289,12 @@ func TestSnapshotIgnoresTheCallersGitEnvironment(t *testing.T) {
 
 func TestSnapshotWithholdsCredentialNames(t *testing.T) {
 	secret := []string{".env", ".env.local", "sub/.envrc", "a.pem", "b.KEY", "c.p12", "d.keystore", ".netrc",
-		".npmrc", "id_ed25519", "id_rsa_old", "id_dsa", "id_ecdsa", "credentials.json", "credentials-prod.json", "AuthKey_X.p8",
+		".npmrc", "id_ed25519", "id_rsa", "sub/ID_ECDSA", "id_dsa", "id_ecdsa_sk", "id_ed25519_sk", "credentials.json", "credentials-prod.json", "AuthKey_X.p8",
 		"application_default_credentials.json", "service-account-dev.json", "client_secret_1.json", "cache.keychain", "login.keychain-db",
 		"dev.token", "token.json", "production.env", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".cargo/credentials.toml"}
 	dirs := []string{".ssh", "sub/.azure", "project/.config/gcloud"}
-	plain := []string{"environment", "keys.go", "credentials.go", "valid_id.go", "pem.txt", "id_pool.h", "id_pool.c", "id_test/fixture"}
+	plain := []string{"environment", "keys.go", "credentials.go", "valid_id.go", "pem.txt", "id_pool.h", "id_pool.c", "id_test/fixture",
+		"id_rsa_test.go", "id_dsa.c", "id_ecdsa.go", "id_ed25519.pub", "id_rsa.pub"}
 	for _, mode := range []string{"git", "no git"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -901,19 +902,49 @@ func TestSyncRefusesFilesystemAliases(t *testing.T) {
 	}
 }
 
+// Every key here is fabricated: a header line followed by the word "fake".
 func TestSnapshotWithholdsPrivateKeyContentAndNestedGit(t *testing.T) {
 	dir := t.TempDir()
 	cache := &SnapshotCache{}
-	put(t, dir, "id_pool.c", "source")
-	put(t, dir, "renamed", strings.Repeat("x", 32*1024-3)+"-----BEGIN "+"OPENSSH PRIVATE KEY"+"-----\nfake")
+	header := func(kind string) string { return "-----BEGIN " + kind + "PRIVATE KEY-----\nfake\n" }
+	cert := "-----BEGIN CERTIFICATE-----\n"
+	secret := map[string]string{
+		"renamed":   header("OPENSSH "),
+		"bom":       "\ufeff\r\n  " + header("RSA "),
+		"pgp":       "-----BEGIN PGP PRIVATE KEY" + " BLOCK-----\nfake\n",
+		"ssh2":      "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY" + " ----\nfake\n",
+		"putty":     "PuTTY-User-Key-File-" + "3: ssh-ed25519\nfake\n",
+		"bundle":    cert + strings.Repeat("x", 32*1024-len(cert)-3) + header(""),
+		"account-1": `{"type": "service_account", "private_key": "-----BEGIN ` + `PRIVATE KEY-----\nfake\n"}`,
+	}
+	plain := map[string]string{
+		"id_pool.c":   "source",
+		"testcert.go": "package x\n\nconst key = `" + header("RSA ") + "`\n",
+		"notes.md":    "A key file starts with\n" + header(""),
+		"ca.crt":      cert + "fake\n",
+		"data.json":   `{"private_key": null}`,
+		"public":      "-----BEGIN PUBLIC KEY-----\nfake\n",
+		"empty":       "",
+	}
+	for p, content := range secret {
+		put(t, dir, p, content)
+	}
+	for p, content := range plain {
+		put(t, dir, p, content)
+	}
 	put(t, dir, "nested/.gitignore", "ignored\n")
 	put(t, dir, "nested/ignored", "do not send")
 	git(t, filepath.Join(dir, "nested"), "init", "-q")
-	for range 2 {
+	for range 2 { // the second pass answers from the cache
 		s, err := TakeSnapshot(t.Context(), &SnapshotArgs{Dir: dir, Cache: cache})
 		must(t, err)
-		if !slices.Equal(paths(s), []string{"id_pool.c"}) || !slices.Contains(withheld(s), "renamed") {
-			t.Fatalf("sent %v; withheld %v", paths(s), withheld(s))
+		if want := slices.Sorted(maps.Keys(plain)); !slices.Equal(paths(s), want) {
+			t.Errorf("sent %q, want %q", paths(s), want)
+		}
+		for p := range secret {
+			if !slices.Contains(withheld(s), p) {
+				t.Errorf("%q was not reported withheld: %q", p, withheld(s))
+			}
 		}
 	}
 }

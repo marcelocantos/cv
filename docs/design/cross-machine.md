@@ -335,7 +335,7 @@ A job that never places a leg takes no snapshot and costs nothing new.
 | File set, git directory | Tracked files and unignored files, spelled as they are on disk. Git's index identifies submodules, which are listed in the same way. |
 | File set, no git | Every eligible file under the directory. Nested repositories are withheld. |
 | Adjustments | `sync` statements in the cvfile add ignored paths the build needs (a vendored SDK) and drop paths it does not (raw assets). |
-| Withheld by the snapshot | `.git`, `.cv`, known credential names and paths, and files containing recognized textual private-key headers. OpenSSH filename patterns use `id_rsa*`, `id_dsa*`, `id_ecdsa*` and `id_ed25519*`. The broader policy includes cloud, registry and cluster configuration, keychains, tokens and environment files. |
+| Withheld by the snapshot | `.git`, `.cv`, known credential names and paths, and private-key files known by their content (they start with a header line, or are a PEM bundle or JSON document holding one). OpenSSH filenames are matched exactly: `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk` and `id_ed25519_sk`. The broader policy includes cloud, registry and cluster configuration, keychains, tokens and environment files. |
 | Not carried, and reported | A git repository inside the tree that is not a submodule, a submodule that is not checked out, sockets and pipes. Empty directories are not carried, as in git. |
 | Entry | Path relative to the root with `/` separators, type (file, symlink), executable bit, size, SHA-256. Symlinks are recorded, not followed. |
 | Root | SHA-256 of the sorted manifest. The job records it; `cv -status ID` shows it. |

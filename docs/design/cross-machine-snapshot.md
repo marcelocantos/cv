@@ -53,7 +53,7 @@ the owner's tree. A second workspace followed that copy.
 | The Mac computes the difference from the manifest it last sent. | A leg can rewrite or delete a source file. The workspace compares the snapshot with its files, and asks for what differs. |
 | The runner asks for blobs by hash. | One request a file would be 44,205 for spyder. `Blobs.Fetch` takes the whole list, so one response can carry it. |
 | Blobs are read from the live tree during dispatch. | A requested blob with different bytes fails with `ErrBlobMismatch` and names the file. Fetching changes only private staging. Content already available by hash can satisfy the snapshot without reading the current source again. |
-| `id_*` is a credential name. | The filename rule uses `id_rsa*`, `id_dsa*`, `id_ecdsa*` and `id_ed25519*`. Checked box2d's `id_pool.c` and `id_pool.h` in yourworld2 and yourworld2-iap, and both jago fixtures `id_corners_reviewer` and `id_hidden_reviewer`. Their files are present in snapshots. The yourworld2-playlisting checkout has no box2d files to include. |
+| `id_*` is a credential name. | The filename rule uses the names ssh writes, exactly: `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk` and `id_ed25519_sk`. Other names are judged by content. Checked box2d's `id_pool.c` and `id_pool.h` in yourworld2 and yourworld2-iap, and both jago fixtures `id_corners_reviewer` and `id_hidden_reviewer`. Their files are present in snapshots. The yourworld2-playlisting checkout has no box2d files to include. |
 | (nothing) | `*.pem`, `*.key`, `*.p12` and `*.pfx` withhold 735 files in spyder. A grant would have to release any that a build there reads. |
 | (nothing) | Nested repositories outside the submodule list and absent submodules are reported and withheld. This also applies when the outer tree is standalone. |
 | (nothing) | Snapshot paths use actual directory-entry spelling. Sync checks case and Unicode aliases on the destination filesystem and refuses names it cannot represent before installation. |
@@ -70,6 +70,7 @@ the owner's tree. A second workspace followed that copy.
 - The workspace and its external record are bound to the original
   directories. Existing prototype records without those identities
   require a new workspace. The existing directory and record can be kept.
-- The filter withholds known credential names and recognized textual
-  private-key headers. Other files can contain secrets. A source fixture
-  that includes a literal header is withheld even if its key is synthetic.
+- The filter withholds known credential names, files that start with a
+  private-key header line (PEM, PGP, SSH2, PuTTY), and PEM bundles and JSON
+  documents that hold one anywhere. Other files can contain secrets: a key
+  quoted in source, in YAML or after a text preamble is sent.

@@ -146,7 +146,9 @@ func cvOrGitDir(name string) bool {
 // grant can release one (🎯T72.3); the project cannot.
 var credentialNames = []string{
 	".env*", "*.env", "*.pem", "*.key", "*.p12", "*.keystore", ".netrc", ".npmrc",
-	"id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials*.json",
+	// ssh's private key names, exactly: id_* took source files with it. A key
+	// kept under another name is found by its header.
+	"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk", "credentials*.json",
 	"*.p8", "*.pfx", "*.jks", "_netrc", ".pypirc", ".git-credentials", ".ssh", ".aws", ".gnupg", ".azure",
 	"application_default_credentials.json", "service-account*.json", "client_secret*.json",
 	"*.keychain", "*.keychain-db", "*.token", "token.json",
@@ -505,8 +507,8 @@ func (f hashedFile) sameStat(g hashedFile) bool {
 }
 
 const (
-	classOrdinary   = "ordinary-v1"
-	classPrivateKey = "private-key-v1"
+	classOrdinary   = "ordinary-v2"
+	classPrivateKey = "private-key-v2"
 )
 
 type snapshotCacheFile struct {
@@ -882,21 +884,49 @@ func hashOpenFile(root *os.Root, rel string) (sum string, n int64, privateKey bo
 	}
 	snapshotHashedMu.Unlock()
 	after, err = f.Stat()
-	return hex.EncodeToString(h.Sum(nil)), n, scan.found, after, err
+	return hex.EncodeToString(h.Sum(nil)), n, scan.private(), after, err
 }
 
-// keyHeaderScan looks for textual private-key headers while hashing. It
-// carries only the last possible header prefix across writes.
+// keyHeaderScan decides, while a file is hashed, whether it is a private key:
+// one whose content starts with a key's header line. In a PEM bundle or a
+// JSON document the key can come later, so those are searched throughout.
+// Anything else that quotes a header, such as source with a test key in it,
+// is not a key file. It carries only the start of the content and the last
+// possible header prefix across writes.
 type keyHeaderScan struct {
+	head  [128]byte // from the first byte that is not space or a byte order mark
+	headN int
 	tail  [128]byte
 	n     int
-	found bool
+	found bool // a header line anywhere
+}
+
+func (s *keyHeaderScan) private() bool {
+	head := s.head[:s.headN]
+	line := head
+	if i := bytes.IndexAny(head, "\r\n"); i >= 0 {
+		line = head[:i]
+	}
+	switch {
+	case bytes.HasPrefix(line, keyHeaderStart):
+		return s.found // the first line's own, or a later one in the bundle
+	case bytes.HasPrefix(head, []byte("{")):
+		return s.found
+	case bytes.HasPrefix(line, []byte("---- BEGIN SSH2 ")):
+		return bytes.Contains(line, keyHeaderEnd)
+	}
+	return bytes.HasPrefix(line, []byte("PuTTY-User-Key-File-"))
 }
 
 var keyHeaderStart = []byte("-----" + "BEGIN ")
 var keyHeaderEnd = []byte("PRIVATE KEY")
 
 func (s *keyHeaderScan) Write(p []byte) (int, error) {
+	start := p
+	if s.headN == 0 {
+		start = bytes.TrimLeft(p, " \t\r\n\ufeff")
+	}
+	s.headN += copy(s.head[s.headN:], start)
 	if s.found {
 		return len(p), nil
 	}
