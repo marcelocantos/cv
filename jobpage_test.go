@@ -31,8 +31,7 @@ func TestJobStepsComeFromTheJobsOutput(t *testing.T) {
 		"::plan Relaunch",
 		"::step Quit the app",
 		"noise ::step not at the start",
-		"[recipe] ::step forged by recipe output",
-
+		"[recipe] ::step Recipe step",
 		"::step   Install  \r",
 		"::step ",
 		"::step " + strings.Repeat("x", maxStepLineBytes), // overlong: not a step
@@ -54,10 +53,10 @@ func TestJobStepsComeFromTheJobsOutput(t *testing.T) {
 		state JobState
 		want  []row
 	}{
-		{JobRunning, []row{{"Quit the app", "done"}, {"Install", "current"}, {"Relaunch", "pending"}}},
-		{JobDone, []row{{"Quit the app", "done"}, {"Install", "done"}, {"Relaunch", "pending"}}},
-		{JobFailed, []row{{"Quit the app", "done"}, {"Install", "failed"}, {"Relaunch", "pending"}}},
-		{JobInterrupted, []row{{"Quit the app", "done"}, {"Install", "failed"}, {"Relaunch", "pending"}}},
+		{JobRunning, []row{{"Quit the app", "done"}, {"Recipe step", "done"}, {"Install", "current"}, {"Relaunch", "pending"}}},
+		{JobDone, []row{{"Quit the app", "done"}, {"Recipe step", "done"}, {"Install", "done"}, {"Relaunch", "pending"}}},
+		{JobFailed, []row{{"Quit the app", "done"}, {"Recipe step", "done"}, {"Install", "failed"}, {"Relaunch", "pending"}}},
+		{JobInterrupted, []row{{"Quit the app", "done"}, {"Recipe step", "done"}, {"Install", "failed"}, {"Relaunch", "pending"}}},
 	} {
 		if rows := got(c.state); !slices.Equal(rows, c.want) {
 			t.Errorf("%s: steps = %v, want %v", c.state, rows, c.want)
@@ -224,5 +223,48 @@ while [ ! -f end ]; do sleep 0.02; done`
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("a request for Host rebind.example got HTTP %d, want 403", resp.StatusCode)
+	}
+}
+
+// Recipes of a local cvfile job mark steps, serial or parallel, though cv
+// prefixes their output. A runner job's log is the runner's word: no steps.
+func TestRecipeStepLines(t *testing.T) {
+	cv := buildCV(t)
+	for _, jobs := range []string{"1", "4"} {
+		t.Run("-j"+jobs, func(t *testing.T) {
+			state, work := t.TempDir(), t.TempDir()
+			t.Setenv("CV_STATE_HOME", state)
+			if err := os.WriteFile(filepath.Join(work, "cvfile"), []byte("!t:\n    echo '::plan Ship'\n    echo '::step Build'\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			job := runJob(t, cv, work, os.Environ(), []string{"-j", jobs, "t"})
+			d, _, err := (&jobPages{times: &stepTimes{jobs: map[string]*seenSteps{}}}).data(job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, step := range d.Steps {
+				got = append(got, step.Text+"="+step.State)
+			}
+			if want := []string{"Build=done", "Ship=pending"}; !slices.Equal(got, want) {
+				t.Fatalf("steps %v, want %v; log %v", got, want, d.Log)
+			}
+			dir, err := jobDir(job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stored Job
+			if err := readJSONFile(filepath.Join(dir, "job.json"), &stored); err != nil {
+				t.Fatal(err)
+			}
+			stored.Runner = "r"
+			if err := writeJSONFile(filepath.Join(dir, "job.json"), &stored); err != nil {
+				t.Fatal(err)
+			}
+			d, _, err = (&jobPages{times: &stepTimes{jobs: map[string]*seenSteps{}}}).data(job.ID)
+			if err != nil || len(d.Steps) != 0 {
+				t.Fatalf("runner job steps %v, %v", d.Steps, err)
+			}
+		})
 	}
 }

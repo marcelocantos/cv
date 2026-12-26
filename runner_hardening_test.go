@@ -26,6 +26,8 @@ func TestRunnerReplyIsValidated(t *testing.T) {
 		{name: "oversized log", reply: runnerReply{State: JobRunning, Log: make([]byte, runnerLogChunk+1)}, reject: true},
 		{name: "overflowed exit", reply: runnerReply{State: JobFailed, Exit: 256}, exit: 1},
 		{name: "negative exit", reply: runnerReply{State: JobFailed, Exit: -2}, exit: 1},
+		{name: "negative sync bytes", reply: runnerReply{State: JobRunning, SyncBytes: -1}, reject: true},
+		{name: "negative sync seconds", reply: runnerReply{State: JobRunning, SyncSeconds: -1}, reject: true},
 		{name: "valid failed exit", reply: runnerReply{State: JobFailed, Exit: 255}, exit: 255},
 		{name: "full log chunk", reply: runnerReply{State: JobRunning, Log: make([]byte, runnerLogChunk)}},
 	} {
@@ -95,13 +97,12 @@ func TestRunnerReclaimsExpiredWorkspace(t *testing.T) {
 	if err := os.Chtimes(active, old, old); err != nil {
 		t.Fatal(err)
 	}
+	shorten(t, &runnerReclaimGrace, time.Nanosecond)
 	reply, err = handleRunnerRequest(root, ledger, req, nil, nil)
 	if err != nil || !reply.Busy || reply.Reclaimed {
-		t.Fatalf("legacy reservation should have a grace period: reply %+v, error %v", reply, err)
+		t.Fatalf("a first stale look should not reclaim: reply %+v, error %v", reply, err)
 	}
-	if err := os.Chtimes(active, old, old); err != nil {
-		t.Fatal(err)
-	}
+	time.Sleep(time.Millisecond)
 	reply, err = handleRunnerRequest(root, ledger, req, nil, nil)
 	if err != nil || reply.Busy || !reply.Reclaimed {
 		t.Fatalf("expired coordinator: reply %+v, error %v", reply, err)

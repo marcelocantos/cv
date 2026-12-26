@@ -102,7 +102,7 @@ they show.
 |---|---|
 | `cv -status` | A placement column (`local`, `wsl`, `local+wsl`). Waiting reasons gain `wait:runner(linux)` and `sync 312/4810 files`. |
 | `cv -status ID`, `cv_job`, job page | The job's legs: runner, snapshot root, bytes and seconds spent syncing, state, exit, when the runner was last heard from. |
-| `cv -log`, `cv -follow` | One log. A leg's lines arrive prefixed with target and runner (`[test@wsl] ok ...`). `::step` and `::plan` lines pass through, so the page checklist works. |
+| `cv -log`, `cv -follow` | One log. A leg's lines arrive prefixed with target and runner (`[test@wsl] ok ...`). In a local job `::step` and `::plan` lines mark the page checklist, prefixed or not. A runner job (`-on`) marks none: its log is the runner's word. |
 | `cv -wait`, T3 notices, webhooks | Unchanged. The Mac job ends once; one notice. |
 | `cv -cancel ID` | Stops local recipes and asks every leg to stop. |
 | `cv -runners` (new) | Each enrolled runner: connected or not, what it offers, free capacity and the reading's age, legs, workspace disk use, grant summary, measured link rate. The counterpart of `cv -pools`. |

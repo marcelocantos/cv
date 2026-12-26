@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,8 +19,16 @@ import (
 	"time"
 )
 
+// runnerWait and runnerLockWait bound waits on a runner; tests shorten them.
+var (
+	runnerWait = 10 * time.Minute
+	// A workspace lock is held only while one request is served.
+	runnerLockWait = 10 * time.Minute
+	// Everything a runner sends into a job's log counts toward this.
+	runnerLogCap int64 = 100 << 20
+)
+
 const (
-	runnerWait       = 10 * time.Minute
 	runnerPoll       = time.Second
 	runnerRetry      = 3 * time.Second
 	runnerCancelWait = 15 * time.Second
@@ -27,6 +36,8 @@ const (
 	maxRunnerFrame   = 64 << 20
 	runnerCancelFile = "runner-cancel"
 	runnerLegFile    = "runner-leg.json"
+	// Past the end of any log: for requests that want the state only.
+	runnerSkipLog = math.MaxInt64 / 2
 )
 
 type runnerConfig struct {
@@ -55,6 +66,8 @@ type runnerRecord struct {
 	Destination string `json:"destination,omitempty"`
 	Command     string `json:"command,omitempty"`
 	Project     string `json:"project,omitempty"`
+	LogBytes    int64  `json:"log_bytes,omitempty"`
+	LogCut      bool   `json:"log_cut,omitempty"`
 }
 
 func readRunnerLeg(dir string) *RunnerLeg {
@@ -159,6 +172,7 @@ type runnerReply struct {
 	Need        []string `json:"need,omitempty"`
 	Error       string   `json:"error,omitempty"`
 	Busy        bool     `json:"busy,omitempty"`
+	Locked      bool     `json:"locked,omitempty"` // Busy because a request holds the workspace
 	Reclaimed   bool     `json:"reclaimed,omitempty"`
 	State       JobState `json:"state,omitempty"`
 	Exit        int      `json:"exit,omitempty"`
@@ -183,8 +197,12 @@ func (reply *runnerReply) UnmarshalJSON(data []byte) error {
 			reply.Exit = 1
 		}
 	default:
-		return fmt.Errorf("%w: unknown job state %q", errRunnerReply, reply.State)
+		return fmt.Errorf("%w: unknown job state %.64q", errRunnerReply, reply.State)
 	}
+	if reply.SyncBytes < 0 || reply.SyncSeconds < 0 {
+		return fmt.Errorf("%w: negative sync measurement", errRunnerReply)
+	}
+	reply.Error = reply.Error[:min(len(reply.Error), maxRunnerMessage)]
 	if len(reply.Log) > runnerLogChunk {
 		return fmt.Errorf("%w: log chunk is %d bytes, maximum is %d", errRunnerReply, len(reply.Log), runnerLogChunk)
 	}
@@ -286,7 +304,11 @@ func RunRunnerLeg(name, dir string, args, inputs []string) (_ int, legErr error)
 	rec.Binding, rec.Destination, rec.Command, rec.Project = binding, runner.Destination, runner.Command, req.Project
 	var unreachable time.Time
 	rec.State = "connecting"
+	said := ""
 	for {
+		if abandonedBeforeStart(job, &rec) {
+			return cancelledLeg(job, recordPath, &rec)
+		}
 		if err := writeJSONFile(recordPath, &rec); err != nil {
 			return 1, err
 		}
@@ -318,6 +340,13 @@ func RunRunnerLeg(name, dir string, args, inputs []string) (_ int, legErr error)
 			}
 			return reply.Exit, nil
 		}
+		if msg := err.Error(); msg != said {
+			// Say why now, not ten minutes from now.
+			said = msg
+			if keepErr := rec.keep(os.Stdout, fmt.Appendf(nil, "cv: runner %s: connection failed, retrying for up to %s: %s\n", name, runnerWait, msg)); keepErr != nil {
+				return 1, keepErr
+			}
+		}
 		if unreachable.IsZero() {
 			unreachable = time.Now()
 		}
@@ -341,6 +370,20 @@ func RunRunnerLeg(name, dir string, args, inputs []string) (_ int, legErr error)
 	}
 }
 
+// A leg no start was ever sent for is cancelled by this side alone: there is
+// nothing on the runner to confirm, whether it is busy or unreachable.
+func abandonedBeforeStart(job string, rec *runnerRecord) bool {
+	return !rec.Started && !rec.Accepted && fileExists(filepath.Join(job, runnerCancelFile))
+}
+
+func cancelledLeg(job, recordPath string, rec *runnerRecord) (int, error) {
+	rec.State = string(JobCancelled)
+	if err := writeJSONFile(recordPath, rec); err != nil {
+		return 1, err
+	}
+	return 130, os.WriteFile(filepath.Join(job, "cancelled"), nil, 0o600)
+}
+
 // Tests link the CLI fixture with a private stand-in for this fixed path.
 var runnerSSHPath = "/usr/bin/ssh"
 
@@ -355,32 +398,80 @@ func runnerSSH(ctx context.Context, runner runnerConfig) *exec.Cmd {
 	return cmd
 }
 
-func cancelRunnerLeg(runner runnerConfig, req runnerRequest) error {
+// runnerConn is one SSH connection to a runner. It keeps what ssh and the far
+// end printed, so that a failure can say why.
+type runnerConn struct {
+	cmd          *exec.Cmd
+	in           io.WriteCloser
+	out          io.ReadCloser
+	stdout, errs capture
+	heard        bool // a reply arrived: stdout is the protocol, not a message
+}
+
+func dialRunner(ctx context.Context, runner runnerConfig) (*runnerConn, error) {
+	c := &runnerConn{cmd: runnerSSH(ctx, runner)}
+	c.cmd.Stderr = &c.errs
+	c.cmd.WaitDelay = 2 * time.Second
+	var err error
+	if c.in, err = c.cmd.StdinPipe(); err != nil {
+		return nil, err
+	}
+	if c.out, err = c.cmd.StdoutPipe(); err != nil {
+		c.in.Close()
+		return nil, err
+	}
+	return c, c.cmd.Start()
+}
+
+func (c *runnerConn) receive(reply *runnerReply) error {
+	*reply = runnerReply{}
+	var r io.Reader = c.out
+	if !c.heard {
+		r = io.TeeReader(c.out, &c.stdout)
+	}
+	err := readRunnerFrame(r, reply)
+	c.heard = c.heard || err == nil
+	return err
+}
+
+// close ends the connection and adds what was printed to err.
+func (c *runnerConn) close(err error) error {
+	if err != nil && !c.heard {
+		stop := time.AfterFunc(time.Second, func() { _ = c.out.Close() })
+		_, _ = io.CopyN(&c.stdout, c.out, maxRunnerMessage)
+		stop.Stop()
+	}
+	_ = c.cmd.Process.Kill()
+	_ = c.cmd.Wait()
+	if err == nil {
+		return nil
+	}
+	if text := c.stdout.line(); !c.heard && text != "" {
+		err = fmt.Errorf("%w; runner said: %s", err, text)
+	}
+	if text := c.errs.line(); text != "" {
+		err = fmt.Errorf("%w; ssh said: %s", err, text)
+	}
+	return err
+}
+
+func cancelRunnerLeg(runner runnerConfig, req runnerRequest) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), runnerCancelWait)
 	defer cancel()
-	cmd := runnerSSH(ctx, runner)
-	in, err := cmd.StdinPipe()
+	c, err := dialRunner(ctx, runner)
 	if err != nil {
 		return err
 	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
-	req.Action = "cancel"
+	defer func() { err = c.close(err) }()
+	// Only the state is wanted. Reading the log here would make the answer
+	// wait on its size.
+	req.Action, req.Offset = "cancel", runnerSkipLog
 	for {
-		if err := sendRunnerFrame(in, &req); err != nil {
+		if err := sendRunnerFrame(c.in, &req); err != nil {
 			return err
 		}
 		var reply runnerReply
-		if err := readRunnerFrame(out, &reply); err != nil {
+		if err := c.receive(&reply); err != nil {
 			return err
 		}
 		if reply.Error != "" {
@@ -389,7 +480,6 @@ func cancelRunnerLeg(runner runnerConfig, req runnerRequest) error {
 		if !reply.Busy && reply.State != JobRunning {
 			return nil
 		}
-		req.Offset += int64(len(reply.Log))
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -398,30 +488,25 @@ func cancelRunnerLeg(runner runnerConfig, req runnerRequest) error {
 	}
 }
 
-func talkToRunner(runner runnerConfig, project, job string, args, inputs []string, req runnerRequest, rec *runnerRecord, snapshot **Snapshot, save func() error, unreachable time.Time) (runnerReply, bool, error) {
-	var reply runnerReply
-	cmd := runnerSSH(context.Background(), runner)
-	in, err := cmd.StdinPipe()
+// talkToRunner holds one connection until the job ends or the connection
+// fails. Each of its waits is bounded: a reply by the watchdog, a held lock by
+// runnerLockWait, a queue for the workspace by the reservation's lease, and
+// all of them by cancellation.
+func talkToRunner(runner runnerConfig, project, job string, args, inputs []string, req runnerRequest, rec *runnerRecord, snapshot **Snapshot, save func() error, unreachable time.Time) (reply runnerReply, failure bool, err error) {
+	c, err := dialRunner(context.Background(), runner)
 	if err != nil {
-		return reply, true, err
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		in.Close()
-		return reply, true, err
-	}
-	if err := cmd.Start(); err != nil {
 		return reply, false, err
 	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
+	defer func() { err = c.close(err) }()
+	cmd, in := c.cmd, c.in
+	var lockedSince time.Time
 	// Each exchange must make progress. This also bounds a live SSH
 	// connection whose WSL process is wedged and answers no requests.
 	firstWait := 30 * time.Second
 	if !unreachable.IsZero() {
-		firstWait = min(firstWait, max(0, runnerWait-time.Since(unreachable)))
+		// The last attempt still gets long enough for ssh to connect or
+		// say why not (ConnectTimeout is 8 s).
+		firstWait = min(firstWait, max(10*time.Second, runnerWait-time.Since(unreachable)))
 	}
 	watchdog := time.AfterFunc(firstWait, func() { _ = cmd.Process.Kill() })
 	defer watchdog.Stop()
@@ -431,18 +516,25 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 			req.Action = "cancel"
 		}
 		req.Offset = rec.Offset
+		if rec.LogCut {
+			req.Offset = runnerSkipLog
+		}
+		if abandonedBeforeStart(job, rec) {
+			return runnerReply{State: JobCancelled}, false, nil
+		}
 		if err := sendRunnerFrame(in, &req); err != nil {
 			return reply, false, err
 		}
-		reply = runnerReply{}
-		if err := readRunnerFrame(out, &reply); err != nil {
+		if err := c.receive(&reply); err != nil {
 			return reply, errors.Is(err, errRunnerReply), err
 		}
 		if reply.Error != "" {
 			return reply, true, fmt.Errorf("runner replied %q", reply.Error)
 		}
 		if reply.Reclaimed {
-			fmt.Fprintln(os.Stderr, "cv: runner reclaimed a workspace whose coordinator stopped checking in")
+			if err := rec.keep(os.Stdout, []byte("cv: runner reclaimed a workspace whose coordinator stopped checking in\n")); err != nil {
+				return reply, true, err
+			}
 		}
 		if reply.State == "" && !reply.Busy {
 			if req.Action == "cancel" {
@@ -479,30 +571,40 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 			if err := sendRunnerFrame(in, &req); err != nil {
 				return reply, false, err
 			}
-			reply = runnerReply{}
-			if err := readRunnerFrame(out, &reply); err != nil {
+			if err := c.receive(&reply); err != nil {
 				return reply, errors.Is(err, errRunnerReply), err
 			}
 			if len(reply.Need) > 0 {
 				if err := sendRunnerBlobs(in, project, *snapshot, reply.Need); err != nil {
 					return reply, !errors.Is(err, errRunnerWrite), err
 				}
-				reply = runnerReply{}
-				if err := readRunnerFrame(out, &reply); err != nil {
+				if err := c.receive(&reply); err != nil {
 					return reply, errors.Is(err, errRunnerReply), err
 				}
 			}
 			if reply.Error != "" {
 				return reply, true, fmt.Errorf("runner replied %q", reply.Error)
 			}
+			if reply.Busy {
+				rec.Started = false // refused, so nothing started
+			}
 		}
 		watchdog.Reset(30 * time.Second)
-		if len(reply.Log) > 0 {
-			n, err := os.Stdout.Write(reply.Log)
-			if err != nil {
+		if len(reply.Log) > 0 && !rec.LogCut {
+			final := reply.State != "" && reply.State != JobRunning
+			text, used := escapeRunnerOutput(reply.Log, final)
+			if err := rec.keep(os.Stdout, text); err != nil {
 				return reply, true, err
 			}
-			rec.Offset += int64(n)
+			rec.Offset += int64(used)
+		}
+		switch {
+		case !reply.Locked:
+			lockedSince = time.Time{}
+		case lockedSince.IsZero():
+			lockedSince = time.Now()
+		case time.Since(lockedSince) >= runnerLockWait:
+			return reply, true, fmt.Errorf("the workspace lock has been held for %s; a cv process on the runner is stuck", runnerLockWait)
 		}
 		if reply.Busy {
 			rec.State = "waiting for workspace"
@@ -519,7 +621,7 @@ func talkToRunner(runner runnerConfig, project, job string, args, inputs []strin
 		case JobDone, JobFailed, JobCancelled, JobInterrupted:
 			return reply, false, nil
 		}
-		if len(reply.Log) == runnerLogChunk {
+		if len(reply.Log) == runnerLogChunk && !rec.LogCut {
 			continue // a backlog can be read without waiting a poll interval
 		}
 		time.Sleep(runnerPoll)

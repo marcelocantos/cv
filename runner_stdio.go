@@ -17,11 +17,19 @@ import (
 )
 
 const (
-	runnerLogChunk = 64 << 10
+	runnerLogChunk      = 64 << 10
+	runnerHeartbeat     = 5 * time.Second
+	runnerSyncRetention = 24 * time.Hour
+)
+
+var (
 	// Allow a full coordinator reconnect window, including two polls, before replacing a live reservation.
 	runnerWorkspaceLease = runnerWait + 2*runnerPoll
-	runnerHeartbeat      = 5 * time.Second
-	runnerSyncRetention  = 24 * time.Hour
+	// A stale reservation is reclaimed only after this much further silence
+	// has been watched. One watched interval counts for at most
+	// runnerObservationGap, so sleep and clock jumps add next to nothing.
+	runnerReclaimGrace   = time.Minute
+	runnerObservationGap = 5 * time.Second
 )
 
 // ServeRunnerStdio is invoked by SSH using the runner owner's command. All
@@ -65,7 +73,11 @@ func ServeRunnerStdio(root string, in io.Reader, out io.Writer) error {
 type runnerSyncRecord struct {
 	Bytes   int64
 	Seconds float64
-	Leased  bool `json:"leased,omitempty"`
+	// Set on a reservation that has outlived its lease: the heartbeat it
+	// stopped at, the last look at it, and the silence watched since.
+	StaleMtime time.Time     `json:"stale_mtime,omitzero"`
+	Looked     time.Time     `json:"looked,omitzero"`
+	Silence    time.Duration `json:"silence_ns,omitempty"`
 }
 
 func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.Reader, out io.Writer) (runnerReply, error) {
@@ -91,7 +103,7 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 	defer lock.Close()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return runnerReply{Busy: true}, nil
+			return runnerReply{Busy: true, Locked: true}, nil
 		}
 		return reply, err
 	}
@@ -128,33 +140,21 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 					return reply, errors.New("active submission belongs to a different runner workspace")
 				}
 				if st.State == JobRunning {
-					info, err := os.Stat(activePath)
+					abandoned, silence, err := reservationAbandoned(activePath, filepath.Join(slot, active+".json"))
 					if err != nil {
 						return reply, err
 					}
-					if time.Since(info.ModTime()) < runnerWorkspaceLease {
-						return runnerReply{Busy: true}, nil
-					}
-					// A v1 job that predates heartbeats may still have a live coordinator.
-					// Give it a full lease from the first time we see the old reservation.
-					activeRecord := filepath.Join(slot, active+".json")
-					var prior runnerSyncRecord
-					if err := readJSONFile(activeRecord, &prior); err != nil && !errors.Is(err, os.ErrNotExist) {
-						return reply, err
-					}
-					if !prior.Leased {
-						now := time.Now()
-						if err := os.Chtimes(activePath, now, now); err != nil {
-							return reply, err
-						}
-						prior.Leased = true
-						if err := writeJSONFile(activeRecord, &prior); err != nil {
-							return reply, err
-						}
+					if !abandoned {
 						return runnerReply{Busy: true}, nil
 					}
 					if err := CancelJob(id); err != nil {
 						return reply, fmt.Errorf("reclaiming runner workspace from job %s: %w", id, err)
+					}
+					// After the cancel: the job no longer writes its log.
+					if err := appendToFile(filepath.Join(dir, "log"), fmt.Sprintf(
+						"cv: cancelled: this runner reclaimed the job's workspace for a later job. Its coordinator had not checked in for over %s, the last %s of that watched.\n",
+						runnerWorkspaceLease, silence.Round(time.Second))); err != nil {
+						return reply, err
 					}
 					reply.Reclaimed = true
 				}
@@ -178,7 +178,7 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		if err != nil {
 			return reply, err
 		}
-		if err := writeJSONFile(record, &runnerSyncRecord{Bytes: stats.FetchedBytes, Seconds: time.Since(start).Seconds(), Leased: true}); err != nil {
+		if err := writeJSONFile(record, &runnerSyncRecord{Bytes: stats.FetchedBytes, Seconds: time.Since(start).Seconds()}); err != nil {
 			return reply, err
 		}
 		// Publish the reservation before asking cv to start. If the reply
@@ -222,7 +222,8 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 			return reply, err
 		}
 		now := time.Now()
-		if now.Sub(info.ModTime()) >= runnerHeartbeat {
+		// Either direction: a clock set back must not silence the heartbeat.
+		if now.Sub(info.ModTime()).Abs() >= runnerHeartbeat {
 			if err := os.Chtimes(activePath, now, now); err != nil {
 				return reply, err
 			}
@@ -257,6 +258,45 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		reply.State = JobRunning // drain remaining bytes before the final verdict
 	}
 	return reply, nil
+}
+
+// reservationAbandoned decides whether a running job's reservation may be
+// taken. An old heartbeat alone proves nothing, since the clock jumps across
+// a sleep or a WSL resync and the owner has had no chance to check in. So the
+// silence must also be watched: looks by a waiting job add up, each interval
+// counting for at most runnerObservationGap, and any heartbeat starts over.
+func reservationAbandoned(activePath, recordPath string) (bool, time.Duration, error) {
+	info, err := os.Stat(activePath)
+	if err != nil {
+		return false, 0, err
+	}
+	now := time.Now()
+	if now.Sub(info.ModTime()) < runnerWorkspaceLease {
+		return false, 0, nil
+	}
+	var rec runnerSyncRecord
+	if err := readJSONFile(recordPath, &rec); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, 0, err
+	}
+	if rec.StaleMtime.Equal(info.ModTime()) {
+		rec.Silence += min(max(now.Sub(rec.Looked), 0), runnerObservationGap)
+	} else {
+		rec.StaleMtime, rec.Silence = info.ModTime(), 0
+	}
+	rec.Looked = now
+	if rec.Silence >= runnerReclaimGrace {
+		return true, rec.Silence, nil
+	}
+	return false, rec.Silence, writeJSONFile(recordPath, &rec)
+}
+
+func appendToFile(path, text string) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(text)
+	return errors.Join(err, f.Close())
 }
 
 // Old terminal jobs remain available in the ledger after their sync measurements expire.

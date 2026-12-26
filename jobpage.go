@@ -141,6 +141,11 @@ func parseSteps(r io.Reader, jobID string) (started, planned []string, err error
 		}
 		if !long && len(line) <= maxStepLineBytes {
 			t := bytes.TrimRight(line, "\r\n")
+			if bytes.HasPrefix(t, []byte("[")) {
+				if _, content, found := bytes.Cut(t, []byte("] ")); found {
+					t = content // cv prefixes output from each recipe with its rule name
+				}
+			}
 			switch {
 			case bytes.HasPrefix(t, resumed):
 				started, planned = nil, nil
@@ -470,7 +475,8 @@ var jobPageTemplate = template.Must(template.Must(template.New("job").Funcs(page
 {{template "gatecards" .Gates}}{{end}}
 <h2>Steps</h2>
 {{if .Steps}}<ol>{{range .Steps}}<li class="{{.State}}"><span class="m">{{mark .State}}</span><span>{{.Text}}</span><time>{{with .Started}}{{clock .}}{{end}}</time></li>{{end}}</ol>
-{{else}}<p class="muted">No steps reported. A detached command can report a step with <code>::step &lt;text&gt;</code>.</p>{{end}}
+{{else if .Runner}}<p class="muted">No steps: a runner job's log is the runner's word, so it marks none here.</p>
+{{else}}<p class="muted">No steps reported. A line <code>::step &lt;text&gt;</code> in the job's output starts one.</p>{{end}}
 <h2>Log (last {{len .Log}} lines)</h2>
 <pre>{{range .Log}}{{.}}
 {{end}}</pre>

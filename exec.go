@@ -722,19 +722,19 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 		return nil
 	}
 
-	// Determine output mode. Detached recipe output streams with its
-	// target prefix even in serial mode. It cannot mark page steps, and
+	// Determine output mode. Serial streams directly. Parallel output in a
+	// detached job streams too, each line prefixed with its target, so
 	// cv -log and -follow show a running node's output (🎯T4.6); at a
 	// terminal, parallel output is buffered and flushed whole when the
 	// recipe ends, so recipes' lines do not interleave.
 	serial := e.sem != nil && cap(e.sem) == 1
-	live := currentJobID != ""
+	live := !serial && currentJobID != ""
 	var stdout, stderr io.Writer
 	var outBuf, errBuf bytes.Buffer
 	var outLines, errLines *prefixedLines
 
 	switch {
-	case serial && !live:
+	case serial:
 		e.outputMu.Lock()
 		fmt.Fprint(os.Stderr, banner.String())
 		e.outputMu.Unlock()
