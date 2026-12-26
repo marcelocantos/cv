@@ -59,18 +59,49 @@ the owner's tree. A second workspace followed that copy.
 | (nothing) | Snapshot paths use actual directory-entry spelling. Sync checks case and Unicode aliases on the destination filesystem and refuses names it cannot represent before installation. |
 | (nothing) | If git fails, the snapshot fails. Listing every file instead would send the ignored ones. |
 
+## What may leave the machine
+
+Round 2 of the security review found that a list of secret-shaped names
+cannot be complete: 42 of 48 made-up secret files were still sent. The file
+set is now the guard, and the names are a tripwire behind it.
+
+- In a git tree: tracked files as they are on disk, intent-to-add included,
+  and untracked files that a declared input matches. Any other untracked,
+  unignored file fails the snapshot with its name (`UndeclaredFilesError`).
+  It does not fall back to running the goal locally.
+- With no repository: the declared inputs, and `ErrNothingDeclared` when
+  there are none. A pattern made only of wildcards declares nothing.
+- Directories are opened one name at a time from the parent's handle
+  (`pinned.go`), on the source and in the workspace, and before git runs in
+  one. `os.Root` follows a link that stays inside it even with `O_NOFOLLOW`.
+- `TreeBlobs` hands on a copy that has already matched the manifest's hash
+  and been searched for a private key.
+
+The table above was measured with the earlier file set, which sent every
+unignored file.
+
 ## Limits
 
 - The files are not read at one instant. Each entry is exact, but an edit to
   two files during the pass can be half in the snapshot.
 - A file that never stops changing fails the snapshot, by name.
 - An unowned file, directory or symlink in the way of an install fails the
-  sync. The record tracks prior ownership and uses a hard-link identity
-  witness to recover each new file that made it through installation.
+  sync, with one exception: a file or link standing where a directory of
+  previously installed files was is deleted, so the directory can return.
+  The record tracks prior ownership and uses a hard-link identity witness to
+  recover each new file that made it through installation.
 - The workspace and its external record are bound to the original
   directories. Existing prototype records without those identities
   require a new workspace. The existing directory and record can be kept.
+- Under WSL a workspace must be on ext4. A Windows drive (`/mnt/c`) is
+  refused.
+- A workspace file is restored to mode 0644, or 0755 when the source file is
+  executable by its owner. The source's other mode bits are not carried.
+- A tree with no repository has nothing to say which files are the
+  project's. What it sends is what its declarations match, so a broad glob
+  such as `**/*.json` in a home directory sends every file it matches.
 - The filter withholds known credential names, files that start with a
   private-key header line (PEM, PGP, SSH2, PuTTY), and PEM bundles and JSON
-  documents that hold one anywhere. Other files can contain secrets: a key
-  quoted in source, in YAML or after a text preamble is sent.
+  documents that hold one anywhere. A tracked or declared file can still
+  carry a secret past it: a key quoted in source, in YAML or after a text
+  preamble, an age, JWK, WireGuard or DER key, or a token in any file.

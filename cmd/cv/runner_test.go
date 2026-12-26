@@ -27,7 +27,8 @@ func TestPortableGoalThroughDetachedRunner(t *testing.T) {
 	t.Setenv("SUBMITTER_MARKER", "kept-on-coordinator")
 
 	dir := m.project(`
-!remote [portable]:
+!remote [portable] [reads: data/*.txt .env]:
+    test -f data/untracked.txt
     test -z "$$SUBMITTER_MARKER"
     test ! -e .env
     printf 'remote %s\n' "$marker"
@@ -41,9 +42,27 @@ func TestPortableGoalThroughDetachedRunner(t *testing.T) {
     echo waiting-for-cancel
     sleep 60
 `)
-	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("fixture"), 0o600); err != nil {
-		t.Fatal(err)
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	gitDo := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	write(".env", "fixture")
+	write("data/untracked.txt", "declared, so it goes")
+	// The project tracks its cvfile; cv's own state is not part of it.
+	write(".gitignore", ".cv/\n")
+	gitDo("init", "-q")
+	gitDo("add", "cvfile", ".gitignore")
 	physicalDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +120,8 @@ func TestPortableGoalThroughDetachedRunner(t *testing.T) {
 	wait(submit("blocked"), 1, `rule "local" cannot run on a runner`)
 	first := submit("remote", "marker=explicit")
 	wait(first, 0, "remote explicit\n")
+	// Dispatch says what the goal's inputs name and it did not send.
+	wait(first, 0, `snapshot leaves out ".env", which the declared inputs name`)
 	if got := status(first); !strings.Contains(got, "test-runner") || !strings.Contains(got, "snapshot:") || strings.Contains(got, "sync:     0 bytes in") {
 		t.Fatalf("first remote status:\n%s", got)
 	}
@@ -109,7 +130,19 @@ func TestPortableGoalThroughDetachedRunner(t *testing.T) {
 	if got := status(second); !strings.Contains(got, "0 bytes in") {
 		t.Fatalf("unchanged tree transferred content:\n%s", got)
 	}
+	// The other goals declare nothing, so for them the file must be tracked.
+	refused := submit("bad")
+	wait(refused, 1, `"data/untracked.txt"`)
+	gitDo("add", "-N", "data/untracked.txt")
 	wait(submit("bad"), 1, "seeded-failure\n")
+	// A file neither tracked nor declared stops the dispatch by name.
+	write("stray.txt", "somebody's notes")
+	refused = submit("bad")
+	wait(refused, 1, `"stray.txt"`)
+	wait(refused, 1, "git add -N")
+	if err := os.Remove(filepath.Join(dir, "stray.txt")); err != nil {
+		t.Fatal(err)
+	}
 
 	id := submit("long")
 	t.Cleanup(func() { _ = m.cvWithSock(dir, socket, "-cancel", id).Run() })

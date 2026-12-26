@@ -4,7 +4,6 @@
 package cv
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -183,7 +182,9 @@ func readRunnerFrame(r io.Reader, value any) error {
 
 // RunRunnerLeg supervises one remote job inside the ordinary local detached
 // job. Every connection starts by looking up the same submission on the runner.
-func RunRunnerLeg(name, dir string, args []string) (int, error) {
+// inputs is what the goal declares it reads (Graph.DeclaredInputs): besides
+// what git tracks, it is all the snapshot may carry.
+func RunRunnerLeg(name, dir string, args, inputs []string) (int, error) {
 	runner, project, err := grantedRunner(name, dir)
 	if err != nil {
 		return 1, err
@@ -220,7 +221,7 @@ func RunRunnerLeg(name, dir string, args []string) (int, error) {
 		if err := writeJSONFile(recordPath, &rec); err != nil {
 			return 1, err
 		}
-		reply, failure, err := talkToRunner(runner, project, job, args, req, &rec, &snapshot, func() error {
+		reply, failure, err := talkToRunner(runner, project, job, args, inputs, req, &rec, &snapshot, func() error {
 			unreachable = time.Time{}
 			rec.UnreachableSince = time.Time{}
 			return writeJSONFile(recordPath, &rec)
@@ -271,7 +272,7 @@ func RunRunnerLeg(name, dir string, args []string) (int, error) {
 	}
 }
 
-func talkToRunner(runner runnerConfig, project, job string, args []string, req runnerRequest, rec *runnerRecord, snapshot **Snapshot, save func() error, unreachable time.Time) (runnerReply, bool, error) {
+func talkToRunner(runner runnerConfig, project, job string, args, inputs []string, req runnerRequest, rec *runnerRecord, snapshot **Snapshot, save func() error, unreachable time.Time) (runnerReply, bool, error) {
 	var reply runnerReply
 	cmd := exec.Command("ssh", "-T", "-S", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
@@ -329,7 +330,9 @@ func talkToRunner(runner runnerConfig, project, job string, args []string, req r
 			}
 			if *snapshot == nil {
 				var err error
-				*snapshot, err = TakeSnapshot(context.Background(), &SnapshotArgs{Dir: project})
+				// What the inputs name and cannot be sent goes to
+				// this job's log from here.
+				*snapshot, err = TakeSnapshot(context.Background(), &SnapshotArgs{Dir: project, Inputs: inputs})
 				if err != nil {
 					return reply, true, err
 				}
@@ -352,7 +355,7 @@ func talkToRunner(runner runnerConfig, project, job string, args []string, req r
 				return reply, false, err
 			}
 			if len(reply.Need) > 0 {
-				if err := sendRunnerBlobs(in, job, project, *snapshot, reply.Need); err != nil {
+				if err := sendRunnerBlobs(in, project, *snapshot, reply.Need); err != nil {
 					return reply, !errors.Is(err, errRunnerWrite), err
 				}
 				reply = runnerReply{}
@@ -394,12 +397,12 @@ func talkToRunner(runner runnerConfig, project, job string, args []string, req r
 	}
 }
 
-// Verify each blob before putting a byte on the wire. The source tree can
-// change between taking a snapshot and opening a blob. An on-disk spool
-// keeps large inputs from taking proportional memory.
+// sendRunnerBlobs writes the contents the runner asked for. TreeBlobs hands
+// over only a checked copy of each, so nothing else reaches the wire however
+// the tree has changed since the snapshot.
 var errRunnerWrite = errors.New("writing to runner")
 
-func sendRunnerBlobs(w io.Writer, job, dir string, snapshot *Snapshot, need []string) error {
+func sendRunnerBlobs(w io.Writer, dir string, snapshot *Snapshot, need []string) error {
 	entries := make(map[string]SnapshotEntry)
 	for _, e := range snapshot.Entries {
 		if e.Type == EntryFile {
@@ -415,37 +418,14 @@ func sendRunnerBlobs(w io.Writer, job, dir string, snapshot *Snapshot, need []st
 	}
 	blobs := snapshot.TreeBlobs(dir)
 	for _, digest := range need {
-		entry := entries[digest]
 		err := blobs.Fetch(context.Background(), []string{digest}, func(_ string, r io.Reader) error {
-			if entry.Size <= 1<<20 {
-				var data bytes.Buffer
-				if err := copyContent(&data, r, entry); err != nil {
-					return err
-				}
-				if _, err := data.WriteTo(w); err != nil {
-					return fmt.Errorf("%w: %v", errRunnerWrite, err)
-				}
-				return nil
-			}
-			f, err := os.CreateTemp(job, "runner-blob-")
-			if err != nil {
-				return err
-			}
-			defer os.Remove(f.Name())
-			defer f.Close()
-			if err := copyContent(f, r, entry); err != nil {
-				return err
-			}
-			if _, err := f.Seek(0, io.SeekStart); err != nil {
-				return err
-			}
-			if _, err := io.Copy(w, f); err != nil {
+			if _, err := io.Copy(w, r); err != nil {
 				return fmt.Errorf("%w: %v", errRunnerWrite, err)
 			}
 			return nil
 		})
 		if err != nil {
-			return fmt.Errorf("sending snapshot file %q: %w", entry.Path, err)
+			return fmt.Errorf("sending snapshot files: %w", err)
 		}
 	}
 	return nil

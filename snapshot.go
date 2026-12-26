@@ -362,7 +362,7 @@ func (s *Snapshot) markInputs(view *diskNames, inputs inputSet, listing *treeLis
 		if err != nil {
 			return err
 		}
-		w.Input = inputs.match(w.Path) || (entry != nil && entry.IsDir() && inputs.below(w.Path))
+		w.Input = inputs.match(w.Path) || (entry != nil && entry.IsDir() && inputs.namesInto(w.Path))
 	}
 	if !listing.git {
 		return nil
@@ -604,7 +604,12 @@ func gitOutput(ctx context.Context, dir *os.Root, args ...string) ([]byte, error
 	if snapshotHooks.git != nil {
 		snapshotHooks.git(dir.Name())
 	}
-	script := `[ "$(` + statInode + `)" = "$1" ] || exit 97; shift; exec git "$@"`
+	inode := "stat -c %i ." // GNU and busybox
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "netbsd", "openbsd", "dragonfly":
+		inode = "/usr/bin/stat -f %i ." // a GNU stat on PATH reads -f otherwise
+	}
+	script := `at=$(` + inode + `) || exit 98; [ "$at" = "$1" ] || exit 97; shift; exec git "$@"`
 	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", script, "cv-git", strconv.FormatUint(uint64(held.Ino), 10)}, argv...)...)
 	cmd.Dir = dir.Name()
 	cmd.Env = gitEnv()

@@ -16,13 +16,11 @@ import (
 // project declares it reads. This file is the second half.
 
 // DeclaredInputs is what the cvfile says building goals reads: the files
-// that prerequisites name and no rule makes, every [reads:] glob, and the
-// cvfile with its includes. It is what SnapshotArgs.Inputs takes.
+// that prerequisites name and no rule makes and every [reads:] glob, with
+// the cvfile and its includes. A cvfile that declares no file has declared
+// no set, and the result is empty. It is what SnapshotArgs.Inputs takes.
 func (g *Graph) DeclaredInputs(goals []string) ([]string, error) {
-	found := map[string]bool{"cvfile": true, "cvfile.baseline.json": true}
-	for _, include := range g.family.includes {
-		found[escapeGlob(filepath.ToSlash(include))] = true
-	}
+	found := map[string]bool{}
 	seen := map[string]bool{}
 	var visit func(g *Graph, target string, goal bool) error
 	visit = func(g *Graph, target string, goal bool) error {
@@ -67,6 +65,13 @@ func (g *Graph) DeclaredInputs(goals []string) ([]string, error) {
 		if err := visit(g, goal, true); err != nil {
 			return nil, fmt.Errorf("declared inputs of %s: %w", goal, err)
 		}
+	}
+	if len(found) == 0 {
+		return nil, nil
+	}
+	found["cvfile"], found["cvfile.baseline.json"] = true, true
+	for _, include := range g.family.includes {
+		found[escapeGlob(filepath.ToSlash(include))] = true
 	}
 	return slices.Sorted(maps.Keys(found)), nil
 }
@@ -129,19 +134,28 @@ func (s inputSet) match(p string) bool {
 // below reports whether some pattern can match a path inside dir.
 func (s inputSet) below(dir string) bool {
 	segs := strings.Split(dir, "/")
-	return slices.ContainsFunc(s.patterns, func(pat []string) bool {
-		for _, seg := range segs {
-			if len(pat) == 0 {
-				return false
-			}
-			if pat[0] == "**" {
-				return true
-			}
-			if ok, _ := filepath.Match(pat[0], seg); !ok {
-				return false
-			}
-			pat = pat[1:]
+	return slices.ContainsFunc(s.patterns, func(pat []string) bool { return matchesInside(pat, segs) })
+}
+
+// namesInto is below for what is worth reporting: a pattern that starts at
+// any depth ("**/*.go") does not ask for this directory in particular.
+func (s inputSet) namesInto(dir string) bool {
+	segs := strings.Split(dir, "/")
+	return slices.ContainsFunc(s.patterns, func(pat []string) bool { return pat[0] != "**" && matchesInside(pat, segs) })
+}
+
+func matchesInside(pat, dir []string) bool {
+	for _, seg := range dir {
+		if len(pat) == 0 {
+			return false
 		}
-		return len(pat) > 0
-	})
+		if pat[0] == "**" {
+			return true
+		}
+		if ok, _ := filepath.Match(pat[0], seg); !ok {
+			return false
+		}
+		pat = pat[1:]
+	}
+	return len(pat) > 0
 }

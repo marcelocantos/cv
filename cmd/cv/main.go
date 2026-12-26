@@ -377,7 +377,8 @@ func realMain() int {
 				fmt.Fprintln(os.Stderr, "cv: -on requires -d")
 				return 2
 			}
-			if err := run(*file, false, false, false, *jobs, *priority, false, false, false, false, false, "check", args); err != nil {
+			var inputs []string
+			if err := run(*file, false, false, false, *jobs, *priority, false, false, false, false, false, "check", &inputs, args); err != nil {
 				fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 				return 1
 			}
@@ -388,7 +389,7 @@ func realMain() int {
 			if *verbose {
 				remoteArgs = append(remoteArgs, "-v")
 			}
-			code, err := cv.RunRunnerLeg(*runner, project, append(remoteArgs, args...))
+			code, err := cv.RunRunnerLeg(*runner, project, append(remoteArgs, args...), inputs)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			}
@@ -513,7 +514,7 @@ func realMain() int {
 	if runnerWork {
 		mode = "runner"
 	}
-	if err := run(*file, *verbose, *force, *dryRun, *jobs, *priority, *why, *graph, *showState, *complete, *verify, mode, args); err != nil {
+	if err := run(*file, *verbose, *force, *dryRun, *jobs, *priority, *why, *graph, *showState, *complete, *verify, mode, nil, args); err != nil {
 		fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 		return 1
 	}
@@ -1097,7 +1098,7 @@ func formatJobPools(leases []cv.LeaseSnapshot) string {
 	return strings.Join(parts, ",")
 }
 
-func run(file string, verbose, force, dryRun bool, jobs, priority int, why, graph, showState, complete, verify bool, mode string, args []string) error {
+func run(file string, verbose, force, dryRun bool, jobs, priority int, why, graph, showState, complete, verify bool, mode string, inputs *[]string, args []string) error {
 	// Process command-line arguments: targets, configs, and variable overrides
 	vars := cv.NewVars()
 	var buildTargets []string
@@ -1239,7 +1240,8 @@ func run(file string, verbose, force, dryRun bool, jobs, priority int, why, grap
 			return err
 		}
 		if mode == "check" {
-			return nil
+			*inputs, err = g.DeclaredInputs(buildTargets)
+			return err
 		}
 	}
 

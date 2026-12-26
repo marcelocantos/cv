@@ -158,6 +158,10 @@ app: obj/a.o notes[1].txt
 	if !slices.Equal(got, want) {
 		t.Fatalf("declared = %q\nwant       %q", got, want)
 	}
+	// Naming the cvfile is not a declaration on its own.
+	if none, err := g.DeclaredInputs(nil); err != nil || len(none) != 0 {
+		t.Errorf("with no goal: %q, %v", none, err)
+	}
 	if _, err := g.DeclaredInputs([]string{"no-such-goal"}); err == nil {
 		t.Error("an unknown goal declared inputs")
 	}

@@ -1083,9 +1083,33 @@ its tools must keep their writes there.
 }
 ```
 
+**What is sent.** In a git tree: the tracked files as they are on disk
+(`git add -N` is enough to include a new one), and untracked files that the
+goal's declared inputs match: prerequisites no rule makes, `[reads: <glob>]`
+on any rule the goal reaches, the cvfile and its includes. Ignored files
+are not sent. A tree with no git repository sends only its declared inputs,
+and is refused if it declares none.
+
+```cvfile
+!test [portable] [reads: **/*.go testdata/**]:
+    go test ./...
+```
+
+**A dispatch that would leave files behind fails.** If any other untracked,
+unignored file exists, nothing is sent, the job fails, and its log names the
+files. cv does not quietly run the goal locally instead. Run `git add -N` on
+what the build needs, declare it, ignore the rest, or run without `-on`.
+
+Credential names and private-key headers are withheld even from tracked and
+declared files. The job log names each withheld file that the goal's inputs
+name. It is not a secret scanner: anything else tracked or declared is sent.
+
+A directory that turns into a link while a snapshot is read, or a file that
+changes before it is sent, fails the job. Submit it again.
+
 The runner evaluates the synced cvfile using its own toolchain, pools,
 and environment. Explicit `name=value` arguments travel with the goal.
-Keep credentials in withheld or ignored files and keep signing and
-publication in local goals. The runner keeps its build outputs. The
+Keep credentials in ignored files and keep signing and publication in local
+goals. The runner keeps its build outputs. The
 coordinator records which runner supplied the test result and how many
 source bytes moved. Unchanged source contents transfer zero bytes.

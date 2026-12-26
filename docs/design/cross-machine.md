@@ -332,16 +332,16 @@ A job that never places a leg takes no snapshot and costs nothing new.
 
 | Part | Rule |
 |---|---|
-| File set, git directory | Tracked files and unignored files, spelled as they are on disk. Git's index identifies submodules, which are listed in the same way. |
-| File set, no git | Every eligible file under the directory. Nested repositories are withheld. |
+| File set, git directory | Tracked files (intent-to-add included), and the untracked files that the goal's declared inputs match, spelled as they are on disk. Declared inputs are the prerequisites no rule makes and the `[reads:]` globs in the goal's graph, with the cvfile and its includes. Any other untracked file that git does not ignore fails the dispatch by name. Git's index identifies submodules, which are listed in the same way. |
+| File set, no git | The declared inputs only. A tree that declares none is refused. Nested repositories are withheld. |
 | Adjustments | `sync` statements in the cvfile add ignored paths the build needs (a vendored SDK) and drop paths it does not (raw assets). |
 | Withheld by the snapshot | `.git`, `.cv`, known credential names and paths, and private-key files known by their content (they start with a header line, or are a PEM bundle or JSON document holding one). OpenSSH filenames are matched exactly: `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk` and `id_ed25519_sk`. The broader policy includes cloud, registry and cluster configuration, keychains, tokens and environment files. |
 | Not carried, and reported | A git repository inside the tree that is not a submodule, a submodule that is not checked out, sockets and pipes. Empty directories are not carried, as in git. |
 | Entry | Path relative to the root with `/` separators, type (file, symlink), executable bit, size, SHA-256. Symlinks are recorded, not followed. |
 | Root | SHA-256 of the sorted manifest. The job records it; `cv -status ID` shows it. |
-| Consistency | Files are stat-ed again after hashing. One that changed during the pass is hashed again. |
+| Consistency | Files are stat-ed again after hashing. One that changed during the pass is hashed again. Each directory is opened from its parent's handle and must still be that directory, so a link swapped into the tree fails the snapshot. Each blob is checked against the manifest, and for a private key, before any byte of it is sent. |
 | Git facts | The leg's recipes see `CV_SNAPSHOT`, `CV_GIT_COMMIT` and `CV_GIT_DIRTY`. There is no repository on the runner. |
-| Report | The job log says how many files were sent and lists what was withheld, so a remote failure for a missing file is explained where it is read. |
+| Report | The job log names each withheld file that the goal's inputs name, with the reason (credential name, key header, ignored by git), and counts the rest. |
 
 Hashes and private-key classifications are remembered between jobs in a
 file, keyed by device, inode, change time, mtime and size. cv's own
@@ -525,9 +525,10 @@ Two keys must turn before a rule runs elsewhere: the project marks the rule
 |---|---|
 | Files in the snapshot of a granted project | Yes. |
 | Ignored files, `.git`, withheld names | No, unless the grant releases a name. |
+| Untracked files no input declares | No. The dispatch fails and names them. |
 | The submitting environment | No. A leg runs in the runner's own environment, plus cvfile variables (the cvfile is in the tree) and `name=value` arguments given to cv. Environment variable names in the grant's `env` list are the only others. |
 | Webhook tokens, T3 thread ids, the job's `-about` text | No. Notices are sent by the Mac. |
-| Credentials in project files | The snapshot withholds known names and recognized textual private-key headers. Arbitrary JSON, other text, and binary data may contain credentials outside that filter. Only grant a runner project trees it is trusted to read. |
+| Credentials in project files | The first guard is the file set: untracked files go only if declared, and ignored files never. The name and private-key-header rules apply on top, to tracked and declared files. A secret under another name that is tracked or declared is sent. Only grant a runner project trees it is trusted to read. |
 
 ### What a compromised runner can do
 
