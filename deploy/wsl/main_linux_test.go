@@ -5,13 +5,26 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/marcelocantos/cv"
+	"golang.org/x/sys/unix"
 )
+
+func birth(t *testing.T, path string) int64 {
+	t.Helper()
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_BTIME, &st); err != nil || st.Mask&unix.STATX_BTIME == 0 {
+		t.Fatalf("need filesystem birth time for %s: %v", path, err)
+	}
+	return st.Btime.Sec*1e9 + int64(st.Btime.Nsec)
+}
 
 func TestRestore(t *testing.T) {
 	base := t.TempDir()
@@ -37,7 +50,7 @@ func TestRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := func(dev, ino, pino uint64) []byte {
-		return []byte(fmt.Sprintf(`{"dir":%q,"directory":{"dev":%d,"ino":%d},"files":{"cached":{"id":{"dev":99,"ino":%d}},"gone":{"id":{"ino":1}}},"record_parent":{"dev":%d,"ino":%d}}`, tree, dev, ino, st.Ino, dev, pino))
+		return []byte(fmt.Sprintf(`{"dir":%q,"directory":{"dev":%d,"ino":%d},"directory_birth_ns":%d,"files":{"cached":{"id":{"dev":99,"ino":%d}},"gone":{"id":{"ino":1}}},"record_parent":{"dev":%d,"ino":%d},"record_parent_birth_ns":%d}`, tree, dev, ino, birth(t, tree), st.Ino, dev, pino, birth(t, slot)))
 	}
 	path := filepath.Join(slot, "tree.json")
 	valid := record(dir.Dev+1, dir.Ino, parent.Ino)
@@ -49,7 +62,7 @@ func TestRestore(t *testing.T) {
 		if err := os.WriteFile(path, bad, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := restore(base); err == nil {
+		if _, err := updateSlots(base, false); err == nil {
 			t.Fatal("accepted bad record")
 		}
 		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, bad) {
@@ -59,7 +72,7 @@ func TestRestore(t *testing.T) {
 	if err := os.WriteFile(path, record(dir.Dev+1, dir.Ino, parent.Ino), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := restore(base); err != nil || n != 1 {
+	if n, err := updateSlots(base, false); err != nil || n != 1 {
 		t.Fatal(n, err)
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, record(dir.Dev, dir.Ino, parent.Ino)) {
@@ -69,7 +82,7 @@ func TestRestore(t *testing.T) {
 	if err := os.WriteFile(path, current, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restore(base); err != nil {
+	if _, err := updateSlots(base, false); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(current, got) {
@@ -101,8 +114,37 @@ func TestReusedTreeInode(t *testing.T) {
 	if err := syscall.Lstat(filepath.Join(tree, "a"), &st); err != nil {
 		t.Fatal(err)
 	}
-	// Model reuse deterministically: both directory numbers agree, but
-	// the old b no longer occupies the recorded inode.
+	// The recreated file and both directories have exactly their recorded
+	// inode numbers. Model the old births independently of allocator luck.
+	treeBirth, parentBirth := birth(t, tree), birth(t, slot)
+	for name, times := range map[string][2]int64{
+		"full collision":   {treeBirth - 1, parentBirth},
+		"parent collision": {treeBirth, parentBirth - 1},
+		"legacy":           {},
+		"missing parent":   {treeBirth, 0},
+		"missing tree":     {0, parentBirth},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, dev := range []uint64{dir.Dev + 1, dir.Dev} {
+				b := []byte(fmt.Sprintf(`{"dir":%q,"directory":{"dev":%d,"ino":%d},"record_parent":{"dev":%d,"ino":%d},"directory_birth_ns":%d,"record_parent_birth_ns":%d,"files":{"a":{"id":{"dev":%d,"ino":%d}}}}`, tree, dev, dir.Ino, dev, parent.Ino, times[0], times[1], dev, st.Ino))
+				path := filepath.Join(slot, "tree.json")
+				if err := os.WriteFile(path, b, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := updateSlots(base, false); err == nil {
+					t.Errorf("accepted reused identities on device %d", dev)
+				}
+				if dev != dir.Dev || times != [2]int64{} {
+					if _, err := updateSlots(base, true); err == nil {
+						t.Error("anchored a changed device, partial record or changed birth")
+					}
+				}
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(b, got) {
+					t.Error("record changed", err)
+				}
+			}
+		})
+	}
 	for name, files := range map[string]string{
 		"replaced": fmt.Sprintf(`{"a":{"id":{"ino":%d}},"b":{"id":{"ino":%d}}}`, st.Ino, st.Ino),
 		"missing":  `{"gone":{"id":{"ino":1}}}`,
@@ -114,12 +156,115 @@ func TestReusedTreeInode(t *testing.T) {
 			if err := os.WriteFile(path, b, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := restore(base); err == nil {
+			if _, err := updateSlots(base, false); err == nil {
 				t.Error("rebound uncorroborated tree")
 			}
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(b, got) {
 				t.Error("record changed", err)
 			}
 		})
+	}
+}
+
+func TestAnchorAndRestoreDirtyWorkspace(t *testing.T) {
+	base, src := t.TempDir(), t.TempDir()
+	slot := filepath.Join(base, strings.Repeat("b", 64))
+	tree, path := filepath.Join(slot, "tree"), filepath.Join(slot, "tree.json")
+	if err := os.Mkdir(slot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := cv.OpenWorkspace(tree, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(path string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(src, "source"), []byte("original"))
+	s, err := cv.TakeSnapshot(t.Context(), &cv.SnapshotArgs{Dir: src, Inputs: []string{"source"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := &cv.SyncArgs{Snapshot: s, Blobs: s.TreeBlobs(src)}
+	if _, err := ws.Sync(t.Context(), args); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]json.RawMessage {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(b, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return fields
+	}
+	save := func(fields map[string]json.RawMessage) {
+		t.Helper()
+		b, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(path, b)
+	}
+	legacy := read()
+	delete(legacy, "directory_birth_ns")
+	delete(legacy, "record_parent_birth_ns")
+	legacy["future"] = json.RawMessage("123")
+	save(legacy)
+	if _, err := updateSlots(base, true); err != nil {
+		t.Fatal(err)
+	}
+	// Enrollment must survive a process exit before any further Sync.
+	fields := read()
+	for key, dir := range map[string]string{"directory_birth_ns": tree, "record_parent_birth_ns": slot} {
+		if string(fields[key]) != fmt.Sprint(birth(t, dir)) {
+			t.Fatalf("missing or wrong %s: %s", key, fields[key])
+		}
+	}
+	for key, raw := range legacy {
+		if !bytes.Equal(raw, fields[key]) {
+			t.Fatalf("anchor changed %s", key)
+		}
+	}
+	// Model a different previous device and a build which replaced the
+	// only tracked file. Its output must survive the next installation.
+	for _, key := range []string{"directory", "record_parent"} {
+		var id map[string]uint64
+		if err := json.Unmarshal(fields[key], &id); err != nil {
+			t.Fatal(err)
+		}
+		id["dev"]++
+		fields[key], err = json.Marshal(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(fields)
+	output := filepath.Join(tree, "output")
+	if err := os.Rename(filepath.Join(tree, "source"), output); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(tree, "source"), []byte("dirty"))
+	if _, err := updateSlots(base, false); err != nil {
+		t.Fatal(err)
+	}
+	ws, err = cv.OpenWorkspace(tree, path)
+	if err != nil || ws.Root() != s.RootHash {
+		t.Fatal("lost warm snapshot", err)
+	}
+	if stats, err := ws.Sync(t.Context(), args); err != nil || stats.Written != 1 {
+		t.Fatal("did not restore dirty source", stats, err)
+	}
+	if stats, err := ws.Sync(t.Context(), args); err != nil || stats.FetchedBytes != 0 || stats.Written != 0 {
+		t.Fatal("unchanged workspace went cold", stats, err)
+	}
+	if b, err := os.ReadFile(output); err != nil || string(b) != "original" {
+		t.Fatal("lost build output", err)
 	}
 }

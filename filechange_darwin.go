@@ -25,5 +25,9 @@ func directoryBirth(root *os.Root) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return info.Sys().(*syscall.Stat_t).Birthtimespec.Nano(), nil
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, nil
+	}
+	return st.Birthtimespec.Nano(), nil
 }

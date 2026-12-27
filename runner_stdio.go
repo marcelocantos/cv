@@ -136,7 +136,7 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 				if err != nil {
 					return reply, err
 				}
-				if st.Dir != tree {
+				if st.Dir != tree && st.Dir != coldRunnerTree(slot, active) {
 					return reply, errors.New("active submission belongs to a different runner workspace")
 				}
 				if st.State == JobRunning {
@@ -163,11 +163,20 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		if req.Action != "start" {
 			return reply, nil
 		}
-		if err := pruneRunnerRecords(slot, active, req.Submission, time.Now()); err != nil {
+		ws, err := OpenWorkspace(tree, filepath.Join(slot, "tree.json"))
+		if errors.Is(err, errBirthUnavailable) {
+			// Never reclaim a tree we can't identify. An exclusive new
+			// directory also keeps an interrupted attempt out of reuse.
+			tree = coldRunnerTree(slot, req.Submission)
+			if err := os.Mkdir(filepath.Dir(tree), 0o700); err != nil {
+				return reply, fmt.Errorf("creating a fresh runner workspace: %w", err)
+			}
+			ws, err = OpenWorkspace(tree, filepath.Join(filepath.Dir(tree), "tree.json"))
+		}
+		if err != nil {
 			return reply, err
 		}
-		ws, err := OpenWorkspace(tree, filepath.Join(slot, "tree.json"))
-		if err != nil {
+		if err := pruneRunnerRecords(slot, active, req.Submission, time.Now()); err != nil {
 			return reply, err
 		}
 		start := time.Now()
@@ -213,7 +222,7 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 	if err != nil {
 		return reply, err
 	}
-	if st.Dir != tree {
+	if st.Dir != tree && st.Dir != coldRunnerTree(slot, req.Submission) {
 		return reply, errors.New("submission belongs to a different runner workspace")
 	}
 	if active == req.Submission && st.State == JobRunning {
@@ -258,6 +267,10 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		reply.State = JobRunning // drain remaining bytes before the final verdict
 	}
 	return reply, nil
+}
+
+func coldRunnerTree(slot, submission string) string {
+	return filepath.Join(slot, "cold-"+submission, "tree")
 }
 
 // reservationAbandoned decides whether a running job's reservation may be

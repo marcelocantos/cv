@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -29,7 +30,7 @@ const (
 
 func main() {
 	if len(os.Args) != 2 {
-		fail(errors.New("expected boot, restore, check or serve"))
+		fail(errors.New("expected boot, anchor, restore, check or serve"))
 	}
 	switch os.Args[1] {
 	case "boot":
@@ -46,15 +47,15 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-	case "restore", "check", "serve":
+	case "anchor", "restore", "check", "serve":
 		if os.Geteuid() == 0 {
 			fail(errors.New("run as cv"))
 		}
-		if os.Args[1] == "restore" {
+		if os.Args[1] == "restore" || os.Args[1] == "anchor" {
 			if err := requiredSlots(); err != nil {
 				fail(err)
 			}
-			n, err := restore(slots)
+			n, err := updateSlots(slots, os.Args[1] == "anchor")
 			if err != nil {
 				fail(err)
 			}
@@ -164,18 +165,30 @@ func health() (string, error) {
 	}
 }
 
-func localDir(path string) (syscall.Stat_t, error) {
-	var st, root syscall.Stat_t
+type directory struct {
+	Dev, Ino uint64
+	Birth    int64
+}
+
+func localDir(path string) (directory, error) {
+	var root syscall.Stat_t
 	if err := syscall.Stat("/", &root); err != nil {
-		return st, err
+		return directory{}, err
 	}
-	if err := syscall.Lstat(path, &st); err != nil {
-		return st, fmt.Errorf("%s: %w", path, err)
+	var st unix.Statx_t
+	const need = unix.STATX_TYPE | unix.STATX_INO | unix.STATX_BTIME
+	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, need, &st); err != nil {
+		return directory{}, fmt.Errorf("%s: %w", path, err)
 	}
-	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Dev != root.Dev {
-		return st, fmt.Errorf("%s is not a directory on the verified root", path)
+	dev := unix.Mkdev(st.Dev_major, st.Dev_minor)
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || dev != root.Dev {
+		return directory{}, fmt.Errorf("%s is not a directory on the verified root", path)
 	}
-	return st, nil
+	birth := time.Unix(st.Btime.Sec, int64(st.Btime.Nsec)).UnixNano()
+	if st.Mask&need != need || birth == 0 {
+		return directory{}, fmt.Errorf("%s lacks a stable directory identity; use a fresh workspace", path)
+	}
+	return directory{Dev: dev, Ino: st.Ino, Birth: birth}, nil
 }
 
 var slotName = regexp.MustCompile("^[0-9a-f]{64}$")
@@ -212,7 +225,7 @@ func requiredSlots() error {
 	return nil
 }
 
-func restore(base string) (int, error) {
+func updateSlots(base string, anchor bool) (int, error) {
 	if _, err := localDir(base); err != nil {
 		return 0, err
 	}
@@ -227,7 +240,7 @@ func restore(base string) (int, error) {
 		if !slotName.MatchString(e.Name()) {
 			return 0, fmt.Errorf("unexpected workspace %q", e.Name())
 		}
-		if err := refresh(filepath.Join(base, e.Name())); err != nil {
+		if err := refresh(filepath.Join(base, e.Name()), anchor); err != nil {
 			return 0, fmt.Errorf("%s: %w", e.Name(), err)
 		}
 	}
@@ -239,7 +252,7 @@ type identity struct {
 	Ino uint64
 }
 
-func refresh(slot string) error {
+func refresh(slot string, anchor bool) error {
 	parent, err := localDir(slot)
 	if err != nil {
 		return err
@@ -261,7 +274,7 @@ func refresh(slot string) error {
 	if err != nil {
 		return err
 	}
-	next, err := rebind(b, tree, dir, parent)
+	next, err := rebind(b, tree, dir, parent, anchor)
 	if err != nil || next == nil {
 		return err
 	}
@@ -282,15 +295,24 @@ func refresh(slot string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(slot)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
-func rebind(b []byte, tree string, dir, parent syscall.Stat_t) ([]byte, error) {
+func rebind(b []byte, tree string, dir, parent directory, anchor bool) ([]byte, error) {
 	var rec struct {
-		Dir       string
-		Directory identity
-		Parent    identity `json:"record_parent"`
-		Files     map[string]struct{ ID identity }
+		Dir         string
+		Directory   identity
+		Parent      identity `json:"record_parent"`
+		DirBirth    int64    `json:"directory_birth_ns"`
+		ParentBirth int64    `json:"record_parent_birth_ns"`
 	}
 	if err := json.Unmarshal(b, &rec); err != nil {
 		return nil, err
@@ -298,36 +320,29 @@ func rebind(b []byte, tree string, dir, parent syscall.Stat_t) ([]byte, error) {
 	if rec.Dir != tree || rec.Directory.Ino != dir.Ino || rec.Parent.Ino != parent.Ino || rec.Directory.Dev == 0 || rec.Directory.Dev != rec.Parent.Dev {
 		return nil, errors.New("tree.json path, inode or device pair mismatch; inspect workspace before reuse")
 	}
-	if rec.Directory.Dev == dir.Dev {
-		return nil, nil
+	// Only explicit enrolment on a verified, idle installation may
+	// introduce both anchors. Boot never learns them, even on the same
+	// device: ext4 can recycle every inode in the manifest.
+	if dir.Birth == 0 || parent.Birth == 0 || dir.Dev != parent.Dev {
+		return nil, errors.New("cannot verify live workspace identities")
 	}
-	// ext4 can reuse a removed tree's inode. Require independent evidence
-	// inside the tree before granting Sync ownership on a new device.
-	root, err := os.OpenRoot(tree)
-	if err != nil {
-		return nil, err
+	if anchor && rec.Directory.Dev != dir.Dev {
+		return nil, errors.New("cannot anchor after a device change; use a fresh workspace")
 	}
-	defer root.Close()
-	matched := false
-	for name, cached := range rec.Files {
-		if !fs.ValidPath(name) {
-			return nil, fmt.Errorf("invalid cached path %q", name)
-		}
-		info, err := root.Lstat(name)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+	if rec.DirBirth == 0 && rec.ParentBirth == 0 && anchor {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(b, &fields); err != nil {
 			return nil, err
 		}
-		st := info.Sys().(*syscall.Stat_t)
-		if !info.Mode().IsRegular() || st.Dev != dir.Dev || st.Ino != cached.ID.Ino {
-			return nil, fmt.Errorf("cached file %q changed identity; inspect workspace before reuse", name)
-		}
-		matched = true
+		fields["directory_birth_ns"] = json.RawMessage(fmt.Sprint(dir.Birth))
+		fields["record_parent_birth_ns"] = json.RawMessage(fmt.Sprint(parent.Birth))
+		return json.Marshal(fields)
 	}
-	if !matched {
-		return nil, errors.New("no surviving cached file confirms workspace identity")
+	if rec.DirBirth != dir.Birth || rec.ParentBirth != parent.Birth {
+		return nil, errors.New("missing or mismatched directory creation times; inspect workspace before reuse")
+	}
+	if rec.Directory.Dev == dir.Dev {
+		return nil, nil
 	}
 	// Preserve unknown fields and all file cache entries. Old file device
 	// numbers naturally miss the cache on the first sync.

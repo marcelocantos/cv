@@ -1043,8 +1043,38 @@ func TestSnapshotUsesSubmoduleWorkingTreeSpelling(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWithoutBirthIsSingleUse(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		ws := newWorkspace(t)
+		// Model the fresh, recordless state returned on a filesystem
+		// without birth times, even on hosts where they are available.
+		must(t, os.Remove(ws.statePath))
+		ws.record = nil
+		ws.state.DirBirth, ws.state.ParentBirth = 0, 0
+		if !errors.Is(ws.state.checkBirth(0, 0), errBirthUnavailable) {
+			t.Fatal("accepted missing birth times")
+		}
+		src := t.TempDir()
+		put(t, src, "file", "source")
+		want := "source"
+		if occupied {
+			want = "foreign"
+			put(t, ws.Dir(), "file", want)
+		} else {
+			syncTo(t, ws, src)
+		}
+		if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: take(t, t.TempDir())}); err == nil {
+			t.Fatal("reused a nonempty workspace without birth times")
+		}
+		got, err := os.ReadFile(filepath.Join(ws.Dir(), "file"))
+		if err != nil || string(got) != want {
+			t.Fatalf("lost %q: %q, %v", want, got, err)
+		}
+	}
+}
+
 func TestWorkspaceIdentityEvidence(t *testing.T) {
-	for _, change := range []string{"path", "tree birth", "parent birth", "record contents"} {
+	for _, change := range []string{"path", "tree birth", "parent birth", "legacy", "missing tree birth", "missing parent birth", "record contents"} {
 		t.Run(change, func(t *testing.T) {
 			ws := newWorkspace(t)
 			src := t.TempDir()
@@ -1057,6 +1087,13 @@ func TestWorkspaceIdentityEvidence(t *testing.T) {
 				ws.state.DirBirth++
 			case "parent birth":
 				ws.state.ParentBirth++
+			case "legacy":
+				// An earlier hook may already have rewritten both devices.
+				ws.state.DirBirth, ws.state.ParentBirth = 0, 0
+			case "missing tree birth":
+				ws.state.DirBirth = 0
+			case "missing parent birth":
+				ws.state.ParentBirth = 0
 			case "record contents":
 				must(t, os.WriteFile(ws.statePath, []byte("{}"), 0600))
 			}
@@ -1065,7 +1102,7 @@ func TestWorkspaceIdentityEvidence(t *testing.T) {
 				must(t, err)
 				must(t, os.WriteFile(ws.statePath, data, 0600))
 				if _, err := OpenWorkspace(ws.dir, ws.statePath); err == nil {
-					t.Fatal("reopened a mismatched workspace")
+					t.Error("reopened a mismatched workspace")
 				}
 				if change == "path" {
 					return
@@ -1074,7 +1111,7 @@ func TestWorkspaceIdentityEvidence(t *testing.T) {
 				must(t, err)
 			}
 			if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: take(t, t.TempDir())}); err == nil {
-				t.Fatal("accepted stale ownership")
+				t.Error("accepted stale ownership")
 			}
 			got, err := os.ReadFile(filepath.Join(ws.dir, "owned"))
 			if err != nil || string(got) != "keep" {

@@ -134,6 +134,41 @@ func TestPortableGoalThroughDetachedRunner(t *testing.T) {
 	if got := status(second); !strings.Contains(got, "0 bytes in") {
 		t.Fatalf("unchanged tree transferred content:\n%s", got)
 	}
+	// An older boot hook could have already updated both device numbers.
+	// A later dispatch must not delete a file on that evidence alone.
+	records, err := filepath.Glob(filepath.Join(runner, "workspaces", "*", "tree.json"))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("runner records %q: %v", records, err)
+	}
+	record := records[0]
+	original, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(original, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "directory_birth_ns")
+	delete(fields, "record_parent_birth_ns")
+	legacy, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "data", "untracked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	wait(submit("bad"), 1, "workspace record lacks directory creation times")
+	if got, err := os.ReadFile(filepath.Join(filepath.Dir(record), "tree", "data", "untracked.txt")); err != nil || string(got) != "declared, so it goes" {
+		t.Fatalf("runner changed an unverified tree: %q, %v", got, err)
+	}
+	if err := os.WriteFile(record, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write("data/untracked.txt", "declared, so it goes")
 	// The other goals declare nothing, so for them the file must be tracked.
 	refused := submit("bad")
 	wait(refused, 1, `"data/untracked.txt"`)

@@ -116,6 +116,10 @@ func OpenWorkspace(dir, statePath string) (*Workspace, error) {
 			break
 		}
 	}
+	dirBirth, parentBirth, err := workspaceBirths(root, records)
+	if err != nil {
+		return nil, err
+	}
 	if record == nil {
 		left, err := fs.ReadDir(root.FS(), ".")
 		if err != nil {
@@ -124,16 +128,20 @@ func OpenWorkspace(dir, statePath string) (*Workspace, error) {
 		if len(left) > 0 {
 			return nil, fmt.Errorf("workspace %s holds files with no record at %s", dir, statePath)
 		}
-		ws.state = workspaceState{Dir: dir, DirID: dirID, ParentID: parentID}
-	} else if ws.state.Dir != dir || ws.state.DirID != dirID || ws.state.ParentID != parentID {
-		return nil, fmt.Errorf("workspace %s and record %s have different directory identities; use a new workspace", dir, statePath)
-	}
-	if err := ws.state.checkBirth(root, records); err != nil {
-		return nil, err
-	}
-	if record == nil {
-		if err := ws.save(records); err != nil {
+		ws.state = workspaceState{Dir: dir, DirID: dirID, ParentID: parentID, DirBirth: dirBirth, ParentBirth: parentBirth}
+		// Without birth times only a fresh installation is safe. Leave
+		// the record absent so Sync must prove the tree is still empty.
+		if dirBirth != 0 && parentBirth != 0 {
+			if err := ws.save(records); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if err := ws.state.checkBirth(dirBirth, parentBirth); err != nil {
 			return nil, err
+		}
+		if ws.state.Dir != dir || ws.state.DirID != dirID || ws.state.ParentID != parentID {
+			return nil, fmt.Errorf("workspace %s and record %s have different directory identities; use a new workspace", dir, statePath)
 		}
 	}
 	for _, p := range ws.state.Paths {
@@ -153,22 +161,29 @@ func OpenWorkspace(dir, statePath string) (*Workspace, error) {
 	return ws, nil
 }
 
-// Unlike ctime, creation time survives recipe writes. Older records and
-// filesystems without birth times lack this extra check. Remember the
-// first observed values in memory and persist them on the next save.
-func (s *workspaceState) checkBirth(root, records *os.Root) error {
+var errBirthUnavailable = errors.New("filesystem lacks directory creation times; use a fresh workspace")
+
+func workspaceBirths(root, records *os.Root) (int64, int64, error) {
 	dir, err := directoryBirth(root)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	parent, err := directoryBirth(records)
-	if err != nil {
-		return err
+	return dir, parent, err
+}
+
+// Unlike ctime, creation time survives recipe writes. Never learn it
+// from a tree whose ownership depends on the very record being checked.
+func (s *workspaceState) checkBirth(dir, parent int64) error {
+	if dir == 0 || parent == 0 {
+		return errBirthUnavailable
 	}
-	if (s.DirBirth != 0 && s.DirBirth != dir) || (s.ParentBirth != 0 && s.ParentBirth != parent) {
+	if s.DirBirth == 0 || s.ParentBirth == 0 {
+		return errors.New("workspace record lacks directory creation times; use a fresh workspace")
+	}
+	if s.DirBirth != dir || s.ParentBirth != parent {
 		return errors.New("workspace or record directory creation time changed")
 	}
-	s.DirBirth, s.ParentBirth = dir, parent
 	return nil
 }
 
@@ -434,8 +449,22 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 	if id != ws.state.DirID || parentID != ws.state.ParentID {
 		return nil, fmt.Errorf("workspace or record directory was replaced")
 	}
-	if err := ws.state.checkBirth(root, records); err != nil {
-		return nil, err
+	if ws.record == nil {
+		left, err := fs.ReadDir(root.FS(), ".")
+		if err != nil {
+			return nil, err
+		}
+		if len(left) != 0 {
+			return nil, errBirthUnavailable
+		}
+	} else {
+		dirBirth, parentBirth, err := workspaceBirths(root, records)
+		if err != nil {
+			return nil, err
+		}
+		if err := ws.state.checkBirth(dirBirth, parentBirth); err != nil {
+			return nil, err
+		}
 	}
 	if err := ws.checkRecord(records); err != nil {
 		return nil, err
