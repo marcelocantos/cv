@@ -35,6 +35,7 @@ stop by hand.
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -44,6 +45,62 @@ from pathlib import Path
 
 SCHEMA_OLD, SCHEMA_NEW = 9, 10
 AGENTS = ["com.marcelocantos.cvd", "com.marcelocantos.cv-observe", "com.marcelocantos.cv-jobfacts"]
+LAUNCH_TIMEOUT = 30
+LAUNCH_POLL = 0.25
+DOMAIN = f"gui/{os.getuid()}"
+
+
+def launchctl(*args, deadline, missing_ok=False):
+    remaining = deadline - time.monotonic()
+    try:
+        result = subprocess.run(["launchctl", *args], capture_output=True, text=True,
+                                timeout=max(0, remaining))
+    except subprocess.TimeoutExpired:
+        die(f"launchctl {' '.join(args)} timed out within the {LAUNCH_TIMEOUT}s transition")
+    if result.returncode:
+        if missing_ok and "Could not find service" in result.stderr:
+            return None
+        die(f"launchctl {' '.join(args)} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def agent_state(label, deadline):
+    # None means unloaded. A timer may be loaded without a running process.
+    info = launchctl("print", f"{DOMAIN}/{label}", deadline=deadline, missing_ok=True)
+    if info is None:
+        return None
+    match = re.search(r"^\s*pid = ([1-9][0-9]*)$", info, re.MULTILINE)
+    return int(match[1]) if match else 0
+
+
+def wait_agent(label, deadline, *, stopping, pid=0):
+    # bootout can return before the label disappears. Remember the process
+    # even if launchd drops the label before the process exits.
+    pids = {pid} if pid else set()
+    while True:
+        current = agent_state(label, deadline)
+        if stopping:
+            if current:
+                pids.add(current)
+            for old in list(pids):
+                try:
+                    os.kill(old, 0)  # existence check only
+                except ProcessLookupError:
+                    pids.remove(old)
+                except PermissionError:
+                    pass  # still alive
+            if current is None and not pids:
+                return
+            pending = f"bootout (loaded={current is not None}, remaining pids={sorted(pids)})"
+        else:
+            if current or (current == 0 and label == "com.marcelocantos.cv-observe"):
+                return
+            pending = "bootstrap (waiting for launchd to load and start the agent)"
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(LAUNCH_POLL, remaining))
+        if time.monotonic() >= deadline:
+            die(f"{label}: timed out after {LAUNCH_TIMEOUT}s waiting for {pending}")
 
 
 def die(msg):
@@ -151,8 +208,7 @@ class Cutover:
         return [j for j in jobs if j.get("state") == "running"]
 
     def loaded(self, label):
-        r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"], capture_output=True, text=True)
-        return r.returncode == 0
+        return agent_state(label, time.monotonic() + LAUNCH_TIMEOUT) is not None
 
     # -- steps -------------------------------------------------------------
 
@@ -214,18 +270,19 @@ class Cutover:
             if self.apply:
                 self.run([cv, "-cancel", job], check=False)
         if not self.private:
+            deadline = time.monotonic() + LAUNCH_TIMEOUT
+            stopping = {}
             for label in AGENTS:
-                if not self.loaded(label):
+                pid = agent_state(label, deadline)
+                if pid is None:
                     say(f"{label}: not loaded")
                     continue
                 say(f"{'stopping' if self.apply else 'would stop'} {label} (launchctl bootout)")
                 if self.apply:
-                    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], check=False)
-            if self.apply:
-                time.sleep(2)
-                left = [label for label in AGENTS if self.loaded(label)]
-                if left:
-                    die(f"still loaded after bootout: {', '.join(left)}")
+                    launchctl("bootout", f"{DOMAIN}/{label}", deadline=deadline)
+                    stopping[label] = pid
+            for label, pid in stopping.items():
+                wait_agent(label, deadline, stopping=True, pid=pid)
         if self.apply:
             sock = self.state / "cvd.sock"
             say(f"ok: stopped{'' if not sock.exists() else f'  (note: {sock} is still there; a stopped cvd leaves none)'}")
@@ -324,18 +381,22 @@ class Cutover:
         if self.private:
             say(f"rehearsal: start it by hand:  {self.staged('cv-jobfacts')} -cv {self.staged('cv')} -state {self.state}")
         else:
+            deadline = time.monotonic() + LAUNCH_TIMEOUT
             for label in ("com.marcelocantos.cvd", "com.marcelocantos.cv-jobfacts", "com.marcelocantos.cv-observe"):
                 plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
-                if self.loaded(label):
+                if agent_state(label, deadline) is not None:
                     say(f"{label}: loaded")
                 elif not plist.exists():
                     say(f"{label}: no {plist} (deploy/{label}.plist is its template)")
                     if label != "com.marcelocantos.cv-observe":
                         die(f"install {plist} first")
+                    continue
                 else:
                     say(f"{'starting' if self.apply else 'would start'} {label} (launchctl bootstrap)")
                     if self.apply:
-                        subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)], check=False)
+                        launchctl("bootstrap", DOMAIN, str(plist), deadline=deadline)
+                if self.apply:
+                    wait_agent(label, deadline, stopping=False)
         if not self.apply:
             say("would then wait for jobfacts.db to say the feed is level")
             return

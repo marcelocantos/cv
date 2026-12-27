@@ -25,6 +25,7 @@ GOWORK = off
     tree=$$(git rev-parse 'HEAD^{tree}')
     dirty=$$(git status --porcelain --untracked-files=no -- . ':!bullseye.yaml' | wc -l | tr -d ' ')
     $go run ./cmd/cv -baseline-check
+    python3 -B scripts/upgrade_schema_10_test.py
     # cv-jobfacts (jobfacts/) is a module of its own, so ./... does not
     # reach it. Its suite runs beside this one, not after it: the two share
     # nothing (each cv-jobfacts test has a registry of its own). Its output
