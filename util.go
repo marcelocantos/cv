@@ -3,10 +3,8 @@
 
 package cv
 
-import "os/exec"
-
 func runShellCapture(cmd string) (string, error) {
-	out, err := exec.Command("sh", "-c", cmd).Output()
+	out, err := shellCommand(cmd).Output()
 	if err != nil {
 		return "", err
 	}

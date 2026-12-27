@@ -577,6 +577,69 @@ delivery). Inside a T3 Code thread (`T3CODE_THREAD_ID` and
 `T3CODE_CLI_PATH`), cv notifies the thread automatically unless
 `--webhook` or `--no-notify` is set.
 
+### Guarded jobs: a job submitted from inside a sandbox stays guarded
+
+cvd runs outside every sandbox. A job handed to it from inside one would
+otherwise run with the whole account's write access, which is how a test
+binary three processes below a command removed a home folder on
+2026-12-24. So `cv -d` asks the kernel whether it is itself inside a
+sandbox (macOS; no variable is consulted) and, if it is, marks the
+submission `guarded`. `CV_GUARDED=1` asks for the same from outside one.
+Nothing in the environment takes the mark off.
+
+A guarded job starts every command (recipes, `[scan:]`, `[fingerprint:]`,
+`[until:]` checks, shell captures, and a command after `--`) through the
+guard shell instead of `sh`. The guard shell is
+[safesh](https://github.com/marcelocantos/doit/blob/master/docs/safesh.md):
+it reads bash, starts each program under a kernel write guard built from
+the owner's folder list, and refuses a removal or a redirection outside
+it. The path is `~/.config/safesh/safesh` under the account's home folder
+(from the user database, not `$HOME`), or the one given to
+`cv --daemon --guard-shell PATH`. It is never taken from the submission.
+
+- `cv -d` prints `job N is guarded`, `cv -status N` shows a `guard` line,
+  `-status -json` and `cv_job` carry `"guarded": true`, and the job's log
+  opens with the guard shell's path.
+- The mark is kept in the job's record, so a resumed job is guarded too.
+  It only ever goes toward guarded: `cv -resume` from inside a sandbox
+  carries the requester's state as a submission does, and a job resumed
+  from inside one is guarded from then on, whoever submitted it.
+- With no guard shell at that path, a guarded job is refused and no job
+  is recorded. A cvd from before this feature is refused the job too
+  (restart it), because it would drop the mark.
+- Client and cvd name a protocol number in every start and resume
+  request. cvd refuses a request without the current one (HTTP 426), so
+  an older `cv` still on `PATH` fails with a message instead of starting
+  an unmarked job: upgrade every `cv` on `PATH` together with cvd.
+- What cv does for a guarded job itself goes through the guard shell
+  too: removing a failed target's output or a stale depfile (one the
+  guard shell refuses is left in place, and the job's log says so),
+  making a target's folder, and starting `git` and the T3 notice client.
+  Before writing `.cv` state or a baseline in the project, cv asks the
+  guard shell (`--may-write`) whether a command could write there.
+- A guarded job cannot run on a remote runner (`-on`): a runner has no
+  guard shell of the owner's. It is refused.
+- With no cvd running, `cv -d` starts the job itself, inside the sandbox
+  it was submitted from, and still through the guard shell.
+- A recipe that starts a sandbox of its own (`sandbox-exec`, SwiftPM,
+  Jevons's `scripts/sandbox.py`) fails under the guard with
+  `sandbox_apply: Operation not permitted`, because macOS does not nest
+  them. The owner lists that exact command, for that project, in
+  safesh's policy (`unguarded_commands`), and it then runs outside the
+  guard as it would when typed.
+- The recipe is read as bash by the guard shell's own interpreter, not
+  by `/bin/sh`. `$PIPESTATUS` is the known difference.
+
+What this does not do: the mark is set by the `cv` client. A process
+inside a sandbox that speaks to `cvd.sock` itself and names the protocol
+number submits an unmarked job. That is a way out for a program that
+looks for one, not a mistake a test makes; closing it needs cvd to ask
+the kernel about its peer. The job registry (`~/.local/state/cv`) and
+the `cv` binary are writable from inside safesh's guard, so a program
+there can also rewrite a job's record or replace `cv`. A job submitted
+from outside any sandbox is not guarded (target T79 is the guard for
+every job).
+
 ### Start and wait: `cv -d -wait`
 
 `cv -d -wait target` starts the job detached, prints its id, waits for

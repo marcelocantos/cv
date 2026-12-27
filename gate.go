@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -444,7 +443,7 @@ func (e *Executor) passGate(rule *resolvedRule) error {
 func runGateCheck(ctx context.Context, check string, env []string) bool {
 	ctx, cancel := context.WithTimeout(ctx, gateCheckTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", check)
+	cmd := shellCommandContext(ctx, check)
 	cmd.Env = env
 	cmd.Stdin = nil
 	cmd.Stdout = io.Discard

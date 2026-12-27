@@ -39,6 +39,9 @@ var outsideWorld = []string{
 	"CLAUDE_CODE_SESSION_ID",
 	"CODEX_THREAD_ID",
 	"CV_JOB_ID",
+	// A job the suite submits is guarded only where a test asks.
+	"CV_GUARDED",
+	"CV_GUARD_SHELL",
 }
 
 func TestMain(m *testing.M) {

@@ -23,7 +23,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -361,7 +360,7 @@ func sendNotice(p *pendingNotice, payload *JobNoticePayload) (permanent bool, er
 	case NotifyWebhook:
 		return sendWebhookNotice(p.target, p.token, payload)
 	case NotifyT3:
-		return sendT3Notice(p.cliPath, p.target, payload)
+		return sendT3Notice(p.jobID, p.cliPath, p.target, payload)
 	default:
 		return true, fmt.Errorf("unknown notification kind %q", p.kind)
 	}
@@ -402,11 +401,11 @@ func sendWebhookNotice(rawURL, token string, payload *JobNoticePayload) (permane
 	}
 }
 
-func sendT3Notice(cliPath, threadID string, payload *JobNoticePayload) (permanent bool, err error) {
+func sendT3Notice(jobID, cliPath, threadID string, payload *JobNoticePayload) (permanent bool, err error) {
 	if cliPath == "" || threadID == "" {
 		return true, fmt.Errorf("missing t3 cli path or thread id")
 	}
-	return sendT3Text(cliPath, threadID, formatT3Message(payload))
+	return sendT3Text(jobID, cliPath, threadID, formatT3Message(payload))
 }
 
 // notifyT3Context bounds one t3 thread send. A test replaces it to cut a
@@ -417,10 +416,18 @@ var notifyT3Context = func() (context.Context, context.CancelFunc) {
 
 // sendT3Text sends one message to a T3 thread with `t3 thread send`. A busy
 // thread gets it as its next turn.
-func sendT3Text(cliPath, threadID, msg string) (permanent bool, err error) {
+//
+// cliPath is a path the job's submitter gave, and whoever delivers the
+// notice (the job, cvd, a waiter) starts it. For a guarded job that
+// start goes through the guard shell, like every other command of the
+// job (guard.go).
+func sendT3Text(jobID, cliPath, threadID, msg string) (permanent bool, err error) {
 	ctx, cancel := notifyT3Context()
 	defer cancel()
-	cmd := exec.CommandContext(ctx, cliPath, "thread", "send", threadID, msg)
+	cmd, err := commandForJob(ctx, jobID, []string{cliPath, "thread", "send", threadID, msg})
+	if err != nil {
+		return true, err
+	}
 	// A client stopped at the timeout may leave children holding its
 	// output open; stop waiting for them after this long.
 	cmd.WaitDelay = notifyT3PipeGrace

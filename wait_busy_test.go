@@ -238,7 +238,7 @@ func TestResumingAStalledJobWithALiveRunnerIsRefused(t *testing.T) {
 	if _, err := l.db.Exec(`UPDATE lease SET expires_up_ms = 0 WHERE id = ?`, lease); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := resumeJobProcess("/nonexistent/cv", "1", false); !errors.Is(err, errJobRunning) {
+	if _, _, err := resumeJobProcess("/nonexistent/cv", "1", false, false); !errors.Is(err, errJobRunning) {
 		t.Fatalf("resume of a stalled job with a live runner: %v, want errJobRunning", err)
 	}
 	if n, err := l.Launches(jobPool("1")); err != nil || n != 1 {

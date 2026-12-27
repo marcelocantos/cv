@@ -7,7 +7,6 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -71,7 +70,7 @@ func ResolveSupportLedger() SupportLedger {
 		return l
 	}
 	l.Found = true
-	out, err := exec.Command("git", "-C", dir, "config", "--get", "remote.origin.url").Output()
+	out, err := argvCommand([]string{"git", "-C", dir, "config", "--get", "remote.origin.url"}).Output()
 	origin := strings.TrimSuffix(strings.TrimSpace(string(out)), ".git")
 	l.Verified = err == nil && (strings.HasSuffix(origin, "/"+cvRepo) || strings.HasSuffix(origin, ":"+cvRepo))
 	if !l.Verified {

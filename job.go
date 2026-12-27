@@ -64,6 +64,9 @@ type Job struct {
 	// submitted from. A job recorded before cv kept it gets it from Env
 	// when read.
 	Origin *JobOrigin `json:"origin,omitempty"`
+	// Guarded says the job was submitted from inside a sandbox, so every
+	// attempt runs its commands through the guard shell (guard.go).
+	Guarded bool `json:"guarded,omitempty"`
 }
 
 // errJobNotClaimed marks a job directory whose submission key the ledger
@@ -184,6 +187,8 @@ type StartJobArgs struct {
 	// cv -d sets it, because a request the daemon received but did not
 	// answer is retried locally.
 	Submission string
+	// Guarded marks a job submitted from inside a sandbox (guard.go).
+	Guarded bool
 }
 
 // StartJob registers a new job and starts it. It returns once the job's
@@ -209,6 +214,16 @@ func StartJob(args *StartJobArgs) (*Job, error) {
 // of the same submission got there first, it returns that job and a nil
 // cmd, and launches nothing.
 func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
+	if args.Guarded {
+		// Before anything is recorded: a guarded job that cannot be
+		// guarded leaves no job behind.
+		if args.Runner != "" {
+			return nil, nil, 0, errRunnerGuarded
+		}
+		if _, err := guardShellPath(); err != nil {
+			return nil, nil, 0, err
+		}
+	}
 	home, err := JobsHome()
 	if err != nil {
 		return nil, nil, 0, err
@@ -255,6 +270,7 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		About:      args.About,
 		Meta:       args.Meta,
 		Origin:     jobOriginFromEnv(args.Env),
+		Guarded:    args.Guarded,
 	}
 	// The record and its notice are written before the key is claimed, so
 	// a job that owns its key always has them, and whoever finishes a
@@ -280,7 +296,7 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 			// The start that claimed the key may have died before
 			// launching. Then this start launches it; if that start is
 			// alive, the ledger lets only one of the two launch.
-			return launchNeverStarted(args.Exe, owner)
+			return launchNeverStarted(args.Exe, owner, args.Guarded)
 		}
 		if afterSubmissionClaimed != nil {
 			afterSubmissionClaimed()
@@ -305,7 +321,7 @@ var afterSubmissionClaimed func()
 // launchNeverStarted launches job id if it has never been started, and
 // returns the job. The cmd is nil when the job had already been launched,
 // by this or any other process.
-func launchNeverStarted(exe, id string) (*Job, *exec.Cmd, int64, error) {
+func launchNeverStarted(exe, id string, guarded bool) (*Job, *exec.Cmd, int64, error) {
 	dir, err := jobDir(id)
 	if err != nil {
 		return nil, nil, 0, err
@@ -328,6 +344,10 @@ func launchNeverStarted(exe, id string) (*Job, *exec.Cmd, int64, error) {
 	if launches > 0 {
 		return &job, nil, 0, nil
 	}
+	// This start launches it, so this start's caller counts too, and so
+	// does this process: a waiter inside a sandbox that finishes a
+	// launch launches a guarded job.
+	job.Guarded = job.Guarded || guarded || SubmitterGuarded()
 	cmd, leaseID, err := launchJobProcess(exe, dir, &job, 1)
 	if errors.Is(err, errAttemptTaken) {
 		return &job, nil, 0, nil
@@ -346,6 +366,19 @@ func launchNeverStarted(exe, id string) (*Job, *exec.Cmd, int64, error) {
 // launchers that saw the same history cannot both start the job, even
 // one after the other.
 func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64, error) {
+	// Resolved here, by the launcher, on every attempt: never taken from
+	// the job's own environment. Empty for a job that is not guarded, so
+	// a value in the submitted environment counts for nothing.
+	guard := ""
+	if job.Guarded {
+		if job.Runner != "" {
+			return nil, 0, errRunnerGuarded
+		}
+		var err error
+		if guard, err = guardShellPath(); err != nil {
+			return nil, 0, err
+		}
+	}
 	ledger, err := OpenLedger("")
 	if err != nil {
 		return nil, 0, err
@@ -420,6 +453,7 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 		jobDirEnv+"="+dir,
 		jobLeaseEnv+"="+strconv.FormatInt(leaseID, 10),
 		jobTokenEnv+"="+token,
+		guardShellEnv+"="+guard,
 	)
 	cmd.Stdout = log
 	cmd.Stderr = log
@@ -455,6 +489,13 @@ func EnterJob() (finish func(exitCode int)) {
 	// is never mistaken for the job supervisor.
 	os.Unsetenv(jobDirEnv)
 	os.Unsetenv(jobLeaseEnv)
+	// A guarded job: every command this process starts goes through the
+	// guard shell. Said once in the job's log, which is where a failure
+	// under the guard will be read.
+	if guardShell = os.Getenv(guardShellEnv); guardShell != "" {
+		fmt.Fprintf(os.Stderr, "cv: guarded job (submitted from inside a sandbox): commands run through %s\n", guardShell)
+	}
+	os.Unsetenv(guardShellEnv)
 
 	jobID := filepath.Base(dir)
 	currentJobID = jobID
@@ -824,7 +865,7 @@ func WaitJob(exe, id string) (*JobStatus, error) {
 	if _, err := jobDir(id); err != nil {
 		return nil, err
 	}
-	_, cmd, _, err := launchNeverStarted(exe, id)
+	_, cmd, _, err := launchNeverStarted(exe, id, false)
 	if err != nil {
 		return nil, err
 	}
@@ -965,8 +1006,11 @@ func CancelJob(id string) error {
 
 // ResumeJob starts a job again from its stored description. A running job
 // is refused; any other state is accepted, so a failed job can be retried.
-func ResumeJob(exe, id string) error {
-	cmd, _, err := resumeJobProcess(exe, id, false)
+//
+// guarded says the caller is inside a sandbox (SubmitterGuarded): the
+// job then runs under the guard from now on, whatever its record said.
+func ResumeJob(exe, id string, guarded bool) error {
+	cmd, _, err := resumeJobProcess(exe, id, false, guarded)
 	if err != nil {
 		return err
 	}
@@ -975,8 +1019,9 @@ func ResumeJob(exe, id string) error {
 
 // ResumeInterrupted starts every interrupted job again and returns their
 // ids. A job another process resumes first is skipped, not started twice.
-func ResumeInterrupted(exe string) ([]string, error) {
-	cmds, err := resumeInterruptedProcesses(exe)
+// guarded is as for ResumeJob.
+func ResumeInterrupted(exe string, guarded bool) ([]string, error) {
+	cmds, err := resumeInterruptedProcesses(exe, guarded)
 	if err != nil {
 		return nil, err
 	}
@@ -996,7 +1041,7 @@ type resumedJob struct {
 	leaseID int64
 }
 
-func resumeInterruptedProcesses(exe string) ([]resumedJob, error) {
+func resumeInterruptedProcesses(exe string, guarded bool) ([]resumedJob, error) {
 	jobs, err := ListJobs()
 	if err != nil {
 		return nil, err
@@ -1006,7 +1051,7 @@ func resumeInterruptedProcesses(exe string) ([]resumedJob, error) {
 		if j.State != JobInterrupted {
 			continue
 		}
-		cmd, leaseID, err := resumeJobProcess(exe, j.ID, true)
+		cmd, leaseID, err := resumeJobProcess(exe, j.ID, true, guarded)
 		if errors.Is(err, errAttemptTaken) || errors.Is(err, errJobNotInterrupted) || errors.Is(err, errJobRunning) {
 			continue
 		}
@@ -1029,7 +1074,11 @@ var errJobNotInterrupted = errors.New("job is no longer interrupted")
 // starts the job only if it is interrupted. The launch is the one after
 // the launches counted here, so of two resumers that counted the same
 // history, one starts the job.
-func resumeJobProcess(exe, id string, onlyInterrupted bool) (*exec.Cmd, int64, error) {
+//
+// guarded says who asked: a resume from inside a sandbox makes the job
+// guarded, and the record keeps that for every later attempt. Nothing
+// here, and nothing a requester can say, takes the mark off.
+func resumeJobProcess(exe, id string, onlyInterrupted, guarded bool) (*exec.Cmd, int64, error) {
 	dir, err := jobDir(id)
 	if err != nil {
 		return nil, 0, err
@@ -1059,6 +1108,7 @@ func resumeJobProcess(exe, id string, onlyInterrupted bool) (*exec.Cmd, int64, e
 		return nil, 0, errJobNotInterrupted
 	}
 	job := st.Job
+	job.Guarded = job.Guarded || guarded
 	return launchJobProcess(exe, dir, &job, launches+1)
 }
 

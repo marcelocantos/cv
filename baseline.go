@@ -209,7 +209,9 @@ func baselineAt(path, rev string) (*Baseline, error) {
 }
 
 func baselineGit(path string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", filepath.Dir(path), "--literal-pathspecs"}, args...)...)
+	// Through the guard shell in a guarded job: git is found on the
+	// submitted PATH (guard.go).
+	cmd := argvCommand(append([]string{"git", "-C", filepath.Dir(path), "--literal-pathspecs"}, args...))
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -403,7 +405,7 @@ func orEmpty(b *Baseline) *Baseline {
 func countVolume(dir, command string) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd := shellCommandContext(ctx, command)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -577,6 +579,9 @@ func UpdateBaseline(args *BaselineUpdateArgs) error {
 func writeBaseline(path string, b *Baseline) error {
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
+		return err
+	}
+	if err := ownFolder(filepath.Dir(path)); err != nil {
 		return err
 	}
 	return os.WriteFile(path, append(data, '\n'), 0o644)

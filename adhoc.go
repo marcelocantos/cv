@@ -41,7 +41,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 		return 1, fmt.Errorf("missing command after --")
 	}
 	if args.Pool == "" && args.Needs.Empty() {
-		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
+		cmd := argvCommand(args.Argv)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -136,7 +136,7 @@ func RunAdhocCommand(args *AdhocCommandArgs) (int, error) {
 	}()
 
 	if pool == "" {
-		cmd := exec.Command(args.Argv[0], args.Argv[1:]...)
+		cmd := argvCommand(args.Argv)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -186,11 +186,7 @@ func runLeasedCommand(argv []string, lease *Lease, token string, implicit bool) 
 	default:
 	}
 	script := "# cv-lease=" + token + "\n\"$@\"\nexit $?"
-	shArgs := make([]string, 0, len(argv)+3)
-	shArgs = append(shArgs, "-c", script, "sh")
-	shArgs = append(shArgs, argv...)
-
-	cmd := exec.Command("sh", shArgs...)
+	cmd := shellCommand(script, append([]string{"sh"}, argv...)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

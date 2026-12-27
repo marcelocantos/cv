@@ -101,10 +101,20 @@ type daemonStartReq struct {
 	Meta   map[string]string `json:"meta,omitempty"`
 	// Submission makes the start idempotent (StartJobArgs.Submission).
 	Submission string `json:"submission,omitempty"`
+	// Guarded marks a job submitted from inside a sandbox (guard.go).
+	Guarded bool `json:"guarded,omitempty"`
+	// Guard is the client's guardProtocol. A request without it comes
+	// from a cv that cannot say Guarded, and is refused.
+	Guard int `json:"guard,omitempty"`
 }
 
 type daemonResumeReq struct {
 	IDs []string `json:"ids,omitempty"`
+	// Guarded says the resume was asked for from inside a sandbox: every
+	// job it starts is guarded from then on, whatever its record said.
+	Guarded bool `json:"guarded,omitempty"`
+	// Guard is the client's guardProtocol, as on a start.
+	Guard int `json:"guard,omitempty"`
 }
 
 type daemonResumeResp struct {
@@ -112,6 +122,9 @@ type daemonResumeResp struct {
 }
 
 type daemonHealthResp struct {
+	// Guard is guardProtocol in a cvd that keeps a submission's guarded
+	// mark. One without it would run the job unguarded.
+	Guard          int    `json:"guard,omitempty"`
 	RunnerProtocol int    `json:"runner_protocol,omitempty"`
 	OK             bool   `json:"ok"`
 	PID            int    `json:"pid"`
@@ -313,7 +326,8 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 }
 
 func (d *daemonState) resumeInterrupted() {
-	resumed, _ := resumeInterruptedProcesses(d.exe)
+	// cvd's own resume: each job as its record says.
+	resumed, _ := resumeInterruptedProcesses(d.exe, false)
 	for _, r := range resumed {
 		go d.reapWorker(r.id, r.leaseID, r.cmd)
 	}
@@ -321,6 +335,7 @@ func (d *daemonState) resumeInterrupted() {
 
 func (d *daemonState) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeDaemonJSON(w, http.StatusOK, daemonHealthResp{
+		Guard:          guardProtocol,
 		RunnerProtocol: runnerProtocol,
 		OK:             true,
 		PID:            os.Getpid(),
@@ -336,6 +351,10 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 	var req daemonStartReq
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
+		return
+	}
+	if req.Guard != guardProtocol {
+		writeDaemonJSON(w, http.StatusUpgradeRequired, daemonErrorResp{Error: errProtocol(req.Guard)})
 		return
 	}
 	if err := ValidateJobAbout(req.About); err != nil {
@@ -361,6 +380,7 @@ func (d *daemonState) handleStart(w http.ResponseWriter, r *http.Request) {
 		Meta:   req.Meta,
 
 		Submission: req.Submission,
+		Guarded:    req.Guarded,
 	})
 	if err != nil {
 		writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
@@ -382,9 +402,13 @@ func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
 		writeDaemonJSON(w, http.StatusBadRequest, daemonErrorResp{Error: err.Error()})
 		return
 	}
+	if req.Guard != guardProtocol {
+		writeDaemonJSON(w, http.StatusUpgradeRequired, daemonErrorResp{Error: errProtocol(req.Guard)})
+		return
+	}
 	resumed := make([]string, 0, len(req.IDs))
 	if len(req.IDs) == 0 {
-		started, err := resumeInterruptedProcesses(d.exe)
+		started, err := resumeInterruptedProcesses(d.exe, req.Guarded)
 		for _, r := range started {
 			go d.reapWorker(r.id, r.leaseID, r.cmd)
 			resumed = append(resumed, r.id)
@@ -397,7 +421,7 @@ func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, id := range req.IDs {
-		cmd, leaseID, err := resumeJobProcess(d.exe, id, false)
+		cmd, leaseID, err := resumeJobProcess(d.exe, id, false, req.Guarded)
 		if err != nil {
 			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 			return
@@ -514,6 +538,23 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 	if _, err := os.Stat(sockPath); err != nil {
 		return nil, false, nil
 	}
+	if args.Guarded {
+		// A cvd that does not know the mark would drop it and run the job
+		// outside any guard. Ask first; a cvd that does not answer is
+		// treated as absent, and the job then starts from this process,
+		// inside the sandbox it was submitted from.
+		client := daemonHTTPClient(sockPath, daemonStartTimeout)
+		resp, err := client.Get("http://cvd/health")
+		if err != nil {
+			return nil, false, nil
+		}
+		var health daemonHealthResp
+		err = json.NewDecoder(resp.Body).Decode(&health)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || health.Guard != guardProtocol {
+			return nil, true, errors.New("this job was submitted from inside a sandbox and must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
+		}
+	}
 	if args.Runner != "" {
 		client := daemonHTTPClient(sockPath, daemonStartTimeout)
 		resp, err := client.Get("http://cvd/health")
@@ -538,6 +579,8 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 		Meta:   args.Meta,
 
 		Submission: args.Submission,
+		Guarded:    args.Guarded,
+		Guard:      guardProtocol,
 	})
 	if err != nil {
 		return nil, false, err
@@ -576,8 +619,10 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 }
 
 // TryDaemonResumeJobs asks cv -daemon to resume interrupted jobs (or ids)
-// if a daemon is running.
-func TryDaemonResumeJobs(ids []string) (resumed []string, ok bool, err error) {
+// if a daemon is running. guarded says the caller is inside a sandbox:
+// the jobs it resumes then run under the guard, whatever their records
+// say.
+func TryDaemonResumeJobs(ids []string, guarded bool) (resumed []string, ok bool, err error) {
 	sockPath, err := DaemonSocketPath()
 	if err != nil {
 		return nil, false, nil
@@ -585,7 +630,24 @@ func TryDaemonResumeJobs(ids []string) (resumed []string, ok bool, err error) {
 	if _, err := os.Stat(sockPath); err != nil {
 		return nil, false, nil
 	}
-	body, err := json.Marshal(daemonResumeReq{IDs: ids})
+	if guarded {
+		// A cvd from before this would not read the caller's state and
+		// would resume the job as its record says, outside any guard. As
+		// for a start: ask first, and a cvd that does not answer is
+		// treated as absent.
+		client := daemonHTTPClient(sockPath, daemonStartTimeout)
+		resp, err := client.Get("http://cvd/health")
+		if err != nil {
+			return nil, false, nil
+		}
+		var health daemonHealthResp
+		err = json.NewDecoder(resp.Body).Decode(&health)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || health.Guard != guardProtocol {
+			return nil, true, errors.New("this resume was asked for from inside a sandbox, so the jobs must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
+		}
+	}
+	body, err := json.Marshal(daemonResumeReq{IDs: ids, Guarded: guarded, Guard: guardProtocol})
 	if err != nil {
 		return nil, false, err
 	}

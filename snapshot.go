@@ -629,7 +629,13 @@ func gitOutput(ctx context.Context, dir *os.Root, args ...string) ([]byte, error
 		identity = "/usr/bin/stat -f %d:%i ." // a GNU stat on PATH reads -f otherwise
 	}
 	script := `at=$(` + identity + `) || exit 98; [ "$at" = "$1" ] || exit 97; shift; exec git "$@"`
-	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", script, "cv-git", fmt.Sprintf("%d:%d", held.Dev, held.Ino)}, argv...)...)
+	// The script's shell is the guard shell in a guarded job: git is
+	// found on the submitted PATH (guard.go).
+	shell := "/bin/sh"
+	if guardShell != "" {
+		shell = guardShell
+	}
+	cmd := exec.CommandContext(ctx, shell, append([]string{"-c", script, "cv-git", fmt.Sprintf("%d:%d", held.Dev, held.Ino)}, argv...)...)
 	cmd.Dir = dir.Name()
 	cmd.Env = gitEnv()
 	var stderr bytes.Buffer
