@@ -5,12 +5,15 @@ package cv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 )
 
 // A guarded job is one submitted from inside a sandbox. cvd runs outside
@@ -25,14 +28,29 @@ import (
 // the owner's folder list.
 //
 // The mark travels with the submission and is kept in the job record,
-// so a resumed job is guarded too. The guard shell is never taken from
+// so a resumed job is guarded too. A resume carries its requester's
+// state as a submission does, and the mark only ever goes on: a job
+// resumed from inside a sandbox is guarded from then on, and nothing
+// takes the mark off. The guard shell is never taken from
 // the submission or its environment: the process that launches the job
 // (cvd, or the submitter itself when no cvd is running) resolves it.
 // A guarded job with no guard shell does not start.
 
-// guardProtocol is reported by /health. A cvd without it drops the
-// mark, so a client refuses to hand such a cvd a guarded job.
-const guardProtocol = 1
+// guardProtocol is the version of what client and cvd say to each
+// other about the guard. /health reports it, and every start and resume
+// request carries it.
+//
+//   - A cvd that does not report this number would drop the mark, or
+//     resume a job without asking who resumes it, so a client inside a
+//     sandbox refuses to hand it a job.
+//   - A request that does not carry this number comes from a cv that
+//     does not say whether its caller is inside a sandbox, so cvd
+//     refuses it: an old cv on PATH fails loudly instead of running its
+//     job unguarded.
+//
+// 1 marked a submission. 2 also carries the requester's state on a
+// resume, and is required on every request.
+const guardProtocol = 2
 
 // guardShellEnv hands a job's process the guard shell, set last by
 // launchJobProcess so nothing in the submitted environment can stand in
@@ -55,10 +73,145 @@ var guardShellOverride string
 // jobs with, in place of the default.
 func SetGuardShell(path string) { guardShellOverride = path }
 
-// SubmitterGuarded reports whether a job submitted by this process must
-// run under the guard: the process is inside a sandbox, or asked.
+// SubmitterGuarded reports whether a job this process submits or
+// resumes must run under the guard: the process is inside a sandbox, or
+// asked.
 func SubmitterGuarded() bool {
 	return insideSandbox() || os.Getenv(GuardedEnv) == "1"
+}
+
+// errProtocol is cvd's answer to a request without the guard protocol.
+func errProtocol(got int) string {
+	return fmt.Sprintf("this cv and cvd do not agree on the guard (cv says protocol %d, cvd has %d), so cvd cannot tell whether the request came from inside a sandbox. "+
+		"Nothing was started. Update cv, then restart cvd (svc restart cvd); `which -a cv` lists every cv on PATH, and each must be current", got, guardProtocol)
+}
+
+// errRunnerGuarded refuses a guarded job placed on a runner: the
+// runner starts the job's commands on another machine, with sh, where
+// this machine's guard shell and folder list do not exist.
+var errRunnerGuarded = errors.New("this job was submitted from inside a sandbox, so its commands must run under the guard shell, and a runner (-on) cannot do that: it would run them on another machine with no guard. " +
+	"Nothing was started. Run it here without -on, or submit it from outside the sandbox")
+
+// jobIsGuarded reports whether job id's record says it is guarded. A
+// record that cannot be read counts as guarded wherever a guard shell
+// is installed: not knowing is no reason to run something unguarded.
+func jobIsGuarded(id string) bool {
+	if dir, err := jobDir(id); err == nil {
+		var job Job
+		if readJSONFile(filepath.Join(dir, "job.json"), &job) == nil {
+			return job.Guarded
+		}
+	}
+	_, err := guardShellPath()
+	return err == nil
+}
+
+// commandForJob returns the command that runs argv on behalf of job
+// id, from whichever process does it (the job itself, cvd, a waiter):
+// through the guard shell when the job is guarded. The end-of-job
+// notice is such a command, and its program (the t3 client) is a path
+// the submitter gave.
+func commandForJob(ctx context.Context, id string, argv []string) (*exec.Cmd, error) {
+	shell := guardShell
+	if shell == "" && id != "" && jobIsGuarded(id) {
+		var err error
+		if shell, err = guardShellPath(); err != nil {
+			return nil, err
+		}
+	}
+	if shell != "" {
+		return exec.CommandContext(ctx, shell, append([]string{"-c", `"$@"`, "cv"}, argv...)...), nil
+	}
+	return exec.CommandContext(ctx, argv[0], argv[1:]...), nil
+}
+
+// The job's supervisor is this program, started by cvd outside every
+// sandbox. In a guarded job it must not do with its own hands what the
+// guard would refuse the job's commands: the paths it acts on (targets,
+// their folders, depfiles) are the cvfile's text, and the programs it
+// looks up (git) are found on the submitted PATH. So in a guarded job:
+//
+//   - removing a target or a depfile, and making a target's folder, go
+//     through the guard shell, as the commands rm and mkdir;
+//   - git is started through the guard shell;
+//   - its own state folder (.cv) is written only after the guard shell
+//     has said a command could write there (ownFolder);
+//   - a runner leg is refused.
+//
+// Outside a guarded job each is the plain call it always was.
+
+// removeOutputs removes the files (or empty folders) at paths. In a
+// guarded job the guard shell does it, and what it refuses stays, with
+// a line in the job's log saying so.
+func removeOutputs(paths ...string) {
+	if guardShell == "" {
+		for _, p := range paths {
+			os.Remove(p)
+		}
+		return
+	}
+	var there []string
+	for _, p := range paths {
+		if _, err := os.Lstat(p); err == nil {
+			there = append(there, p)
+		}
+	}
+	if len(there) == 0 {
+		return
+	}
+	const script = `for p; do if [ -d "$p" ] && [ ! -L "$p" ]; then /bin/rmdir -- "$p"; else /bin/rm -f -- "$p"; fi; done`
+	out, err := exec.Command(guardShell, append([]string{"-c", script, "cv"}, there...)...).CombinedOutput()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cv: guarded job: could not remove %s (%v); left in place\n%s", strings.Join(there, ", "), err, out)
+	}
+}
+
+// makeDir makes the folder dir and those above it. In a guarded job
+// the guard shell does it, when the folder is not already there.
+func makeDir(dir string) error {
+	if guardShell == "" {
+		return os.MkdirAll(dir, 0o755)
+	}
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		return nil
+	}
+	out, err := exec.Command(guardShell, "-c", `/bin/mkdir -p -- "$1"`, "cv", dir).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("guarded job: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ownFolders remembers, by path, the folders the guard shell has said
+// a command could write, each as it was then.
+var ownFolders sync.Map
+
+// ownFolder is called before the supervisor writes a file of its own
+// into dir (.cv). In a guarded job it asks the guard shell whether a
+// command could write there, where the path leads, and refuses to write
+// otherwise. The answer is kept for the folder that was judged, so a
+// folder put in its place later is asked about again.
+func ownFolder(dir string) error {
+	if guardShell == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	now, err := os.Stat(abs)
+	there := err == nil && now.IsDir()
+	if judged, ok := ownFolders.Load(abs); ok && there && os.SameFile(judged.(os.FileInfo), now) {
+		return nil
+	}
+	out, err := exec.Command(guardShell, "--may-write", abs).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("guarded job: the guard does not let cv write %s (%v)\n%s", abs, err, strings.TrimSpace(string(out)))
+	}
+	if there {
+		ownFolders.Store(abs, now)
+	}
+	return nil
 }
 
 // guardShellPath returns the guard shell: the override, else

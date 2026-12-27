@@ -22,7 +22,10 @@ import (
 func fakeGuardShell(t *testing.T, m *machine) (shell, record string) {
 	t.Helper()
 	shell, record = filepath.Join(m.root, "guard-shell"), filepath.Join(m.root, "guard-record")
-	script := "#!/bin/sh\nprintf 'guarded: %s\\n' \"$2\" >> '" + record + "'\nexec /bin/sh \"$@\"\n"
+	// --may-write is the one question cv asks the guard shell without a
+	// script: may a command write this folder? The stand-in says yes.
+	script := "#!/bin/sh\nif [ \"$1\" = --may-write ]; then exit 0; fi\n" +
+		"printf 'guarded: %s\\n' \"$2\" >> '" + record + "'\nexec /bin/sh \"$@\"\n"
 	if err := os.WriteFile(shell, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

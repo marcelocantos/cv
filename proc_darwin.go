@@ -76,7 +76,7 @@ const foregroundPriority = 31
 // it. A launchd agent without ProcessType Interactive, and everything it
 // starts, runs lower (🎯T31).
 func processPriority(pid int) (int, bool) {
-	out, err := exec.Command("ps", "-o", "pri=", "-p", strconv.Itoa(pid)).Output()
+	out, err := exec.Command("/bin/ps", "-o", "pri=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return 0, false
 	}

@@ -176,6 +176,11 @@ func (s *BuildState) Save(configSuffix string) error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 
+	// In a guarded job the guard decides whether this folder may be
+	// written, as it would for a command (guard.go).
+	if err := ownFolder(stateDir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return err
 	}

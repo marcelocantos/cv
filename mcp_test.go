@@ -294,7 +294,7 @@ func TestMCPShowsAnInterruptedLaunchAndTheResumeThatFinishedIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ResumeJob(cv, id); err != nil {
+	if err := ResumeJob(cv, id, false); err != nil {
 		t.Fatal(err)
 	}
 	if st, err := WaitJob(cv, id); err != nil || st.State != JobDone {

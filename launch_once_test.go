@@ -232,13 +232,13 @@ func TestANeverStartedJobIsLaunchedByExactlyOneOfItsRescuers(t *testing.T) {
 		go func() { // a waiter, or a second retry finding the key taken
 			defer wg.Done()
 			<-gate
-			_, cmd, _, err := launchNeverStarted(cv, id)
+			_, cmd, _, err := launchNeverStarted(cv, id, false)
 			record(cmd, err)
 		}()
 		go func() { // cv -resume, or the daemon starting up
 			defer wg.Done()
 			<-gate
-			resumed, err := resumeInterruptedProcesses(cv)
+			resumed, err := resumeInterruptedProcesses(cv, false)
 			for _, r := range resumed {
 				record(r.cmd, nil)
 			}
@@ -356,7 +356,7 @@ func TestResumingInterruptedJobsSkipsOneThatHasSinceFinished(t *testing.T) {
 		t.Fatalf("WaitJob = %v, %v; want done", done, err)
 	}
 
-	cmd, _, err := resumeJobProcess(cv, st.ID, true)
+	cmd, _, err := resumeJobProcess(cv, st.ID, true, false)
 	if cmd != nil {
 		cmd.Wait()
 		t.Fatalf("the resume started job %s again after it had finished", st.ID)

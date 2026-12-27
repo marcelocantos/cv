@@ -601,9 +601,24 @@ it. The path is `~/.config/safesh/safesh` under the account's home folder
   `-status -json` and `cv_job` carry `"guarded": true`, and the job's log
   opens with the guard shell's path.
 - The mark is kept in the job's record, so a resumed job is guarded too.
+  It only ever goes toward guarded: `cv -resume` from inside a sandbox
+  carries the requester's state as a submission does, and a job resumed
+  from inside one is guarded from then on, whoever submitted it.
 - With no guard shell at that path, a guarded job is refused and no job
   is recorded. A cvd from before this feature is refused the job too
   (restart it), because it would drop the mark.
+- Client and cvd name a protocol number in every start and resume
+  request. cvd refuses a request without the current one (HTTP 426), so
+  an older `cv` still on `PATH` fails with a message instead of starting
+  an unmarked job: upgrade every `cv` on `PATH` together with cvd.
+- What cv does for a guarded job itself goes through the guard shell
+  too: removing a failed target's output or a stale depfile (one the
+  guard shell refuses is left in place, and the job's log says so),
+  making a target's folder, and starting `git` and the T3 notice client.
+  Before writing `.cv` state or a baseline in the project, cv asks the
+  guard shell (`--may-write`) whether a command could write there.
+- A guarded job cannot run on a remote runner (`-on`): a runner has no
+  guard shell of the owner's. It is refused.
 - With no cvd running, `cv -d` starts the job itself, inside the sandbox
   it was submitted from, and still through the guard shell.
 - A recipe that starts a sandbox of its own (`sandbox-exec`, SwiftPM,
@@ -616,12 +631,14 @@ it. The path is `~/.config/safesh/safesh` under the account's home folder
   by `/bin/sh`. `$PIPESTATUS` is the known difference.
 
 What this does not do: the mark is set by the `cv` client. A process
-inside a sandbox that speaks to `cvd.sock` itself, or runs a cv from
-before this feature, submits an unmarked job. That is a way out for a
-program that looks for one, not a mistake a test makes; closing it
-needs cvd to ask the kernel about its peer. A job submitted from
-outside any sandbox is not guarded (target T79 is the guard for every
-job).
+inside a sandbox that speaks to `cvd.sock` itself and names the protocol
+number submits an unmarked job. That is a way out for a program that
+looks for one, not a mistake a test makes; closing it needs cvd to ask
+the kernel about its peer. The job registry (`~/.local/state/cv`) and
+the `cv` binary are writable from inside safesh's guard, so a program
+there can also rewrite a job's record or replace `cv`. A job submitted
+from outside any sandbox is not guarded (target T79 is the guard for
+every job).
 
 ### Start and wait: `cv -d -wait`
 

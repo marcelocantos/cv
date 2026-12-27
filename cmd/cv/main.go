@@ -725,7 +725,10 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 	}
 
 	if resume {
-		resumed, viaDaemon, err := cv.TryDaemonResumeJobs(args)
+		// As for a submission: a resume asked for from inside a sandbox
+		// runs the job under the guard, whatever its record says.
+		guarded := cv.SubmitterGuarded()
+		resumed, viaDaemon, err := cv.TryDaemonResumeJobs(args, guarded)
 		if err != nil {
 			return 1, err
 		}
@@ -743,7 +746,7 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 			}
 			ids := args
 			if len(ids) == 0 {
-				ids, err = cv.ResumeInterrupted(exe)
+				ids, err = cv.ResumeInterrupted(exe, guarded)
 				for _, id := range ids {
 					fmt.Println(id)
 				}
@@ -752,7 +755,7 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 				}
 			} else {
 				for _, id := range ids {
-					if err := cv.ResumeJob(exe, id); err != nil {
+					if err := cv.ResumeJob(exe, id, guarded); err != nil {
 						return 1, err
 					}
 					fmt.Println(id)

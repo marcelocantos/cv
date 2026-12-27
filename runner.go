@@ -249,6 +249,9 @@ func readRunnerFrame(r io.Reader, value any) error {
 // inputs is what the goal declares it reads (Graph.DeclaredInputs): besides
 // what git tracks, it is all the snapshot may carry.
 func RunRunnerLeg(name, dir string, args, inputs []string) (_ int, legErr error) {
+	if guardShell != "" {
+		return 1, errRunnerGuarded
+	}
 	job, err := jobDir(CurrentJobID())
 	if err != nil {
 		return 1, err

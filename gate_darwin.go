@@ -44,7 +44,7 @@ func notifyGate(rec *GateRecord) error {
 		return err
 	}
 	u := gateURLScheme + "://notify?gate=" + url.QueryEscape(rec.ID)
-	out, err := exec.Command("open", "-g", u).CombinedOutput()
+	out, err := exec.Command("/usr/bin/open", "-g", u).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("open %s: %v: %s", u, err, strings.TrimSpace(string(out)))
 	}

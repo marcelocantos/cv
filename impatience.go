@@ -812,7 +812,7 @@ func startJobWatch(id, dir string) func() {
 		}
 	}
 	w.send = func(cliPath, thread, text string) error {
-		_, err := sendT3Text(cliPath, thread, text)
+		_, err := sendT3Text(w.id, cliPath, thread, text)
 		return err
 	}
 	w.queued = func(at time.Time) (time.Duration, bool) {

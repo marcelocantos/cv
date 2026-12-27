@@ -686,7 +686,7 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 			dir := filepath.Dir(t)
 			if dir != "." && dir != "" {
 				if !e.dryRun {
-					if err := os.MkdirAll(dir, 0o755); err != nil {
+					if err := makeDir(dir); err != nil {
 						return fmt.Errorf("creating directory %q: %w", dir, err)
 					}
 				}
@@ -697,12 +697,12 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 	// Allocate and prepare the depfile directory if this rule discovers deps.
 	depfilePath := e.depfilePathFor(rule)
 	if depfilePath != "" && !e.dryRun {
-		if err := os.MkdirAll(filepath.Dir(depfilePath), 0o755); err != nil {
+		if err := makeDir(filepath.Dir(depfilePath)); err != nil {
 			return fmt.Errorf("creating depfile dir: %w", err)
 		}
 		// Remove any stale depfile from a prior aborted run; the recipe will
 		// recreate it.
-		_ = os.Remove(depfilePath)
+		removeOutputs(depfilePath)
 	}
 
 	// Build banner
@@ -788,9 +788,7 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 	if err != nil {
 		// Delete partial output on failure (for file targets), unless [keep]
 		if !rule.isTask && !rule.keep {
-			for _, t := range rule.targets {
-				os.Remove(t)
-			}
+			removeOutputs(rule.targets...)
 		}
 		return fmt.Errorf("recipe for %q failed: %w", rule.target, err)
 	}
@@ -807,7 +805,7 @@ func (e *Executor) executeRecipe(rule *resolvedRule, recipeText, fingerprint str
 		}
 		discovered = filterDiscovered(paths, rule)
 		// cv owns the depfile; remove it after folding into the DB.
-		_ = os.Remove(depfilePath)
+		removeOutputs(depfilePath)
 	}
 	if rule.depsFormat == "trace" && len(tracedReads) > 0 {
 		discovered = mergeDiscovered(discovered, filterDiscovered(tracedReads, rule))

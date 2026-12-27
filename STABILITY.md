@@ -290,7 +290,9 @@ Stability: **Needs review** — added since v0.10; the wire protocol is internal
 A job submitted with `-d` from inside a sandbox (detected on macOS, or asked
 for with `CV_GUARDED=1`) is marked `guarded` in its record, and every command
 it starts runs through the guard shell instead of `sh`. A guarded job with no
-guard shell does not start. See "Guarded jobs" in `agents-guide.md`.
+guard shell does not start, a resume from inside a sandbox marks the job, and
+cvd refuses a start or resume request without the current guard protocol
+number. See "Guarded jobs" in `agents-guide.md`.
 
 Stability: **Needs review** — new; not yet security-reviewed or released.
 
