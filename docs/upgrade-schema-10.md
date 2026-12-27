@@ -63,8 +63,14 @@ Jobs that will not finish are cancelled with the installed cv
     scripts/upgrade-schema-10.py --stage DIR [--publisher-job ID] --apply stop
     scripts/upgrade-schema-10.py --stage DIR --backup DIR --apply backup
 
-`stop` boots out the three LaunchAgents (and cancels the trial feed's job
-with the old cv). `backup` copies the ledger and the registry into a
+`stop` cancels the trial feed's job with the old cv and boots out the
+LaunchAgents. It waits up to 30 seconds for launchd to drop the labels
+and for the processes it saw to exit. On the first live cutover launchd
+still listed cvd two seconds after bootout returned. If the wait fails,
+stop here and restore the old agents before reopening submissions.
+Check again for new submissions and queued work before taking the backup.
+
+`backup` copies the ledger and the registry into a
 directory that must not exist yet, and checks the copy: the ledger twice
 (SQLite's own backup, `ledger.backup.db`, and the files as they were), and
 `jobs/` whole. The registry here is about 12 GB; on the same APFS volume it
@@ -105,7 +111,8 @@ Install `deploy/com.marcelocantos.cv-jobfacts.plist` in
 
     scripts/upgrade-schema-10.py --stage DIR --apply publish
 
-It starts cvd, cv-jobfacts and cv-observe and waits until `jobfacts.db`
+It allows 30 seconds for launchd to start cvd and cv-jobfacts and load
+cv-observe (a timer, which may already be idle), then waits until `jobfacts.db`
 says the feed is `level`. The first look at a registry of 11,000 jobs takes
 a while on a loaded machine; `--wait SECONDS` (default 90) is how long it
 is given.
@@ -194,6 +201,7 @@ against a cv-jobfacts started by hand with `-state DIR`. That was done on
 2026-12-27 with cv 0.37.0 and this tree: three 0.37.0 jobs (passed, failed,
 cancelled) read the same after the migration, 0.37.0 refused the migrated
 ledger, and the drill went from `done`, attempt 1, to `failed`, attempt 2.
-The launchd steps are not covered by a rehearsal: the cutover is the first
-time they run, so read what `stop` and `publish` print without `--apply`
+The ordinary private rehearsal does not exercise launchd. A separate
+run with a private cvd under a temporary launchd label verified the
+shutdown check. Read what `stop` and `publish` print without `--apply`
 before running them with it.
