@@ -13,13 +13,22 @@
         "machine": "darwin/arm64, 16 cores"
       },
       "typical": {
-        "time": "1m56s",
-        "volume": 332,
+        "time": "3m26s",
+        "volume": 542,
         "runs": 5,
-        "commit": "2f7de5ac46",
-        "at": "2026-12-16",
+        "commit": "15685999c7",
+        "at": "2026-12-27",
         "machine": "darwin/arm64, 16 cores"
-      }
+      },
+      "changes": [
+        {
+          "at": "2026-12-27",
+          "field": "typical",
+          "from": "1m56s on darwin/arm64, 16 cores",
+          "to": "3m26s on darwin/arm64, 16 cores",
+          "reason": "Gate 11202 on 1568599 counted 586 test functions versus 332 at 2f7de5ac46. The prior five runs at 529 functions took 354 ms per function versus 349 ms. The root package took 222 s including real cross-process lease waits, while the new publisher suite took 13 s concurrently. Accept the observed total for the larger suite, keeping the floor and best time."
+        }
+      ]
     },
     "release": {
       "floor": "2m20s",
