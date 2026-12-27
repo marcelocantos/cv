@@ -113,7 +113,7 @@ func TestAGuardedJobRunsItsCommandsThroughTheGuardShell(t *testing.T) {
 	}
 
 	if cv.SubmitterGuarded() {
-		t.Log("this test run is itself inside a sandbox, so every job it submits is guarded; the unguarded half is skipped")
+		t.Log("this test run is itself inside the guard, so every job it submits is guarded; the unguarded half is skipped")
 		return
 	}
 	before = recorded()

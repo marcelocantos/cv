@@ -207,7 +207,7 @@ for the rationale and prior art.
 | `-d -wait` | Start a detached job, print its id, and wait for it. This or a later `-wait ID` in the original T3 thread collects its pending notice only after reporting the result. A coordinator thread (`~/.config/cv/coordinators`) is not told of a job that succeeded while another thread waited. |
 | `--resume [ID...]` | Restart interrupted jobs; finished rules are skipped |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
-| `--guard-shell PATH` | With `--daemon`, the guard shell that runs the commands of a job submitted from inside a sandbox (default `~/.config/safesh/safesh`) |
+| `--guard-shell PATH` | With `--daemon`, the guard shell that runs the commands of a job submitted from inside the guard (default `~/.config/safesh/safesh`) |
 | `-observe` | One pass of the notice observer: are ended jobs' T3 notices in their threads, and answered? Files actionable findings in cv's ledger |
 | `-mcp ADDR` | Serve the read-only MCP interface (`cv_jobs`, `cv_job`, `cv_support`) at `http://ADDR/mcp` on loopback, and live job pages at `http://ADDR/jobs/<id>`; with `--daemon`, alongside it |
 | `-open` | With `-d`, open the new job's live page in the browser; alone (`cv -open ID`), an existing job's. A detached command submitted after `--` reports steps by printing `::step <text>` lines |

@@ -64,7 +64,7 @@ type Job struct {
 	// submitted from. A job recorded before cv kept it gets it from Env
 	// when read.
 	Origin *JobOrigin `json:"origin,omitempty"`
-	// Guarded says the job was submitted from inside a sandbox, so every
+	// Guarded says the job was submitted from inside the guard, so every
 	// attempt runs its commands through the guard shell (guard.go).
 	Guarded bool `json:"guarded,omitempty"`
 }
@@ -187,7 +187,7 @@ type StartJobArgs struct {
 	// cv -d sets it, because a request the daemon received but did not
 	// answer is retried locally.
 	Submission string
-	// Guarded marks a job submitted from inside a sandbox (guard.go).
+	// Guarded marks a job submitted from inside the guard (guard.go).
 	Guarded bool
 }
 
@@ -345,7 +345,7 @@ func launchNeverStarted(exe, id string, guarded bool) (*Job, *exec.Cmd, int64, e
 		return &job, nil, 0, nil
 	}
 	// This start launches it, so this start's caller counts too, and so
-	// does this process: a waiter inside a sandbox that finishes a
+	// does this process: a waiter inside the guard that finishes a
 	// launch launches a guarded job.
 	job.Guarded = job.Guarded || guarded || SubmitterGuarded()
 	cmd, leaseID, err := launchJobProcess(exe, dir, &job, 1)
@@ -493,7 +493,7 @@ func EnterJob() (finish func(exitCode int)) {
 	// guard shell. Said once in the job's log, which is where a failure
 	// under the guard will be read.
 	if guardShell = os.Getenv(guardShellEnv); guardShell != "" {
-		fmt.Fprintf(os.Stderr, "cv: guarded job (submitted from inside a sandbox): commands run through %s\n", guardShell)
+		fmt.Fprintf(os.Stderr, "cv: guarded job (submitted from inside the guard): commands run through %s\n", guardShell)
 	}
 	os.Unsetenv(guardShellEnv)
 
@@ -1007,7 +1007,7 @@ func CancelJob(id string) error {
 // ResumeJob starts a job again from its stored description. A running job
 // is refused; any other state is accepted, so a failed job can be retried.
 //
-// guarded says the caller is inside a sandbox (SubmitterGuarded): the
+// guarded says the caller is inside the guard (SubmitterGuarded): the
 // job then runs under the guard from now on, whatever its record said.
 func ResumeJob(exe, id string, guarded bool) error {
 	cmd, _, err := resumeJobProcess(exe, id, false, guarded)
@@ -1075,7 +1075,7 @@ var errJobNotInterrupted = errors.New("job is no longer interrupted")
 // the launches counted here, so of two resumers that counted the same
 // history, one starts the job.
 //
-// guarded says who asked: a resume from inside a sandbox makes the job
+// guarded says who asked: a resume from inside the guard makes the job
 // guarded, and the record keeps that for every later attempt. Nothing
 // here, and nothing a requester can say, takes the mark off.
 func resumeJobProcess(exe, id string, onlyInterrupted, guarded bool) (*exec.Cmd, int64, error) {

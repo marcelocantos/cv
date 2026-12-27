@@ -31,7 +31,7 @@ func guardRecord(record string) string {
 func skipInsideSandbox(t *testing.T) {
 	t.Helper()
 	if cv.SubmitterGuarded() {
-		t.Skip("this test run is itself inside a sandbox, so everything it submits is guarded; run it outside one")
+		t.Skip("this test run is itself inside the guard, so everything it submits is guarded; run it outside it")
 	}
 }
 
@@ -233,12 +233,15 @@ SHARED/made/canary:
 	}
 }
 
-// The nit on the client's probe: a write guard that happens to allow
-// writes where the probe file goes is still a write guard. Here cv runs
-// inside one that denies writes everywhere but under /private (where
-// the probe file, the test's files and the socket are), and its job
-// must be guarded. On 38d9b1c the probe answered "not inside" and the
-// job ran through sh.
+// The nit on the client's probe: safesh's guard is still safesh's guard
+// when the owner's folder list happens to allow writes where the probe
+// file goes. Here cv runs inside one that denies writes everywhere but
+// under /private (where the probe file, the test's files and the socket
+// are), and its job must be guarded. On 38d9b1c the probe answered "not
+// inside" and the job ran through sh. Since target T81 the guard says so
+// itself: its profile denies the probe file and allows the mark,
+// whatever the folder list opens. A sandbox of this shape without those
+// two rules is not safesh's, and is no longer marked.
 func TestTheClientKnowsItIsInsideASandboxThatAllowsTheProbe(t *testing.T) {
 	skipInsideSandbox(t)
 	if _, err := os.Stat("/usr/bin/sandbox-exec"); err != nil {
@@ -252,7 +255,11 @@ func TestTheClientKnowsItIsInsideASandboxThatAllowsTheProbe(t *testing.T) {
     echo recipe-ran > SHARED/out
 `)
 	inner := m.cvWithSock(dir, sock, "-d", "build")
-	const profile = `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "/private") (subpath "/dev"))`
+	// safesh's guard with a folder list that opens /private, which holds
+	// the folder both of cv's questions are asked in. The guard's last
+	// two rules about creating still answer them.
+	const profile = `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "/private") (subpath "/dev"))` +
+		`(deny file-write* (literal "/private/var/db/.cv-sandbox-probe"))(allow file-write-create file-write-unlink (literal "/private/var/db/.safesh-guard"))`
 	cmd := exec.Command("/usr/bin/sandbox-exec", append([]string{"-p", profile, inner.Path}, inner.Args[1:]...)...)
 	cmd.Dir, cmd.Env = inner.Dir, inner.Env
 	var errs bytes.Buffer
@@ -266,6 +273,6 @@ func TestTheClientKnowsItIsInsideASandboxThatAllowsTheProbe(t *testing.T) {
 		t.Fatalf("cv -wait %s: %v", id, err)
 	}
 	if !strings.Contains(errs.String(), "is guarded") || !strings.Contains(guardRecord(record), "echo recipe-ran") || !jobGuarded(t, m, dir, sock, id) {
-		t.Errorf("a job submitted from inside a write guard that allows the probe's own write is not guarded:\n%s\n%s", errs.String(), guardRecord(record))
+		t.Errorf("a job submitted from inside a guard whose folder list opens the probe's own folder is not guarded:\n%s\n%s", errs.String(), guardRecord(record))
 	}
 }

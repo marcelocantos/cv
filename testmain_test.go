@@ -35,7 +35,15 @@ var outsideWorld = []string{
 // tighter bound fails on a loaded machine and proves nothing more.
 const testWaitLimit = 2 * time.Minute
 
+// guardStateEnv makes this test binary print what the kernel says about
+// the sandbox it was started in, and nothing else (guard_mark_test.go).
+const guardStateEnv = "CV_TEST_GUARD_STATE"
+
 func TestMain(m *testing.M) {
+	if os.Getenv(guardStateEnv) != "" {
+		fmt.Println(guardStateName(kernelGuardState()))
+		os.Exit(0)
+	}
 	for _, name := range outsideWorld {
 		if err := os.Unsetenv(name); err != nil {
 			fmt.Fprintf(os.Stderr, "clearing %s: %v\n", name, err)

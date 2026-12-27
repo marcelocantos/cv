@@ -5,6 +5,6 @@
 
 package cv
 
-// insideSandbox is macOS only: the guard shell's kernel guard is
+// kernelGuardState is macOS only: the guard shell's kernel guard is
 // seatbelt. Elsewhere a job is guarded only when asked (GuardedEnv).
-func insideSandbox() bool { return false }
+func kernelGuardState() guardState { return noGuard }

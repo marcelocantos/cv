@@ -80,7 +80,7 @@ func realMain() int {
 		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
 		daemon        = flag.Bool("daemon", false, "run the thin cv daemon on cvd.sock (restart-safe over ledger.db)")
 		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")
-		guardShellArg = flag.String("guard-shell", "", "with -daemon, the guard shell at `PATH` runs the commands of jobs submitted from inside a sandbox (default ~/.config/safesh/safesh)")
+		guardShellArg = flag.String("guard-shell", "", "with -daemon, the guard shell at `PATH` runs the commands of jobs submitted from inside the guard (default ~/.config/safesh/safesh)")
 		observe       = flag.Bool("observe", false, "run one pass of the notice observer: check ended jobs' T3 notices and follow-through, and file actionable findings in cv's support ledger")
 		observeDry    = flag.Bool("observe-dry-run", false, "with -observe, print findings and file nothing")
 		observeGrace  = flag.Duration("observe-grace", 0, "with -observe, how long after a job ends before its notice is judged (default 10m)")
@@ -469,7 +469,7 @@ func realMain() int {
 		if startArgs.Guarded && !job.Guarded {
 			// Not reachable through a cvd that answered /health with the
 			// guard protocol; said, not assumed.
-			fmt.Fprintf(os.Stderr, "cv: job %s was submitted from inside a sandbox but is NOT guarded: cvd is older than this cv (svc restart cvd)\n", job.ID)
+			fmt.Fprintf(os.Stderr, "cv: job %s was submitted from inside the guard but is NOT guarded: cvd is older than this cv (svc restart cvd)\n", job.ID)
 			return 1
 		}
 		if job.Guarded {
@@ -725,7 +725,7 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 	}
 
 	if resume {
-		// As for a submission: a resume asked for from inside a sandbox
+		// As for a submission: a resume asked for from inside the guard
 		// runs the job under the guard, whatever its record says.
 		guarded := cv.SubmitterGuarded()
 		resumed, viaDaemon, err := cv.TryDaemonResumeJobs(args, guarded)
@@ -1377,7 +1377,7 @@ func printJobDetail(w io.Writer, j *cv.JobStatus) {
 		field("pools", pools)
 	}
 	if j.Guarded {
-		field("guard", "submitted from inside a sandbox; commands run through the guard shell")
+		field("guard", "submitted from inside the guard; commands run through the guard shell")
 	}
 	if o := j.Origin; o != nil {
 		field("t3", o.T3Thread)

@@ -101,7 +101,7 @@ type daemonStartReq struct {
 	Meta   map[string]string `json:"meta,omitempty"`
 	// Submission makes the start idempotent (StartJobArgs.Submission).
 	Submission string `json:"submission,omitempty"`
-	// Guarded marks a job submitted from inside a sandbox (guard.go).
+	// Guarded marks a job submitted from inside the guard (guard.go).
 	Guarded bool `json:"guarded,omitempty"`
 	// Guard is the client's guardProtocol. A request without it comes
 	// from a cv that cannot say Guarded, and is refused.
@@ -110,7 +110,7 @@ type daemonStartReq struct {
 
 type daemonResumeReq struct {
 	IDs []string `json:"ids,omitempty"`
-	// Guarded says the resume was asked for from inside a sandbox: every
+	// Guarded says the resume was asked for from inside the guard: every
 	// job it starts is guarded from then on, whatever its record said.
 	Guarded bool `json:"guarded,omitempty"`
 	// Guard is the client's guardProtocol, as on a start.
@@ -552,7 +552,7 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 		err = json.NewDecoder(resp.Body).Decode(&health)
 		resp.Body.Close()
 		if err != nil || resp.StatusCode != http.StatusOK || health.Guard != guardProtocol {
-			return nil, true, errors.New("this job was submitted from inside a sandbox and must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
+			return nil, true, errors.New("this job was submitted from inside the guard and must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
 		}
 	}
 	if args.Runner != "" {
@@ -619,7 +619,7 @@ func TryDaemonStartJob(args *StartJobArgs) (job *Job, ok bool, err error) {
 }
 
 // TryDaemonResumeJobs asks cv -daemon to resume interrupted jobs (or ids)
-// if a daemon is running. guarded says the caller is inside a sandbox:
+// if a daemon is running. guarded says the caller is inside the guard:
 // the jobs it resumes then run under the guard, whatever their records
 // say.
 func TryDaemonResumeJobs(ids []string, guarded bool) (resumed []string, ok bool, err error) {
@@ -644,7 +644,7 @@ func TryDaemonResumeJobs(ids []string, guarded bool) (resumed []string, ok bool,
 		err = json.NewDecoder(resp.Body).Decode(&health)
 		resp.Body.Close()
 		if err != nil || resp.StatusCode != http.StatusOK || health.Guard != guardProtocol {
-			return nil, true, errors.New("this resume was asked for from inside a sandbox, so the jobs must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
+			return nil, true, errors.New("this resume was asked for from inside the guard, so the jobs must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
 		}
 	}
 	body, err := json.Marshal(daemonResumeReq{IDs: ids, Guarded: guarded, Guard: guardProtocol})

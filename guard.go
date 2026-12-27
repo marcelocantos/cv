@@ -14,23 +14,32 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
-// A guarded job is one submitted from inside a sandbox. cvd runs outside
-// every sandbox, so without this a detached job would escape the guard
-// its submitter works under: on 2026-12-24 a test binary three processes
-// below a command removed the owner's home folder, and a gate handed to
-// cvd runs exactly such binaries. A guarded job's commands (recipes,
-// scans, fingerprints, checks and ad-hoc commands) are started through
-// the guard shell instead of sh. The guard shell is safesh
-// (github.com/marcelocantos/doit, docs/safesh.md): it interprets the
-// command and starts each program under a kernel write guard built from
-// the owner's folder list.
+// A guarded job is one submitted from inside the guard shell's kernel
+// guard. cvd runs outside every sandbox, so without this a detached job
+// would escape the guard its submitter works under: on 2026-12-24 a test
+// binary three processes below a command removed the owner's home
+// folder, and a gate handed to cvd runs exactly such binaries.
+//
+// Only the guard shell's own sandbox marks a job (kernelGuardState). A
+// command inside another sandbox (Jevons's scripts/sandbox.py, Codex's
+// workspace-write and read-only modes, a sandbox that denies only the
+// network) submits as it always did: those sandboxes have their own
+// rules, the guard shell's folder list is not theirs, and their jobs
+// were never the guard shell's to keep.
+//
+// A guarded job's commands (recipes, scans, fingerprints, checks and
+// ad-hoc commands) are started through the guard shell instead of sh.
+// The guard shell is safesh (github.com/marcelocantos/doit,
+// docs/safesh.md): it interprets the command and starts each program
+// under a kernel write guard built from the owner's folder list.
 //
 // The mark travels with the submission and is kept in the job record,
 // so a resumed job is guarded too. A resume carries its requester's
 // state as a submission does, and the mark only ever goes on: a job
-// resumed from inside a sandbox is guarded from then on, and nothing
+// resumed from inside the guard is guarded from then on, and nothing
 // takes the mark off. The guard shell is never taken from
 // the submission or its environment: the process that launches the job
 // (cvd, or the submitter itself when no cvd is running) resolves it.
@@ -44,7 +53,7 @@ import (
 //     resume a job without asking who resumes it, so a client inside a
 //     sandbox refuses to hand it a job.
 //   - A request that does not carry this number comes from a cv that
-//     does not say whether its caller is inside a sandbox, so cvd
+//     does not say whether its caller is inside the guard, so cvd
 //     refuses it: an old cv on PATH fails loudly instead of running its
 //     job unguarded.
 //
@@ -57,7 +66,7 @@ const guardProtocol = 2
 // for it. EnterJob takes it out of the environment again.
 const guardShellEnv = "CV_GUARD_SHELL"
 
-// GuardedEnv, set to 1, asks for a guarded job from outside a sandbox.
+// GuardedEnv, set to 1, asks for a guarded job from outside the guard.
 // It can only add the guard; nothing in the environment removes it.
 const GuardedEnv = "CV_GUARDED"
 
@@ -73,24 +82,106 @@ var guardShellOverride string
 // jobs with, in place of the default.
 func SetGuardShell(path string) { guardShellOverride = path }
 
+// The two files cv tries to create, on macOS, to learn which sandbox, if
+// any, this process is in. Both are in a folder only root can write, so
+// nothing is created by trying, and the kernel's refusal says who
+// refused: EPERM is a sandbox, EACCES is the folder's owner.
+//
+// safesh's profile denies creating the first and allows creating the
+// second. The two rules follow its folder list and no later rule is
+// about creating, so nothing the list opens changes either answer (doit
+// internal/safesh/profile.go, GuardProbe and GuardMark). No other
+// sandbox on a machine allows a write to the second: one that denies
+// writes denies it with the rest. The guard shell names the second when
+// asked (--guard-mark).
+const (
+	guardProbePath = "/private/var/db/.cv-sandbox-probe"
+	guardMarkPath  = "/private/var/db/.safesh-guard"
+)
+
+// guardState is what the kernel says about the sandbox this process is
+// in (kernelGuardState).
+type guardState int
+
+const (
+	noGuard      guardState = iota // no sandbox that denies writes
+	safeshGuard                    // the guard shell's own
+	otherSandbox                   // a sandbox that is not the guard shell's
+)
+
 // SubmitterGuarded reports whether a job this process submits or
-// resumes must run under the guard: the process is inside a sandbox, or
-// asked.
+// resumes must run under the guard: the process is inside the guard
+// shell's kernel guard, or asked.
 func SubmitterGuarded() bool {
-	return insideSandbox() || os.Getenv(GuardedEnv) == "1"
+	return os.Getenv(GuardedEnv) == "1" || insideGuard()
+}
+
+// insideGuard asks once: the answer cannot change while a process lives.
+var insideGuard = sync.OnceValue(func() bool {
+	guarded, why := submitterGuarded(kernelGuardState(), guardShellMark)
+	if why != "" {
+		fmt.Fprintln(os.Stderr, "cv: "+why)
+	}
+	return guarded
+})
+
+// submitterGuarded decides from the kernel's answer. Inside another
+// sandbox it asks one more question, of the guard shell installed here:
+// does it mark its guard the way this cv looks for? One that does not
+// (a safesh from before the mark) cannot be told from another sandbox,
+// and then every sandbox counts as the guard, with why said: a job from
+// under an old safesh must not run unguarded in silence.
+func submitterGuarded(state guardState, shellMark func() (shell, mark string, err error)) (guarded bool, why string) {
+	switch state {
+	case safeshGuard:
+		return true, ""
+	case otherSandbox:
+		shell, mark, err := shellMark()
+		if shell == "" || err == nil && mark == guardMarkPath {
+			return false, ""
+		}
+		return true, fmt.Sprintf("this command runs inside a sandbox, and the guard shell at %s does not say it marks its guard the way this cv looks for (asked with --guard-mark for %s: %s). "+
+			"It is probably older than this cv, and then cv cannot tell its guard from another sandbox, so jobs submitted from inside any sandbox are guarded. Update safesh (doit docs/safesh.md)",
+			shell, guardMarkPath, markAnswer(mark, err))
+	}
+	return false, ""
+}
+
+func markAnswer(mark string, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return fmt.Sprintf("it answered %q", mark)
+}
+
+// guardShellMark asks the guard shell installed here which file marks
+// its guard. shell is "" when none is installed. It is asked from the
+// root folder and with a time limit: a safesh from before the question
+// takes it for a script to run, and there is none of that name there.
+func guardShellMark() (shell, mark string, err error) {
+	shell, err = guardShellPath()
+	if err != nil {
+		return "", "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, shell, "--guard-mark")
+	cmd.Dir = "/"
+	out, err := cmd.Output()
+	return shell, strings.TrimSpace(string(out)), err
 }
 
 // errProtocol is cvd's answer to a request without the guard protocol.
 func errProtocol(got int) string {
-	return fmt.Sprintf("this cv and cvd do not agree on the guard (cv says protocol %d, cvd has %d), so cvd cannot tell whether the request came from inside a sandbox. "+
+	return fmt.Sprintf("this cv and cvd do not agree on the guard (cv says protocol %d, cvd has %d), so cvd cannot tell whether the request came from inside the guard. "+
 		"Nothing was started. Update cv, then restart cvd (svc restart cvd); `which -a cv` lists every cv on PATH, and each must be current", got, guardProtocol)
 }
 
 // errRunnerGuarded refuses a guarded job placed on a runner: the
 // runner starts the job's commands on another machine, with sh, where
 // this machine's guard shell and folder list do not exist.
-var errRunnerGuarded = errors.New("this job was submitted from inside a sandbox, so its commands must run under the guard shell, and a runner (-on) cannot do that: it would run them on another machine with no guard. " +
-	"Nothing was started. Run it here without -on, or submit it from outside the sandbox")
+var errRunnerGuarded = errors.New("this job was submitted from inside the guard, so its commands must run under the guard shell, and a runner (-on) cannot do that: it would run them on another machine with no guard. " +
+	"Nothing was started. Run it here without -on, or submit it from outside the guard")
 
 // jobIsGuarded reports whether job id's record says it is guarded. A
 // record that cannot be read counts as guarded wherever a guard shell
@@ -229,7 +320,7 @@ func guardShellPath() (string, error) {
 	}
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-		return "", fmt.Errorf("this job was submitted from inside a sandbox, so its commands must run under the guard shell, and there is none at %s. "+
+		return "", fmt.Errorf("this job was submitted from inside the guard, so its commands must run under the guard shell, and there is none at %s. "+
 			"Nothing was started. Install safesh there (doit docs/safesh.md) or start cvd with -guard-shell PATH", path)
 	}
 	return path, nil
