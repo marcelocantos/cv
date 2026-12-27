@@ -7,6 +7,7 @@ package cv
 
 import (
 	"io/fs"
+	"os"
 	"time"
 )
 
@@ -15,3 +16,5 @@ import (
 func inodeChange(fs.FileInfo) (id fileID, changed time.Time, ok bool) {
 	return fileID{}, time.Time{}, false
 }
+
+func directoryBirth(*os.Root) (int64, error) { return 0, nil }

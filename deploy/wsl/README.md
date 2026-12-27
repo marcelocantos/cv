@@ -32,7 +32,10 @@ restores group access to /dev/kvm and runs the record
 migration as cv. It checks every enrolled slot is present and processes
 additional slots too. Only the two directory device fields can change.
 The directory path, both inode numbers and agreement of the saved device
-numbers are mandatory. Per-file cache entries retain their previous
+numbers are mandatory. When the device changes, at least one cached file
+must survive and every surviving cached file must still have its saved
+inode on the root filesystem. A missing or empty cache provides no
+independent evidence against directory inode reuse, so migration stops. Per-file cache entries retain their previous
 identities so cv rechecks files when the device changes.
 
 ## Diagnosis

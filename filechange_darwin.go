@@ -5,6 +5,7 @@ package cv
 
 import (
 	"io/fs"
+	"os"
 	"syscall"
 	"time"
 )
@@ -17,4 +18,12 @@ func inodeChange(info fs.FileInfo) (id fileID, changed time.Time, ok bool) {
 		return fileID{}, time.Time{}, false
 	}
 	return fileID{uint64(st.Dev), st.Ino}, time.Unix(st.Ctimespec.Unix()), true
+}
+
+func directoryBirth(root *os.Root) (int64, error) {
+	info, err := root.Stat(".")
+	if err != nil {
+		return 0, err
+	}
+	return info.Sys().(*syscall.Stat_t).Birthtimespec.Nano(), nil
 }

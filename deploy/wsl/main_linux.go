@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,7 +41,7 @@ func main() {
 			msg = "failed: " + err.Error()
 		}
 		if e := os.WriteFile(status, []byte(msg+"\n"), 0644); e != nil {
-			fail(e)
+			fail(errors.Join(err, e))
 		}
 		if err != nil {
 			fail(err)
@@ -85,7 +86,7 @@ func boot() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("finding ext4 root: %w", err)
 	}
-	uuid, err := exec.Command("/usr/sbin/blkid", "-p", "-s", "UUID", "-o", "value", strings.TrimSpace(string(source))).Output()
+	uuid, err := exec.Command("/usr/sbin/blkid", "-p", "-s", "UUID", "-o", "value", "--", strings.TrimSpace(string(source))).Output()
 	if err != nil {
 		return "", fmt.Errorf("reading root UUID: %w", err)
 	}
@@ -107,8 +108,17 @@ func boot() (string, error) {
 		default:
 			return "", errors.New("unknown CPU vendor for KVM")
 		}
-		if out, err := exec.Command("/usr/sbin/modprobe", module).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("loading %s: %w %s", module, err, out)
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			out, loadErr := exec.Command("/usr/sbin/modprobe", module).CombinedOutput()
+			_, statErr := os.Stat("/dev/kvm")
+			if statErr == nil {
+				break
+			}
+			if !errors.Is(statErr, os.ErrNotExist) || time.Now().After(deadline) {
+				return "", fmt.Errorf("loading %s: %w %s", module, errors.Join(statErr, loadErr), out)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	if out, err := exec.Command("/usr/bin/chgrp", "kvm", "/dev/kvm").CombinedOutput(); err != nil {
@@ -126,7 +136,7 @@ func boot() (string, error) {
 
 func health() (string, error) {
 	// WSL can deliver the first command while the boot hook is running.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		b, err := os.ReadFile(status)
 		if errors.Is(err, os.ErrNotExist) && time.Now().Before(deadline) {
@@ -134,7 +144,7 @@ func health() (string, error) {
 			continue
 		}
 		if err != nil {
-			return "", fmt.Errorf("check WSL boot command: %w", err)
+			return "", fmt.Errorf("no WSL boot result (check /etc/wsl.conf and hook stderr): %w", err)
 		}
 		msg := strings.TrimSpace(string(b))
 		if !strings.HasPrefix(msg, "ready ") {
@@ -261,6 +271,7 @@ func refresh(slot string) error {
 	if err != nil {
 		return err
 	}
+	defer os.Remove(f.Name()) // best effort after a failed write or rename
 	if _, err = f.Write(next); err == nil {
 		err = f.Sync()
 	}
@@ -279,6 +290,7 @@ func rebind(b []byte, tree string, dir, parent syscall.Stat_t) ([]byte, error) {
 		Dir       string
 		Directory identity
 		Parent    identity `json:"record_parent"`
+		Files     map[string]struct{ ID identity }
 	}
 	if err := json.Unmarshal(b, &rec); err != nil {
 		return nil, err
@@ -288,6 +300,34 @@ func rebind(b []byte, tree string, dir, parent syscall.Stat_t) ([]byte, error) {
 	}
 	if rec.Directory.Dev == dir.Dev {
 		return nil, nil
+	}
+	// ext4 can reuse a removed tree's inode. Require independent evidence
+	// inside the tree before granting Sync ownership on a new device.
+	root, err := os.OpenRoot(tree)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	matched := false
+	for name, cached := range rec.Files {
+		if !fs.ValidPath(name) {
+			return nil, fmt.Errorf("invalid cached path %q", name)
+		}
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if !info.Mode().IsRegular() || st.Dev != dir.Dev || st.Ino != cached.ID.Ino {
+			return nil, fmt.Errorf("cached file %q changed identity; inspect workspace before reuse", name)
+		}
+		matched = true
+	}
+	if !matched {
+		return nil, errors.New("no surviving cached file confirms workspace identity")
 	}
 	// Preserve unknown fields and all file cache entries. Old file device
 	// numbers naturally miss the cache on the first sync.

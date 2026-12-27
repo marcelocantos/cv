@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -1039,5 +1040,46 @@ func TestSnapshotUsesSubmoduleWorkingTreeSpelling(t *testing.T) {
 	must(t, os.Rename(filepath.Join(dir, "Vendor"), filepath.Join(dir, "vendor")))
 	if got := paths(take(t, dir)); !slices.Equal(got, []string{".gitmodules", "vendor/sub/source"}) {
 		t.Fatalf("snapshot names %q", got)
+	}
+}
+
+func TestWorkspaceIdentityEvidence(t *testing.T) {
+	for _, change := range []string{"path", "tree birth", "parent birth", "record contents"} {
+		t.Run(change, func(t *testing.T) {
+			ws := newWorkspace(t)
+			src := t.TempDir()
+			put(t, src, "owned", "keep")
+			syncTo(t, ws, src)
+			switch change {
+			case "path":
+				ws.state.Dir += "-other"
+			case "tree birth":
+				ws.state.DirBirth++
+			case "parent birth":
+				ws.state.ParentBirth++
+			case "record contents":
+				must(t, os.WriteFile(ws.statePath, []byte("{}"), 0600))
+			}
+			if change != "record contents" {
+				data, err := json.Marshal(ws.state)
+				must(t, err)
+				must(t, os.WriteFile(ws.statePath, data, 0600))
+				if _, err := OpenWorkspace(ws.dir, ws.statePath); err == nil {
+					t.Fatal("reopened a mismatched workspace")
+				}
+				if change == "path" {
+					return
+				}
+				ws.record, err = os.Lstat(ws.statePath)
+				must(t, err)
+			}
+			if _, err := ws.Sync(t.Context(), &SyncArgs{Snapshot: take(t, t.TempDir())}); err == nil {
+				t.Fatal("accepted stale ownership")
+			}
+			got, err := os.ReadFile(filepath.Join(ws.dir, "owned"))
+			if err != nil || string(got) != "keep" {
+				t.Fatal("lost file", err)
+			}
+		})
 	}
 }

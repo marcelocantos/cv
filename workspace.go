@@ -42,13 +42,15 @@ type Workspace struct {
 // workspaceState is the workspace's record. It lives outside the
 // directory, where a recipe that cleans up does not find it.
 type workspaceState struct {
-	Dir      string                `json:"dir"`
-	DirID    fileID                `json:"directory"`
-	ParentID fileID                `json:"record_parent"`
-	Root     string                `json:"root"`              // empty while an installation is under way
-	Paths    []string              `json:"paths"`             // paths previously installed
-	Pending  map[string]string     `json:"pending,omitempty"` // hard links to prepared files, owned only after the rename
-	Files    map[string]hashedFile `json:"files"`
+	Dir         string                `json:"dir"`
+	DirID       fileID                `json:"directory"`
+	ParentID    fileID                `json:"record_parent"`
+	DirBirth    int64                 `json:"directory_birth_ns,omitempty"`
+	ParentBirth int64                 `json:"record_parent_birth_ns,omitempty"`
+	Root        string                `json:"root"`              // empty while an installation is under way
+	Paths       []string              `json:"paths"`             // paths previously installed
+	Pending     map[string]string     `json:"pending,omitempty"` // hard links to prepared files, owned only after the rename
+	Files       map[string]hashedFile `json:"files"`
 }
 
 // syncDir holds fetched content until all of it is there. It is inside the
@@ -123,11 +125,16 @@ func OpenWorkspace(dir, statePath string) (*Workspace, error) {
 			return nil, fmt.Errorf("workspace %s holds files with no record at %s", dir, statePath)
 		}
 		ws.state = workspaceState{Dir: dir, DirID: dirID, ParentID: parentID}
+	} else if ws.state.Dir != dir || ws.state.DirID != dirID || ws.state.ParentID != parentID {
+		return nil, fmt.Errorf("workspace %s and record %s have different directory identities; use a new workspace", dir, statePath)
+	}
+	if err := ws.state.checkBirth(root, records); err != nil {
+		return nil, err
+	}
+	if record == nil {
 		if err := ws.save(records); err != nil {
 			return nil, err
 		}
-	} else if ws.state.DirID != dirID || ws.state.ParentID != parentID {
-		return nil, fmt.Errorf("workspace %s and record %s have different directory identities; use a new workspace", dir, statePath)
 	}
 	for _, p := range ws.state.Paths {
 		if err := checkSnapshotPath(p); err != nil {
@@ -144,6 +151,25 @@ func OpenWorkspace(dir, statePath string) (*Workspace, error) {
 	}
 	ws.cache = SnapshotCache{dir: dir, files: ws.state.Files, workspace: true}
 	return ws, nil
+}
+
+// Unlike ctime, creation time survives recipe writes. Older records and
+// filesystems without birth times lack this extra check. Remember the
+// first observed values in memory and persist them on the next save.
+func (s *workspaceState) checkBirth(root, records *os.Root) error {
+	dir, err := directoryBirth(root)
+	if err != nil {
+		return err
+	}
+	parent, err := directoryBirth(records)
+	if err != nil {
+		return err
+	}
+	if (s.DirBirth != 0 && s.DirBirth != dir) || (s.ParentBirth != 0 && s.ParentBirth != parent) {
+		return errors.New("workspace or record directory creation time changed")
+	}
+	s.DirBirth, s.ParentBirth = dir, parent
+	return nil
 }
 
 func canonicalParent(name string) (string, error) {
@@ -195,7 +221,10 @@ func (ws *Workspace) checkRecord(records *os.Root) error {
 		return nil
 	}
 	if err == nil && ws.record != nil && info.Mode().IsRegular() && os.SameFile(info, ws.record) {
-		return nil
+		before, ok := statOf(ws.record)
+		if now, valid := statOf(info); ok && valid && before.sameStat(now) {
+			return nil
+		}
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -235,7 +264,15 @@ func (ws *Workspace) save(records *os.Root) error {
 	if err := records.Rename(tmp, name); err != nil {
 		return err
 	}
-	ws.record = info
+	// Rename can change ctime. Sample the committed record.
+	committed, err := records.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, committed) {
+		return fmt.Errorf("workspace record %s was replaced during save", ws.statePath)
+	}
+	ws.record = committed
 	return nil
 }
 
@@ -396,6 +433,9 @@ func (ws *Workspace) sync(ctx context.Context, args *SyncArgs) (*SyncStats, erro
 	defer records.Close()
 	if id != ws.state.DirID || parentID != ws.state.ParentID {
 		return nil, fmt.Errorf("workspace or record directory was replaced")
+	}
+	if err := ws.state.checkBirth(root, records); err != nil {
+		return nil, err
 	}
 	if err := ws.checkRecord(records); err != nil {
 		return nil, err
