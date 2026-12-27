@@ -599,8 +599,16 @@ Only a wait that reports the final status collects it, including on job
 failure. A timeout, signal or error before the report leaves the safety
 notice available. If a waiter is killed outright, its hold expires within
 30 seconds. A wait cannot recall a notice already being sent. Waiting in
-another thread leaves the original thread's notice alone. Webhooks are
-always sent.
+another thread leaves the original thread's notice alone, unless that
+thread is a coordinator (below). Webhooks are always sent.
+
+A thread that hands jobs to workers can be listed as a coordinator, one T3
+thread id per line in `coordinators` beside `pools.yaml`
+(`~/.config/cv/coordinators`, `#` starts a comment). A `cv -wait` in any
+other T3 thread then holds a coordinator's notice too, and collects it if
+the job succeeded. The coordinator still gets the notice when the job
+failed, was cancelled or was interrupted, and when nobody waited for it to
+the end. The file is read at each wait, so a change needs no restart.
 
 ### Say what a job is for
 
@@ -908,7 +916,7 @@ thread itself, not in cv's own record, and for that thread's answer:
 
 | Verdict | When |
 |---|---|
-| healthy | a wait in the original T3 thread collected the notice, or the notice arrived and the job succeeded, was cancelled, was recovered by a later run of the same command, or the thread answered it |
+| healthy | a wait in the original T3 thread (or, for a coordinator, in another) collected the notice, or the notice arrived and the job succeeded, was cancelled, was recovered by a later run of the same command, or the thread answered it |
 | missed delivery | cv recorded the notice as unsent or failed, or as sent though the thread has no such message |
 | stranded | a failure or interruption that nothing recovered, whose thread never answered within `-observe-follow` (1h) |
 

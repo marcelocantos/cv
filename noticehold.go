@@ -31,6 +31,9 @@ type NoticeHold struct {
 	jobID  string
 	thread string
 	dir    *os.File
+	// doneOnly is set for a waiter in another thread than the notice's: it
+	// may collect only the notice of a job that succeeded.
+	doneOnly bool
 
 	stop chan struct{}
 	kept chan struct{}
@@ -46,13 +49,29 @@ func HoldNotice(jobID string) (*NoticeHold, error) {
 	return holdNotice(jobID, "")
 }
 
-// HoldThreadNotice holds only a pending T3 notice addressed to thread.
-// A delivery already in progress belongs to its sender.
+// HoldThreadNotice holds a pending T3 notice addressed to thread, or to a
+// coordinator (coordinators.go) that thread waits on behalf of. A delivery
+// already in progress belongs to its sender.
 func HoldThreadNotice(jobID, thread string) (*NoticeHold, error) {
 	if thread == "" {
 		return nil, nil
 	}
-	return holdNotice(jobID, thread)
+	h, err := holdNotice(jobID, thread)
+	if h != nil || err != nil {
+		return h, err
+	}
+	for _, coordinator := range coordinators() {
+		if coordinator == thread {
+			continue
+		}
+		if h, err = holdNotice(jobID, coordinator); h != nil || err != nil {
+			if h != nil {
+				h.doneOnly = true
+			}
+			return h, err
+		}
+	}
+	return nil, nil
 }
 
 func holdNotice(jobID, thread string) (*NoticeHold, error) {
@@ -202,6 +221,10 @@ func (h *NoticeHold) CollectResult(st *JobStatus) error {
 }
 
 func (h *NoticeHold) collect(state JobState, leaseID int64) error {
+	if h != nil && h.doneOnly && state != JobDone {
+		h.Release()
+		return nil
+	}
 	if h == nil || !h.finish() {
 		return nil
 	}

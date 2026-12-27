@@ -265,3 +265,59 @@ func TestTheObserverCountsACollectedNoticeAsHandled(t *testing.T) {
 		t.Fatalf("verdict = %+v, want healthy", v)
 	}
 }
+
+// 26 Dec 2026: a coordinator was told of every healthy job a worker was
+// already waiting for. It now hears of one that failed, or that nobody
+// waited for to its end. A thread that is not listed keeps its notice.
+func TestACoordinatorIsToldOnlyWhatItsWorkersWaitDoesNotSettle(t *testing.T) {
+	const listed = "# the overseer\nthread-1 # its id\n"
+	for _, c := range []struct {
+		name, list string
+		wait       bool
+		state      JobState
+		leave      bool
+		sends      int
+	}{
+		{"done, a worker waited", listed, true, JobDone, false, 0},
+		{"failed, a worker waited", listed, true, JobFailed, false, 1},
+		{"cancelled, a worker waited", listed, true, JobCancelled, false, 1},
+		{"interrupted, a worker waited", listed, true, JobInterrupted, false, 1},
+		{"the worker left before the end", listed, true, JobDone, true, 1},
+		{"nobody waited", listed, false, JobDone, false, 1},
+		{"not a coordinator", "", true, JobDone, false, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("CV_CONFIG_HOME", t.TempDir())
+			t3, record := fakeT3(t, 0, 0)
+			l := endedJobWithT3Notice(t, t3)
+			path, err := CoordinatorsFile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.list != "" {
+				if err := os.WriteFile(path, []byte(c.list), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.wait {
+				h, err := HoldThreadNotice("1", "worker")
+				if err != nil || (h != nil) != (c.list != "") {
+					t.Fatalf("a worker's hold: %v, %v", h, err)
+				}
+				l.SweepJobNotices()
+				if c.list != "" && sends(t, record) != 0 {
+					t.Fatal("sent while the worker waited")
+				}
+				if c.leave {
+					h.Release()
+				} else if err := h.Collect(c.state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l.SweepJobNotices()
+			if n := sends(t, record); n != c.sends {
+				t.Fatalf("sent %d times, want %d", n, c.sends)
+			}
+		})
+	}
+}
