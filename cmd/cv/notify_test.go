@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -537,6 +538,38 @@ func TestAnotherThreadsWaitLeavesTheNoticeAlone(t *testing.T) {
 	})
 	if by := collectedBy(t, dir, id); by.Valid {
 		t.Fatalf("cv -wait collected the notice (%d)", by.Int64)
+	}
+}
+
+// A coordinator hears of a failure at once, though another thread waited,
+// and not of a success that thread was told of.
+func TestAnotherThreadsWaitSettlesOnlyACoordinatorsSuccess(t *testing.T) {
+	for _, exit := range []int{0, 3} {
+		t.Run(fmt.Sprintf("exit %d", exit), func(t *testing.T) {
+			fakeT3, calls := fakeT3Logger(t)
+			config := t.TempDir()
+			if err := os.WriteFile(filepath.Join(config, "coordinators"), []byte("thread-A\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dir := project(t, fmt.Sprintf("!slow:\n    sleep 2; exit %d\n", exit))
+			start := runCV(dir, "-d", "slow")
+			start.Env = append(start.Env, "CV_CONFIG_HOME="+config, "T3CODE_THREAD_ID=thread-A", "T3CODE_CLI_PATH="+fakeT3)
+			out, err := start.Output()
+			if err != nil {
+				t.Fatalf("cv -d: %v", err)
+			}
+			id := strings.TrimSpace(string(out))
+			wait := runCV(dir, "-wait="+id)
+			wait.Env = append(wait.Env, "CV_CONFIG_HOME="+config, "T3CODE_THREAD_ID=thread-B", "T3CODE_CLI_PATH="+fakeT3)
+			if err := wait.Run(); (err == nil) != (exit == 0) {
+				t.Fatalf("cv -wait=%s: %v", id, err)
+			}
+			data, _ := os.ReadFile(calls)
+			sent := strings.Contains(string(data), "cv job "+id)
+			if by := collectedBy(t, dir, id); by.Valid != (exit == 0) || sent == (exit == 0) {
+				t.Fatalf("collected %v, sent %t: %s", by, sent, data)
+			}
+		})
 	}
 }
 

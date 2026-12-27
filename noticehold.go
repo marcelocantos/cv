@@ -5,8 +5,10 @@ package cv
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -56,22 +58,47 @@ func HoldThreadNotice(jobID, thread string) (*NoticeHold, error) {
 	if thread == "" {
 		return nil, nil
 	}
-	h, err := holdNotice(jobID, thread)
-	if h != nil || err != nil {
-		return h, err
+	list := coordinators()
+	if len(list) == 0 {
+		return holdNotice(jobID, thread)
 	}
-	for _, coordinator := range coordinators() {
-		if coordinator == thread {
-			continue
-		}
-		if h, err = holdNotice(jobID, coordinator); h != nil || err != nil {
-			if h != nil {
-				h.doneOnly = true
-			}
-			return h, err
-		}
+	target, err := noticeTarget(jobID)
+	if err != nil || target == thread || !slices.Contains(list, target) {
+		return holdNotice(jobID, thread)
 	}
-	return nil, nil
+	h, err := holdNotice(jobID, target)
+	if err != nil {
+		// Another thread's notice is no reason for this wait to fail: it
+		// is sent, as if nobody waited.
+		return nil, nil
+	}
+	if h != nil {
+		h.doneOnly = true
+	}
+	return h, nil
+}
+
+// noticeTarget is the T3 thread job jobID's pending notice is for, or "".
+func noticeTarget(jobID string) (target string, err error) {
+	l, err := OpenLedger("")
+	if err != nil {
+		return "", err
+	}
+	defer l.Close()
+	err = l.db.QueryRow(`SELECT target FROM job_notify WHERE job_id = ? AND kind = ? AND sent_at IS NULL`, jobID, NotifyT3).Scan(&target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return target, err
+}
+
+// Ended gives a coordinator's notice back as soon as its job is known not to
+// have succeeded, before the waiter reports anything: a report that blocks
+// must not hold up another thread's news of a failure.
+func (h *NoticeHold) Ended(state JobState) {
+	if h != nil && h.doneOnly && state != JobDone {
+		h.Release()
+	}
 }
 
 func holdNotice(jobID, thread string) (*NoticeHold, error) {
@@ -221,10 +248,7 @@ func (h *NoticeHold) CollectResult(st *JobStatus) error {
 }
 
 func (h *NoticeHold) collect(state JobState, leaseID int64) error {
-	if h != nil && h.doneOnly && state != JobDone {
-		h.Release()
-		return nil
-	}
+	h.Ended(state)
 	if h == nil || !h.finish() {
 		return nil
 	}

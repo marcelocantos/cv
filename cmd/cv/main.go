@@ -993,6 +993,7 @@ func waitForJob(exe, id string, hold *cv.NoticeHold, sigs chan os.Signal) (int, 
 	// Keep handling interrupts through the write: stderr can block. Only
 	// a successful report takes the notice away from the safety path.
 	if err == nil {
+		hold.Ended(st.State)
 		_, err = fmt.Fprintf(os.Stderr, "cv: job %s %s\n", st.ID, st.State)
 	}
 	if sigs != nil {

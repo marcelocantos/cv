@@ -391,7 +391,7 @@ func judgeJob(st *JobStatus, n noticeRecord, th *threadView, thErr error, recove
 		return &jobVerdict{Verdict: verdictFinding, Kind: findingMissedDelivery, Reason: reason}
 	}
 	if n.Collected {
-		return &jobVerdict{Verdict: verdictHealthy, Reason: fmt.Sprintf("%s; the cv waiting for it in thread %s reported its end, so no notice was needed", st.State, n.Thread)}
+		return &jobVerdict{Verdict: verdictHealthy, Reason: fmt.Sprintf("%s; a cv waiting for it reported its end, so thread %s needed no notice", st.State, n.Thread)}
 	}
 	if n.SentAt == "" {
 		return missed(fmt.Sprintf("cv has not sent its notice to thread %s %s after the job ended (last error: %q)", n.Thread, since.Round(time.Second), n.LastError))
