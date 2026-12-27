@@ -58,7 +58,7 @@ func TestMCPAndThePageShowAJobsMetadata(t *testing.T) {
 	work := t.TempDir()
 	start := func(env []string, about string, meta map[string]string) *JobStatus {
 		t.Helper()
-		job, cmd, _, err := startJobProcess(&StartJobArgs{Exe: cv, Dir: work, Args: []string{"--", "true"}, Env: env,
+		job, cmd, _, err := startTestJob(t, &StartJobArgs{Exe: cv, Dir: work, Args: []string{"--", "true"}, Env: env,
 			About: about, Meta: meta, Submission: NewSubmissionKey()})
 		if err != nil {
 			t.Fatal(err)

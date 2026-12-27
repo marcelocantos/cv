@@ -8,6 +8,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -91,10 +92,49 @@ func TestTheSuiteCannotReachTheOutsideWorld(t *testing.T) {
 	}
 }
 
+// ownRegistry covers every CLI launch, including nested jobs and a caller
+// that dies before printing an id. Only test-created state homes belong here.
+func ownRegistry(t *testing.T, state string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if _, err := os.Stat(filepath.Join(state, "jobs")); os.IsNotExist(err) {
+			return
+		}
+		run := func(args ...string) ([]byte, error) {
+			cmd := exec.Command(cvBin, args...)
+			cmd.Dir = state
+			cmd.Env = append(os.Environ(), "CV_STATE_HOME="+state)
+			return cmd.Output()
+		}
+		out, err := run("-status", "-json")
+		if err != nil {
+			t.Errorf("listing test jobs: %v", err)
+			return
+		}
+		var jobs []struct{ ID, State string }
+		if err := json.Unmarshal(out, &jobs); err != nil {
+			t.Errorf("reading test jobs: %v", err)
+			return
+		}
+		for _, job := range jobs {
+			if job.State == "running" {
+				if _, err := run("-cancel", job.ID); err != nil {
+					// It may have finished between status and cancel.
+					var now []struct{ State string }
+					if out, e := run("-status", "-json", job.ID); e != nil || json.Unmarshal(out, &now) != nil || len(now) != 1 || now[0].State == "running" {
+						t.Errorf("cancelling test job %s: %v", job.ID, err)
+					}
+				}
+			}
+		}
+	})
+}
+
 // project is a directory holding one cvfile.
 func project(t *testing.T, cvfile string) string {
 	t.Helper()
 	dir := t.TempDir()
+	ownRegistry(t, filepath.Join(dir, ".registry"))
 	if err := os.WriteFile(filepath.Join(dir, "cvfile"), []byte(cvfile), 0o644); err != nil {
 		t.Fatal(err)
 	}

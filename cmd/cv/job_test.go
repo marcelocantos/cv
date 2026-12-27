@@ -96,6 +96,12 @@ func TestDetachedJobSurvivesItsCaller(t *testing.T) {
 	if err := caller.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if caller.ProcessState == nil {
+			_ = syscall.Kill(-caller.Process.Pid, syscall.SIGKILL)
+			_ = caller.Wait()
+		}
+	}()
 	waitFor(t, "the job to start its recipe", func() bool { return logCount(t, dir, "slow-start") == 1 })
 	data, err := os.ReadFile(filepath.Join(dir, "id.txt"))
 	if err != nil {
@@ -395,7 +401,7 @@ func TestOpenWithoutCvdPrintsTheJobPageAddress(t *testing.T) {
 	addr := ln.Addr().String()
 	ln.Close() // nothing listens there now
 
-	dir := t.TempDir()
+	dir := project(t, "")
 	cmd := runCV(dir, "-d", "-open", "-label", "page", "--", "sh", "-c", "echo ::step only")
 	cmd.Env = append(cmd.Env, "CV_MCP_ADDR="+addr)
 	var stderr strings.Builder

@@ -124,7 +124,7 @@ func newObserverWorld(t *testing.T) *observerWorld {
 // it to end and its notice to go.
 func (w *observerWorld) run(t *testing.T, thread, cli string, command ...string) string {
 	t.Helper()
-	job, cmd, _, err := startJobProcess(&StartJobArgs{
+	job, cmd, _, err := startTestJob(t, &StartJobArgs{
 		Exe:        w.cv,
 		Dir:        w.work,
 		Args:       append([]string{"--"}, command...),

@@ -111,10 +111,20 @@ func TestAPausedLauncherKeepsItsID(t *testing.T) {
 			if submission {
 				args.Submission = NewSubmissionKey()
 			}
-			job, err := StartJob(args)
+			job, err := detachedTestJob(t, args)
 			done <- started{job, err}
 		}()
 		idA := <-reserved
+		// A fatal assertion in the intervening launch must also release the paused one.
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+				<-done
+				afterJobIDReserved = nil
+			}
+		})
 
 		// In the pause: another job is submitted, runs, ends and is cleaned.
 		dirB := t.TempDir()
@@ -206,9 +216,6 @@ func TestALookThatStraddlesALaunchReadsAgain(t *testing.T) {
 	t.Setenv("CV_STATE_HOME", t.TempDir())
 	dir := t.TempDir()
 	job := gatedJob(t, cv, dir, "", false)
-	// Both launches wait for the same file. A fatal assertion must let
-	// the current launch exit before TempDir removes its working directory.
-	t.Cleanup(func() { end(t, cv, dir, job.ID, 0) })
 	end(t, cv, dir, job.ID, 1)
 	w := newTestWatcher(t)
 	if f := w.says(t, job.ID); f.State != JobFailed || f.Attempt != 1 || f.ExitCode != 1 {

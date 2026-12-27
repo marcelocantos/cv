@@ -53,6 +53,7 @@ func TestJobsFlagRespectsValuesAndTargets(t *testing.T) {
 func TestOldDaemonAcceptsDetachedJobsFlag(t *testing.T) {
 	reference := referenceBinary(t)
 	state := t.TempDir()
+	ownRegistry(t, state)
 	sock := filepath.Join("/tmp", "cvd-j8-"+strconv.FormatInt(int64(os.Getpid()), 10)+".sock")
 	t.Cleanup(func() { os.Remove(sock) })
 	daemon := exec.Command(reference, "-daemon")

@@ -39,6 +39,7 @@ func newMachine(t *testing.T) *machine {
 			t.Fatal(err)
 		}
 	}
+	ownRegistry(t, filepath.Join(m.root, "state"))
 	return m
 }
 

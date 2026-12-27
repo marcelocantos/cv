@@ -166,7 +166,7 @@ func TestARetriedStartLaunchesTheJobItsFirstLauncherClaimed(t *testing.T) {
 	dieAfterClaiming(t, args)
 	claimed := onlyJob(t)
 
-	job, cmd, _, err := startJobProcess(args)
+	job, cmd, _, err := startTestJob(t, args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestANeverStartedJobIsLaunchedByExactlyOneOfItsRescuers(t *testing.T) {
 		go func() { // a client retrying its request
 			defer wg.Done()
 			<-gate
-			_, cmd, _, err := startJobProcess(args)
+			_, cmd, _, err := startTestJob(t, args)
 			record(cmd, err)
 		}()
 		go func() { // a waiter, or a second retry finding the key taken

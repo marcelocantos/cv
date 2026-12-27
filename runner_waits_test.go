@@ -174,11 +174,11 @@ func slotJob(t *testing.T, script string) (root, project, submission string, job
 	if err := os.MkdirAll(filepath.Join(slot, "tree"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	job, err = StartJob(&StartJobArgs{Exe: buildCV(t), Dir: filepath.Join(slot, "tree"), Args: []string{"--", "sh", "-c", script}, Env: os.Environ(), Submission: submission})
+	job, err = detachedTestJob(t, &StartJobArgs{Exe: buildCV(t), Dir: filepath.Join(slot, "tree"), Args: []string{"--", "sh", "-c", script}, Env: os.Environ(), Submission: submission})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = CancelJob(job.ID) })
+
 	for name, v := range map[string]any{"active.json": submission, submission + ".json": runnerSyncRecord{}} {
 		if err := writeJSONFile(filepath.Join(slot, name), v); err != nil {
 			t.Fatal(err)

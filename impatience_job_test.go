@@ -520,7 +520,7 @@ func startImpatientJob(t *testing.T, cv, dir, t3 string, args ...string) impatie
 		notify = &NotifySpec{Kind: NotifyT3, Target: "thread-worker", CLIPath: t3}
 	}
 	env := append(os.Environ(), "T3CODE_THREAD_ID=thread-worker")
-	job, cmd, _, err := startJobProcess(&StartJobArgs{Exe: cv, Dir: dir, Args: args, Env: env, Notify: notify, Submission: NewSubmissionKey()})
+	job, cmd, _, err := startTestJob(t, &StartJobArgs{Exe: cv, Dir: dir, Args: args, Env: env, Notify: notify, Submission: NewSubmissionKey()})
 	if err != nil {
 		t.Fatal(err)
 	}

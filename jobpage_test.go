@@ -131,7 +131,7 @@ while [ ! -f go ]; do sleep 0.02; done
 echo "::step Relaunch"
 echo "relaunched <ok> & done"
 while [ ! -f end ]; do sleep 0.02; done`
-	job, cmd, _, err := startJobProcess(&StartJobArgs{Exe: cv, Dir: work, Args: []string{"--", "sh", "-c", script}, Env: env, Label: "installer", Submission: NewSubmissionKey()})
+	job, cmd, _, err := startTestJob(t, &StartJobArgs{Exe: cv, Dir: work, Args: []string{"--", "sh", "-c", script}, Env: env, Label: "installer", Submission: NewSubmissionKey()})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,7 +27,7 @@ func TestTwoStartsOfOneSubmissionLaunchOneJob(t *testing.T) {
 		Submission: NewSubmissionKey(),
 	}
 
-	first, firstCmd, _, err := startJobProcess(args)
+	first, firstCmd, _, err := startTestJob(t, args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestTwoStartsOfOneSubmissionLaunchOneJob(t *testing.T) {
 	}
 	firstCmd.Wait()
 
-	second, secondCmd, _, err := startJobProcess(args)
+	second, secondCmd, _, err := startTestJob(t, args)
 	if err != nil {
 		t.Fatal(err)
 	}

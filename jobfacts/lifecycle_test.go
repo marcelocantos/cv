@@ -176,13 +176,25 @@ type liveJob struct {
 func (g *rig) start(label string) liveJob {
 	g.t.Helper()
 	dir := g.t.TempDir()
-	out := g.run(dir, "-d", "-no-notify", "-label", label, "--", "sh", "-c", "while [ ! -e go ]; do sleep 0.02; done; exit $(cat go)")
+	out := g.run(dir, "-d", "-no-notify", "-label", label, "--", "sh", "-c", "while [ -d \"$PWD\" ] && [ ! -e go ]; do sleep 0.02; done; exit $(cat go)")
 	id, err := strconv.ParseInt(out, 10, 64)
 	if err != nil {
 		g.t.Fatalf("cv -d printed %q, want a job id", out)
 	}
 	j := liveJob{id: id, dir: dir}
-	g.t.Cleanup(func() { g.run(dir, "-cancel", strconv.FormatInt(id, 10)) })
+	// The registry may have been moved and the id reused. Release this
+	// directory's gate even if the registry can no longer find its worker.
+	g.t.Cleanup(func() {
+		if err := os.WriteFile(filepath.Join(dir, "go"), []byte("0"), 0o600); err != nil {
+			g.t.Error(err)
+		}
+		var jobs []struct{ Dir, State string }
+		name := strconv.FormatInt(id, 10)
+		out := g.run(dir, "-status", "-json", name)
+		if json.Unmarshal([]byte(out), &jobs) == nil && len(jobs) == 1 && jobs[0].Dir == dir && jobs[0].State == "running" {
+			g.run(dir, "-cancel", name)
+		}
+	})
 	return j
 }
 

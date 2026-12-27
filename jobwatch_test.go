@@ -9,27 +9,89 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 )
 
+// startTestJob owns the worker until test cleanup, including a later resume.
+// Tests may clean, replace or deliberately corrupt their registry after a job
+// ends. Never cancel a replacement that happens to have the same number.
+func startTestJob(t *testing.T, args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
+	t.Helper()
+	job, cmd, lease, err := startJobProcess(args)
+	if err == nil && cmd != nil {
+		t.Cleanup(func() {
+			st, err := jobStatusOf(job.ID, false)
+			if err == nil && st.UID == job.UID && st.State == JobRunning {
+				if err := CancelJob(job.ID); err != nil {
+					if now, e := JobStatusOf(job.ID); e != nil || now.State == JobRunning {
+						t.Errorf("cleaning up job %s: %v", job.ID, err)
+					}
+				}
+			}
+		})
+	}
+	return job, cmd, lease, err
+}
+
+func detachedTestJob(t *testing.T, args *StartJobArgs) (*Job, error) {
+	job, cmd, _, err := startTestJob(t, args)
+	if cmd != nil {
+		go cmd.Wait()
+	}
+	return job, err
+}
+
+func TestCleanupStopsAnUnfinishedJob(t *testing.T) {
+	cv := buildCV(t)
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	for _, resume := range []bool{false, true} {
+		dir := t.TempDir()
+		var job *Job
+		// Independent backstop if the cleanup under test regresses.
+		t.Cleanup(func() {
+			if job != nil {
+				if st, err := JobStatusOf(job.ID); err == nil && st.State == JobRunning {
+					end(t, cv, dir, job.ID, 0)
+				}
+			}
+		})
+		t.Run("leave-running", func(t *testing.T) {
+			job = gatedJob(t, cv, dir, "", false)
+			if resume {
+				end(t, cv, dir, job.ID, 3)
+				if err := os.Remove(filepath.Join(dir, "go")); err != nil {
+					t.Fatal(err)
+				}
+				if err := ResumeJob(cv, job.ID, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if st, err := JobStatusOf(job.ID); err != nil || st.State != JobRunning {
+				t.Fatalf("expected live worker before cleanup: %v", err)
+			}
+		})
+		if job == nil {
+			t.FailNow()
+		}
+		if st, err := JobStatusOf(job.ID); err != nil || st.State != JobCancelled {
+			t.Fatalf("cleanup did not cancel job %s (resume=%v, err=%v)", job.ID, resume, err)
+		}
+	}
+}
+
 // gatedJob starts a real job that runs until the file "go" appears in its
 // directory, and then exits with the number written in it.
 func gatedJob(t *testing.T, cv, dir, label string, submission bool) *Job {
 	t.Helper()
-	args := &StartJobArgs{
-		Exe:   cv,
-		Dir:   dir,
-		Args:  []string{"--", "sh", "-c", "while [ ! -e go ]; do sleep 0.02; done; exit $(cat go)"},
-		Env:   os.Environ(),
-		Label: label,
-	}
+	args := gated(cv, dir, label)
 	if submission {
 		args.Submission = NewSubmissionKey()
 	}
-	job, err := StartJob(args)
+	job, err := detachedTestJob(t, args)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -65,11 +65,11 @@ func TestRunnerReclaimsExpiredWorkspace(t *testing.T) {
 	if err := os.MkdirAll(tree, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	job, err := StartJob(&StartJobArgs{Exe: buildCV(t), Dir: tree, Args: []string{"--", "/bin/sleep", "60"}, Env: os.Environ(), Submission: oldSubmission})
+	job, err := detachedTestJob(t, &StartJobArgs{Exe: buildCV(t), Dir: tree, Args: []string{"--", "/bin/sleep", "60"}, Env: os.Environ(), Submission: oldSubmission})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = CancelJob(job.ID) })
+
 	dir, err := jobDir(job.ID)
 	if err != nil {
 		t.Fatal(err)

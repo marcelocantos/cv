@@ -57,7 +57,7 @@ func callTool(t *testing.T, cs *mcp.ClientSession, name string, args map[string]
 // runJob starts a detached job and waits for it to end.
 func runJob(t *testing.T, cv, dir string, env, args []string) *JobStatus {
 	t.Helper()
-	job, cmd, _, err := startJobProcess(&StartJobArgs{Exe: cv, Dir: dir, Args: args, Env: env, Label: "probe", Submission: NewSubmissionKey()})
+	job, cmd, _, err := startTestJob(t, &StartJobArgs{Exe: cv, Dir: dir, Args: args, Env: env, Label: "probe", Submission: NewSubmissionKey()})
 	if err != nil {
 		t.Fatal(err)
 	}
