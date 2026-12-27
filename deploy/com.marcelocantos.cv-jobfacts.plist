@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  cv-jobfacts LaunchAgent template (macOS): publishes the state of cv's
+  detached jobs as rows, for programs that keep a replica (docs/design/job-facts.md).
+  Install to ~/Library/LaunchAgents/com.marcelocantos.cv-jobfacts.plist,
+  replace /opt/homebrew/bin/cv-jobfacts if it is elsewhere and HOME_DIR with
+  your home directory (launchd expands neither ~ nor $HOME), then load with:
+    mkdir -p ~/.local/var/log
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marcelocantos.cv-jobfacts.plist
+
+  It watches the cv beside it (or on PATH) and serves on jobfacts.sock beside
+  ledger.db. Stopping it stops no job: a replica is brought level when it is
+  back.
+
+  ProcessType is Interactive, as cvd's is: on a loaded machine a Background
+  agent is throttled, and this one is what tells a waiter its job has ended.
+
+  The log is written by launchd and nothing in this repository rotates it:
+  add ~/.local/var/log/cv-jobfacts.log to whatever rotates the machine's
+  service logs. It is quiet: a line at start, and a line each time the feed
+  falls behind cv or is level again.
+-->
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.marcelocantos.cv-jobfacts</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/cv-jobfacts</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>HOME_DIR/.local/var/log/cv-jobfacts.log</string>
+	<key>StandardOutPath</key>
+	<string>HOME_DIR/.local/var/log/cv-jobfacts.log</string>
+</dict>
+</plist>

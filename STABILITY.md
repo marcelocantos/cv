@@ -47,6 +47,7 @@ job, pool and notice flags are still settling):
 | `--resume-on-start` | bool | `true` | with `--daemon`, resume interrupted jobs at startup |
 | `--guard-shell` | path | `~/.config/safesh/safesh` | with `--daemon`, the guard shell for jobs submitted from inside the guard |
 | `--clean-jobs` | bool | `false` | delete records of jobs that are not running |
+| `--watch-jobs` | bool | `false` | print where every detached job stands as a line of JSON, again whenever that changes, until stopped; read-only (cv-jobfacts publishes it) |
 | `--open` | bool | `false` | open a job's live page in the browser |
 | `--json` | bool | `false` | JSON output for `--status` and `--pools` |
 | `--label` | string | `""` | with `-d`, name the job |
@@ -251,8 +252,16 @@ Stability: **Needs review** — format is functional but may gain fields (e.g. b
 ### Machine-wide ledger
 
 `~/.local/state/cv/ledger.db` (SQLite) records detached jobs, pool holders and
-notices. The schema is versioned (`ledgerSchemaVersion`, currently 8); an older
-cv refuses a newer schema.
+notices. The schema is versioned (`ledgerSchemaVersion`, currently 10); an older
+cv refuses a newer schema. Schema 10 added `job_id`: every job id is reserved
+there with a uid before the job's directory is made, and a reservation is
+never changed or deleted, so an id is one job's for good. A job's `result`
+and `cancelled` files name that uid with the attempt and the lease, and for
+a job with a reserved id one that does not is not an ending (the job shows
+as interrupted, with a note). `cv --watch-jobs` opens the ledger read-only:
+it does not create or migrate one, and says so when the ledger is missing
+or at another schema. Moving from schema 9 is a cutover:
+`docs/upgrade-schema-10.md`.
 
 Stability: **Needs review** — added since v0.10; schema migrates forward only.
 

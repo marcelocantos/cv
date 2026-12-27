@@ -50,5 +50,18 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
-	os.Exit(m.Run())
+	// No test reaches the machine's own ledger and registry: a test that
+	// sets no state home of its own gets this one, which is thrown away.
+	// The ledger's schema is migrated by whoever opens it, and a ledger
+	// migrated by a cv under test cannot be read by the cv that is
+	// installed.
+	state, err := os.MkdirTemp("", "cv-test-state")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "making a state home for the tests: %v\n", err)
+		os.Exit(1)
+	}
+	os.Setenv("CV_STATE_HOME", state)
+	code := m.Run()
+	os.RemoveAll(state)
+	os.Exit(code)
 }

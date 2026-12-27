@@ -107,7 +107,7 @@ func TestAWaitDoesNotEndWhileTheWorkerLives(t *testing.T) {
 		VALUES ('job:7', 0, 'holding', 'job 7', ?, ?, 'boot-1', 0, 1, 'x', 'x')`, os.Getpid(), token); err != nil {
 		t.Fatal(err)
 	}
-	if !jobWorkerAlive(l, "7") {
+	if alive, err := jobWorkerAlive(l, "7"); err != nil || !alive {
 		t.Fatal("this test's own process, named by its token, does not count as alive")
 	}
 	if waitIsOver(l, "7", &JobStatus{State: JobInterrupted}) {

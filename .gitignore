@@ -13,3 +13,7 @@
 # OS
 .DS_Store
 Thumbs.db
+/jobfacts/cv-jobfacts
+/jobfacts/test.log
+/cv-jobfacts
+/jobfacts/jobfacts

@@ -14,6 +14,8 @@ push:
   update_readme_table: false
 install: |-
   bin.install "cv"
+  bin.install "cv-jobfacts"
+  pkgshare.install "deploy"
   bash_completion.install "completions/cv.bash" => "cv"
   zsh_completion.install "completions/cv.zsh" => "_cv"
 test: |-

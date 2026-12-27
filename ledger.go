@@ -26,11 +26,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,7 +77,7 @@ const (
 
 	ledgerFileName       = "ledger.db"
 	ledgerDriver         = "sqlite3" // github.com/mattn/go-sqlite3: SQLite itself, linked through cgo
-	ledgerSchemaVersion  = 9
+	ledgerSchemaVersion  = 10
 	preemptCheckInterval = 500 * time.Millisecond
 )
 
@@ -189,7 +192,30 @@ CREATE TRIGGER job_submission_never_deleted BEFORE DELETE ON job_submission
 BEGIN
     SELECT RAISE(ABORT, 'submission rows are never deleted');
 END;
+` + ledgerJobIDs + `
 `
+
+// Version 10 hands out job ids here (ReserveJobID). An id is a job's from
+// the moment its row is written, before the job has a directory, a launch
+// or a submission: nothing a later reader finds, or fails to find, in the
+// registry can make the same number another job's. uid names that one job
+// for good, in this ledger and in its record.
+const ledgerJobIDs = `
+CREATE TABLE job_id (
+    id          INTEGER PRIMARY KEY CHECK (id > 0),
+    uid         TEXT    NOT NULL UNIQUE CHECK (uid <> ''),
+    reserved_at TEXT    NOT NULL
+) STRICT;
+
+CREATE TRIGGER job_id_is_final BEFORE UPDATE ON job_id
+BEGIN
+    SELECT RAISE(ABORT, 'a job id belongs to one job for good');
+END;
+
+CREATE TRIGGER job_id_never_deleted BEFORE DELETE ON job_id
+BEGIN
+    SELECT RAISE(ABORT, 'job ids are never deleted');
+END;`
 
 const ledgerMigrateV1ToV2 = `
 ALTER TABLE lease ADD COLUMN pgid INTEGER NOT NULL DEFAULT 0;
@@ -307,6 +333,8 @@ type Ledger struct {
 	rand        func() float64                     // uniform in [0, 1)
 	sleep       func(time.Duration)                // how a retry or a waiter pauses
 	killStalled func(pgid int, token string) error // kills a lapsed exclusive-pool holder
+	// readOnly is a connection that cannot write (OpenLedgerReadOnly).
+	readOnly bool
 }
 
 // LedgerFile returns the machine's ledger: ledger.db beside the jobs
@@ -423,6 +451,11 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 					return err
 				}
 			}
+			if version < 10 {
+				if _, err := tx.Exec(ledgerJobIDs); err != nil {
+					return err
+				}
+			}
 		}
 		// PRAGMA takes no bound parameters; the value is a constant.
 		_, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", ledgerSchemaVersion))
@@ -439,9 +472,72 @@ func openLedger(path string, clock machineClock) (*Ledger, error) {
 // by it; they lapse unless released first.
 func (l *Ledger) Close() error {
 	// Keeps the query planner's statistics fresh; a no-op when nothing
-	// has changed enough to matter.
-	_, _ = l.db.Exec("PRAGMA optimize")
+	// has changed enough to matter. It writes, so a reader does not.
+	if !l.readOnly {
+		_, _ = l.db.Exec("PRAGMA optimize")
+	}
 	return l.db.Close()
+}
+
+// errNoLedger means there is no ledger file: nothing has been launched
+// from this state home, or the file was taken away.
+var errNoLedger = errors.New("there is no ledger")
+
+// OpenLedgerReadOnly opens the ledger at path for reading and for nothing
+// else. An empty path means LedgerFile.
+//
+// It is for a program that watches (jobwatch.go). It creates no file and
+// no directory, sets no journal mode, migrates nothing and writes no
+// statistics: the connection is opened read-only, so SQLite itself refuses
+// a write. A ledger that is not there is errNoLedger; one whose schema is
+// not this cv's is an error that says so, and the reader waits for a cv
+// that writes to bring it up.
+func OpenLedgerReadOnly(path string) (*Ledger, error) {
+	clock, err := newSystemClock()
+	if err != nil {
+		return nil, fmt.Errorf("ledger: %w", err)
+	}
+	if path == "" {
+		if path, err = LedgerFile(); err != nil {
+			return nil, err
+		}
+	}
+	if strings.Contains(path, "?") {
+		return nil, fmt.Errorf("ledger: path %q contains '?'", path)
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("ledger: %s: %w", path, errNoLedger)
+	} else if err != nil {
+		return nil, fmt.Errorf("ledger: %w", err)
+	}
+	// A file: URI is what carries mode=ro to SQLite. Its path is escaped,
+	// so a '%' or '#' in a directory name is not read as part of the URI.
+	dsn := (&url.URL{Scheme: "file", Path: path}).String() +
+		fmt.Sprintf("?mode=ro&_busy_timeout=%d&_query_only=1", ledgerBusyTimeout.Milliseconds())
+	db, err := sql.Open(ledgerDriver, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("ledger: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	l := &Ledger{db: db, clock: clock, rand: rand.Float64, sleep: time.Sleep, readOnly: true,
+		killStalled: func(int, string) error { return errors.New("ledger: opened read-only") }}
+	var version int
+	err = l.withBackoff(l.patience(), isBusy, func() error {
+		return db.QueryRow("PRAGMA user_version").Scan(&version)
+	})
+	switch {
+	case err != nil:
+		err = fmt.Errorf("ledger: reading %s: %w", path, err)
+	case version > ledgerSchemaVersion:
+		err = fmt.Errorf("ledger: %s was written by a newer cv (schema %d, this cv knows %d)", path, version, ledgerSchemaVersion)
+	case version < ledgerSchemaVersion:
+		err = fmt.Errorf("ledger: %s is at schema %d and this cv reads %d: the next cv that submits, runs or lists a job brings it up", path, version, ledgerSchemaVersion)
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return l, nil
 }
 
 // uptimeMS is the clock every expiry is written and read against.
@@ -651,6 +747,221 @@ func (l *Ledger) Launches(pool string) (int, error) {
 		return 0, fmt.Errorf("ledger: counting launches of %q: %w", pool, err)
 	}
 	return n, nil
+}
+
+// ReserveJobID gives a new job its id and its uid, for good, in one
+// transaction: the id after every id a job has had. That is every id
+// reserved here, every id with a launch (a lease in the job's pool) or a
+// claimed submission from before ids were reserved, and floor, which is the
+// highest id the caller found a directory for (a registry that outlived its
+// ledger).
+//
+// Nothing between two callers can give them the same id, whatever either
+// does next and however long it takes: the row is the reservation, and it
+// is never deleted. A job directory is made only for a reserved id, so
+// cleaning the registry, a launcher that pauses, and a launcher that dies
+// all leave the id spent.
+func (l *Ledger) ReserveJobID(floor uint64) (id uint64, uid string, err error) {
+	err = l.write(l.patience(), func(tx *sql.Tx) error {
+		var reserved, launched, submitted int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM job_id`).Scan(&reserved); err != nil {
+			return err
+		}
+		// The range is the pools named "job:<id>". The pool index answers
+		// it without reading a lease.
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(CAST(substr(pool, 5) AS INTEGER)), 0) FROM lease
+			WHERE pool >= 'job:' AND pool < 'job;'`).Scan(&launched); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(CAST(job_id AS INTEGER)), 0) FROM job_submission`).Scan(&submitted); err != nil {
+			return err
+		}
+		next := max(reserved, launched, submitted, 0)
+		if floor > uint64(math.MaxInt64-1) {
+			return fmt.Errorf("job id %d is out of range", floor)
+		}
+		next = max(next, int64(floor)) + 1
+		// The uid begins with the id so that it reads as what it names. The
+		// rest is random: no two reservations share it, in this ledger or
+		// in one that replaces it.
+		uid = strconv.FormatInt(next, 10) + "-" + newToken()
+		if _, err := tx.Exec(`INSERT INTO job_id (id, uid, reserved_at) VALUES (?, ?, ?)`, next, uid, l.wallText()); err != nil {
+			return err
+		}
+		id = uint64(next)
+		return nil
+	})
+	if err != nil {
+		return 0, "", fmt.Errorf("ledger: reserving a job id: %w", err)
+	}
+	return id, uid, nil
+}
+
+// A jobLaunchState is what the ledger says of one job's launches at one
+// moment, in one statement.
+type jobLaunchState struct {
+	count   int   // how many launches the job has had: its attempt
+	leaseID int64 // the latest launch's lease, 0 when there is none
+	live    bool  // that lease is held and has not run out: the job runs
+	pid     int   // the latest launch's process and its token, to ask
+	token   string
+}
+
+// generation is what changes when the job is launched again.
+func (s jobLaunchState) generation() [2]int64 { return [2]int64{int64(s.count), s.leaseID} }
+
+// jobLaunchState reads a job's launches. It is a plain read: it does not
+// take the ledger's write lock.
+func (l *Ledger) jobLaunchState(pool string) (jobLaunchState, error) {
+	var s jobLaunchState
+	// A busy database is not an answer: it is asked again, as a write is.
+	err := l.withBackoff(l.patience(), isBusy, func() error {
+		return l.db.QueryRow(`SELECT (SELECT COUNT(id) FROM lease WHERE pool = ?1), id, pid, token,
+				state = ?2 AND ended_at IS NULL AND boot_id = ?3 AND expires_up_ms > ?4
+			FROM lease WHERE pool = ?1 ORDER BY id DESC LIMIT 1`,
+			pool, leaseHolding, l.clock.BootID(), l.uptimeMS()).Scan(&s.count, &s.leaseID, &s.pid, &s.token, &s.live)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return jobLaunchState{}, nil
+	}
+	if err != nil {
+		return jobLaunchState{}, fmt.Errorf("ledger: reading the launches of %q: %w", pool, err)
+	}
+	return s, nil
+}
+
+// jobReservation is the uid the ledger reserved an id with. ok is false for
+// an id from before ids were reserved, and for one this ledger never gave.
+func (l *Ledger) jobReservation(id uint64) (uid string, ok bool, err error) {
+	err = l.db.QueryRow(`SELECT uid FROM job_id WHERE id = ?`, int64(id)).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("ledger: reading the reservation of job %d: %w", id, err)
+	}
+	return uid, true, nil
+}
+
+// jobReservationsAfter is every reservation above an id.
+func (l *Ledger) jobReservationsAfter(id uint64, into map[uint64]string) error {
+	rows, err := l.db.Query(`SELECT id, uid FROM job_id WHERE id > ?`, int64(id))
+	if err != nil {
+		return fmt.Errorf("ledger: reading the job ids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n int64
+		var uid string
+		if err := rows.Scan(&n, &uid); err != nil {
+			return fmt.Errorf("ledger: reading the job ids: %w", err)
+		}
+		into[uint64(n)] = uid
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("ledger: reading the job ids: %w", err)
+	}
+	return nil
+}
+
+// jobLaunchCounts adds, for every job, the launches made by the leases
+// above since and up to upTo. With since 0 that is every launch the ledger
+// had when upTo was its newest lease.
+func (l *Ledger) jobLaunchCounts(since, upTo int64, into map[uint64]int) error {
+	rows, err := l.db.Query(`SELECT pool, COUNT(id) FROM lease
+		WHERE pool >= 'job:' AND pool < 'job;' AND id > ? AND id <= ? GROUP BY pool`, since, upTo)
+	if err != nil {
+		return fmt.Errorf("ledger: counting the jobs' launches: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pool string
+		var n int
+		if err := rows.Scan(&pool, &n); err != nil {
+			return fmt.Errorf("ledger: counting the jobs' launches: %w", err)
+		}
+		if id, ok := jobPoolID(pool); ok {
+			into[id] += n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("ledger: counting the jobs' launches: %w", err)
+	}
+	return nil
+}
+
+// A jobLeaseSight is what the ledger says of every job's leases at one
+// moment, for the job watch (jobwatch.go).
+type jobLeaseSight struct {
+	top      int64           // the newest lease of any pool
+	live     map[uint64]bool // the jobs whose lease is live: they are running
+	launched map[uint64]bool // the jobs launched since the lease the caller named
+}
+
+// jobPoolID is the job a pool name is the liveness pool of.
+func jobPoolID(pool string) (uint64, bool) {
+	text, ok := strings.CutPrefix(pool, "job:")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(text, 10, 63)
+	return id, err == nil
+}
+
+// jobLeaseSight reads the jobs' leases. since is the top of the caller's
+// last sight, for launched; below 0 it is not wanted. These are plain
+// reads: unlike Holders they do not take the ledger's write lock, so
+// watching holds up nobody who is launching or renewing.
+func (l *Ledger) jobLeaseSight(since int64) (jobLeaseSight, error) {
+	sight := jobLeaseSight{live: map[uint64]bool{}, launched: map[uint64]bool{}}
+	fail := func(err error) (jobLeaseSight, error) {
+		return jobLeaseSight{}, fmt.Errorf("ledger: reading the jobs' leases: %w", err)
+	}
+	// Read first, so that a launch made during the reads below is above it.
+	if err := l.db.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM lease`).Scan(&sight.top); err != nil {
+		return fail(err)
+	}
+	pools := func(into map[uint64]bool, query string, args ...any) error {
+		rows, err := l.db.Query(query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var pool string
+			if err := rows.Scan(&pool); err != nil {
+				return err
+			}
+			if id, ok := jobPoolID(pool); ok {
+				into[id] = true
+			}
+		}
+		return rows.Err()
+	}
+	if err := pools(sight.live, `SELECT pool FROM lease WHERE pool >= 'job:' AND pool < 'job;' AND state = ? AND `+leaseCounts,
+		leaseHolding, l.clock.BootID(), l.uptimeMS()); err != nil {
+		return fail(err)
+	}
+	if since >= 0 && sight.top > since {
+		if err := pools(sight.launched, `SELECT pool FROM lease WHERE id > ?`, since); err != nil {
+			return fail(err)
+		}
+	}
+	return sight, nil
+}
+
+// submissionOwnerRead is SubmissionOwner as a plain read, for the job
+// watch: it does not take the ledger's write lock.
+func (l *Ledger) submissionOwnerRead(submission string) (string, error) {
+	var owner string
+	err := l.db.QueryRow(`SELECT job_id FROM job_submission WHERE submission = ?`, submission).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("ledger: reading submission: %w", err)
+	}
+	return owner, nil
 }
 
 // JobLaunch is one launch of a detached job: a lease in the job's pool.

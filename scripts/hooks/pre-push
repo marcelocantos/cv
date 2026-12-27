@@ -25,6 +25,8 @@ done
 
 GOWORK=off go build ./...
 GOWORK=off go vet ./...
+# cv-jobfacts is a module of its own (jobfacts/): ./... does not reach it.
+(cd jobfacts && GOWORK=off go build ./... && GOWORK=off go vet ./...)
 echo "✓ build + vet"
 
 att="$(git rev-parse --git-dir)/gate-attestation"

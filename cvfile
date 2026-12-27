@@ -25,13 +25,31 @@ GOWORK = off
     tree=$$(git rev-parse 'HEAD^{tree}')
     dirty=$$(git status --porcelain --untracked-files=no -- . ':!bullseye.yaml' | wc -l | tr -d ' ')
     $go run ./cmd/cv -baseline-check
-    $go vet ./...
-    $go test ./... -race -count=1 -timeout 3h
+    # cv-jobfacts (jobfacts/) is a module of its own, so ./... does not
+    # reach it. Its suite runs beside this one, not after it: the two share
+    # nothing (each cv-jobfacts test has a registry of its own). Its output
+    # is kept in .cv/ and printed when it is over.
+    mkdir -p .cv
+    jflog="$$PWD/.cv/jobfacts-gate.log"
+    (cd jobfacts && $go vet ./... && $go test ./... -race -count=1 -timeout 10m) > "$$jflog" 2>&1 &
+    jf=$$!
+    $go vet ./... || { wait $$jf || true; cat "$$jflog"; exit 1; }
+    $go test ./... -race -count=1 -timeout 3h || { wait $$jf || true; cat "$$jflog"; exit 1; }
+    wait $$jf || { cat "$$jflog"; echo "cv gate: cv-jobfacts (jobfacts/) failed" >&2; exit 1; }
+    cat "$$jflog"
     now=$$(git status --porcelain --untracked-files=no -- . ':!bullseye.yaml' | wc -l | tr -d ' ')
     if [ "$$now" -gt "$$dirty" ]; then dirty=$$now; fi
     if [ "$$(git rev-parse 'HEAD^{tree}')" != "$$tree" ]; then echo "cv gate: HEAD moved while the gate ran; not attesting" >&2; exit 1; fi
     printf 'tree=%s\ndirty=%s\nat=%s\n' "$$tree" "$$dirty" "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$$(git rev-parse --git-dir)/gate-attestation"
     echo "cv gate: attested tree $$tree (uncommitted changes: $$dirty)"
+
+# cv-jobfacts (docs/design/job-facts.md) alone: what the gate above runs
+# for it. It is a module of its own, because it links sqlpipe and the cv
+# command must not. Its first build compiles sqlpipe's C++, about a minute;
+# after that the suite takes about 15 s, most of it real jobs ending and
+# cv -watch-jobs seeing them at its own pace (twice a second).
+!jobfacts:
+    cd jobfacts && $go vet ./... && $go test ./... -race -count=1 -timeout 10m
 
 # Run the 1,000-cycle multi-process real-time soak harness (>= 8 concurrent
 # cv processes, live daemon restarts, preemption, and independent P1/P5/P10

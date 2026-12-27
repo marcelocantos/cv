@@ -336,7 +336,7 @@ func RunRunnerLeg(name, dir string, args, inputs []string) (_ int, legErr error)
 				return 1, err
 			}
 			if reply.State == JobCancelled {
-				return 130, os.WriteFile(filepath.Join(job, "cancelled"), nil, 0o600)
+				return 130, markOwnJobCancelled(job)
 			}
 			if reply.State == JobInterrupted {
 				return 1, fmt.Errorf("runner %s: its detached job was interrupted", name)
@@ -384,7 +384,7 @@ func cancelledLeg(job, recordPath string, rec *runnerRecord) (int, error) {
 	if err := writeJSONFile(recordPath, rec); err != nil {
 		return 1, err
 	}
-	return 130, os.WriteFile(filepath.Join(job, "cancelled"), nil, 0o600)
+	return 130, markOwnJobCancelled(job)
 }
 
 // Tests link the CLI fixture with a private stand-in for this fixed path.

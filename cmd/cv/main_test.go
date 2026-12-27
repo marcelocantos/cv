@@ -74,6 +74,10 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "building cv: %v\n%s", err, out)
 		os.Exit(1)
 	}
+	// A cv the suite starts without a state home of its own gets this one,
+	// never the machine's: a ledger migrated by the cv under test cannot be
+	// read by the cv that is installed.
+	os.Setenv("CV_STATE_HOME", filepath.Join(dir, "state"))
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)

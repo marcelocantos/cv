@@ -1,0 +1,6 @@
+github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
+github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
+github.com/marcelocantos/sqlpipe/go/sqlpipe v0.49.0 h1:2ePcewQFpc3wGmKBpkfb8hWkhSO7hzP7Vt+S753kj0o=
+github.com/marcelocantos/sqlpipe/go/sqlpipe v0.49.0/go.mod h1:SATkl5hQTixgXBQTSm2UOnJOracyn2FHmOrNo6z53Wc=
+github.com/pierrec/lz4/v4 v4.1.25 h1:kocOqRffaIbU5djlIBr7Wh+cx82C0vtFb0fOurZHqD0=
+github.com/pierrec/lz4/v4 v4.1.25/go.mod h1:EoQMVJgeeEOMsCqCzqFm2O0cJvljX2nGZjcRIPL34O4=

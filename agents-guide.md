@@ -553,6 +553,7 @@ cv --pools [--json]              # machine-wide pools, live holders, and queued 
 cv --cancel $id                  # stop the job and its recipes
 cv --resume [$id...]             # restart interrupted jobs (or given ids)
 cv --clean-jobs                  # delete records of jobs that are not running
+cv --watch-jobs                  # every job's state as JSON lines, again at each change (read-only; cv-jobfacts reads it)
 cv --daemon                      # optional thin restart-safe daemon on cvd.sock
 cv --daemon -mcp 127.0.0.1:18748 # ...also serving the read-only MCP interface
 cv -mcp 127.0.0.1:18748          # the MCP interface alone

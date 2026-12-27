@@ -532,9 +532,12 @@ func readHistory(home, id, workDir string, command []string, since time.Time) []
 			j.Origin = jobOriginFromEnv(j.Env)
 		}
 		r := &pastRun{id: j.ID, dir: dir, owner: jobOwner(j.Origin), created: j.Created, attempts: j.Attempts, record: readJobImpatience(dir)}
-		var res jobResult
-		if !fileExists(filepath.Join(dir, "cancelled")) && readJSONFile(filepath.Join(dir, "result"), &res) == nil {
-			r.ended, r.exitCode, r.finished = true, res.ExitCode, res.Finished
+		// How its latest launch ended, if a whole result says so: one cut
+		// short, or an earlier launch's, is not how this run went.
+		if _, marked, _ := readJobMark(dir); !marked {
+			if res, has, err := readJobResult(dir); has && err == nil && res.UID == j.UID && (res.Attempt == 0 || res.Attempt == j.Attempts) {
+				r.ended, r.exitCode, r.finished = true, res.ExitCode, res.Finished
+			}
 		}
 		out = append(out, r)
 	}

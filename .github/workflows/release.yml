@@ -56,6 +56,18 @@ jobs:
           grep -E "^(--- FAIL|FAIL|ok|panic)" test.log || true
           exit "$status"
 
+      # cv-jobfacts is a module of its own (jobfacts/), which ./... above
+      # does not reach. Its tests start real jobs too.
+      - name: Run cv-jobfacts tests
+        timeout-minutes: 20
+        working-directory: jobfacts
+        run: |
+          perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' \
+            go test -v -timeout 10m ./... 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          grep -E "^(--- FAIL|FAIL|ok|panic)" test.log || true
+          exit "$status"
+
       - name: Build binary
         run: |
           # A dry run on a branch has no tag; name it for the branch.
@@ -73,7 +85,13 @@ jobs:
           fi
           go build -tags "$tags" -ldflags "$flags" -o cv ./cmd/cv
           ./cv -version
-          tar czf "cv-${version}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" cv completions/
+          # cv-jobfacts links sqlpipe (C++) and its own SQLite; the same
+          # flags make it static on Linux.
+          (cd jobfacts && go build -tags "$tags" -ldflags "$flags" -o ../cv-jobfacts .)
+          ./cv-jobfacts --version
+          ./cv-jobfacts --help-agent > /dev/null
+          tar czf "cv-${version}-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" cv cv-jobfacts completions/ \
+            deploy/com.marcelocantos.cv-jobfacts.plist
 
       - name: Upload release asset
         if: startsWith(github.ref, 'refs/tags/')

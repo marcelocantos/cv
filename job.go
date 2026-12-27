@@ -22,6 +22,7 @@
 package cv
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,8 +42,13 @@ import (
 
 // Job is the stored description of a detached run.
 type Job struct {
-	Runner   string    `json:"runner,omitempty"`
-	ID       string    `json:"id"`
+	Runner string `json:"runner,omitempty"`
+	ID     string `json:"id"`
+	// UID names this job and no other, for good: the ledger wrote it when
+	// it reserved the id (Ledger.ReserveJobID), and a record whose uid is
+	// not the ledger's for its id is not that job. A job from before ids
+	// were reserved has none (JobUID then makes one from its creation).
+	UID      string    `json:"uid,omitempty"`
 	Dir      string    `json:"dir"`                // working directory the run starts in
 	Args     []string  `json:"args"`               // cv arguments, without --detach
 	Env      []string  `json:"env"`                // environment captured at --detach
@@ -84,6 +90,19 @@ const (
 	JobFailed      JobState = "failed"      // exited non-zero
 	JobCancelled   JobState = "cancelled"   // stopped by --cancel
 	JobInterrupted JobState = "interrupted" // its lease lapsed without a result
+
+	// The two below are said by the job watch (jobwatch.go) and by nothing
+	// else. The status commands show both as interrupted, as they always
+	// have: a job in either can be started with -resume.
+	//
+	// jobUnstarted: the job has a record and the ledger has no launch of
+	// it. Its launcher has not got that far, or died before it did.
+	jobUnstarted JobState = "unstarted"
+	// jobUnreadable: the job's record, its result or its cancelled marker
+	// is there and cannot be believed. It says nothing of how the job
+	// ended, and it is not "interrupted": nothing may take it for a job
+	// that stopped without a result.
+	jobUnreadable JobState = "unreadable"
 )
 
 // JobStatus is a Job together with its current state and active pool leases.
@@ -97,6 +116,9 @@ type JobStatus struct {
 	Note     string          `json:"note,omitempty"`     // something cv did to the job that its exit code does not say
 	// Impatience is the job's expectation and the nudges it sent.
 	Impatience *JobImpatience `json:"impatience,omitempty"`
+	// unreadable says the job is shown as interrupted because its record or
+	// its result cannot be believed (jobUnreadable), and why.
+	unreadable string
 }
 
 var currentJobID string
@@ -105,10 +127,142 @@ var currentJobID string
 // detached job.
 func CurrentJobID() string { return currentJobID }
 
-// jobResult is what a job writes as it ends.
+// jobResult is what a job writes as it ends. UID, Attempt and LeaseID say
+// whose ending it is: which job, and which launch of it. A result is how
+// that launch of that job ended and no other, so a reader that finds a later
+// launch in the ledger, or another job in the directory, does not take it
+// for theirs. Attempt and lease ids repeat from one ledger to the next; the
+// uid does not. A result from before ids were reserved has none of the
+// three (whoseEnding).
 type jobResult struct {
 	ExitCode int       `json:"exit_code"`
 	Finished time.Time `json:"finished"`
+	UID      string    `json:"uid,omitempty"`
+	Attempt  int       `json:"attempt,omitempty"`
+	LeaseID  int64     `json:"lease_id,omitempty"`
+}
+
+// A jobMark is what the cancelled marker says: which launch of which job
+// was cancelled. A marker from before ids were reserved is an empty file.
+type jobMark struct {
+	UID     string `json:"uid,omitempty"`
+	Attempt int    `json:"attempt,omitempty"`
+	LeaseID int64  `json:"lease_id,omitempty"`
+}
+
+// Which launch of its job this process is: the attempt, the ledger lease
+// and the token its launcher gave it. All zero when it is no job; the
+// attempt is 0 when it was started by a cv that did not say.
+var (
+	currentJobAttempt int
+	currentJobLease   int64
+	currentJobToken   string
+)
+
+// readJobResult reads the result in dir. has is false when there is none.
+// An error means there is one and it does not say how a job ended: it is
+// cut short, it is not JSON, or it lacks the exit code or the time, which
+// every result a job writes has. Whose ending it is, is for whoseEnding.
+func readJobResult(dir string) (res jobResult, has bool, err error) {
+	data, err := os.ReadFile(filepath.Join(dir, "result"))
+	if errors.Is(err, os.ErrNotExist) {
+		return jobResult{}, false, nil
+	}
+	if err != nil {
+		return jobResult{}, true, err
+	}
+	var raw struct {
+		ExitCode *int       `json:"exit_code"`
+		Finished *time.Time `json:"finished"`
+		UID      string     `json:"uid"`
+		Attempt  int        `json:"attempt"`
+		LeaseID  int64      `json:"lease_id"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return jobResult{}, true, fmt.Errorf("its result is not JSON: %w", err)
+	}
+	switch {
+	case raw.ExitCode == nil:
+		return jobResult{}, true, errors.New("its result has no exit code")
+	case raw.Finished == nil || raw.Finished.IsZero():
+		return jobResult{}, true, errors.New("its result does not say when it finished")
+	case raw.Attempt < 0 || raw.LeaseID < 0:
+		return jobResult{}, true, errors.New("its result names a launch below 1")
+	}
+	return jobResult{ExitCode: *raw.ExitCode, Finished: *raw.Finished, UID: raw.UID, Attempt: raw.Attempt, LeaseID: raw.LeaseID}, true, nil
+}
+
+// readJobMark reads the cancelled marker in dir. has is false when there is
+// none. An empty file is the marker cv wrote before a marker named its
+// launch, and reads as one that names none; anything else must be a JSON
+// object (null, a list and a string are not markers). Whether a marker that
+// names no job is an ending at all is for whoseEnding: it is only for a job
+// from before ids were reserved.
+func readJobMark(dir string) (mark jobMark, has bool, err error) {
+	data, err := os.ReadFile(filepath.Join(dir, "cancelled"))
+	if errors.Is(err, os.ErrNotExist) {
+		return jobMark{}, false, nil
+	}
+	if err != nil {
+		return jobMark{}, true, err
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return jobMark{}, true, nil
+	}
+	if !strings.HasPrefix(text, "{") || json.Unmarshal(data, &mark) != nil || mark.Attempt < 0 || mark.LeaseID < 0 {
+		return jobMark{}, true, errors.New("its cancelled marker cannot be read")
+	}
+	return mark, true, nil
+}
+
+// writeJobMark marks the launch (attempt, leaseID) of job uid, in dir,
+// cancelled.
+func writeJobMark(dir, uid string, attempt int, leaseID int64) error {
+	return writeJSONFile(filepath.Join(dir, "cancelled"), &jobMark{UID: uid, Attempt: attempt, LeaseID: leaseID})
+}
+
+// launchOwnsDir reports whether dir is still the directory of the launch
+// that was given token, and if it is, which job that is (its uid, "" for a
+// job from before ids were reserved) and which launch.
+//
+// A job's process is told its directory by path when it starts, and may
+// outlive what was at that path: a registry that is moved aside and started
+// again gives the same path to another job, whose attempt and lease numbers
+// are the same small numbers. The record in the directory names the token
+// of its latest launch (launchJobProcess), and no two launches share one.
+// So a process writes how it ended only into a directory whose record names
+// its own token: never into another job's, and never over a later launch of
+// its own job. A process that was given no token (a launcher from before
+// they were) cannot be told apart, and is believed.
+func launchOwnsDir(dir, token string) (uid string, attempt int, err error) {
+	var record struct {
+		ID       string `json:"id"`
+		UID      string `json:"uid"`
+		Attempts int    `json:"attempts"`
+		Token    string `json:"token"`
+	}
+	if err := readJSONFile(filepath.Join(dir, "job.json"), &record); err != nil {
+		return "", 0, fmt.Errorf("the record in %s cannot be read: %w", dir, err)
+	}
+	if record.ID != filepath.Base(dir) {
+		return "", 0, fmt.Errorf("%s holds the record of job %.20q", dir, record.ID)
+	}
+	if token != "" && record.Token != token {
+		return "", 0, fmt.Errorf("%s now holds another launch's record: the registry was replaced, or the job was launched again", dir)
+	}
+	return record.UID, record.Attempts, nil
+}
+
+// markOwnJobCancelled is a job's own process marking its launch cancelled
+// (a runner leg that was cancelled on the runner). It marks nothing in a
+// directory that is no longer its launch's.
+func markOwnJobCancelled(dir string) error {
+	uid, attempt, err := launchOwnsDir(dir, currentJobToken)
+	if err != nil {
+		return err
+	}
+	return writeJobMark(dir, uid, cmp.Or(currentJobAttempt, attempt), currentJobLease)
 }
 
 const (
@@ -117,6 +271,7 @@ const (
 	// for its recipes; it does not mark the job supervisor itself.
 	JobIDEnv          = "CV_JOB_ID"
 	jobLeaseEnv       = "CV_JOB_LEASE"    // ledger lease id held by the job's process
+	jobAttemptEnv     = "CV_JOB_ATTEMPT"  // which launch of the job the process is
 	jobTokenEnv       = "CV_JOB_TOKEN"    // UUID identifying the job's process group
 	jobTokenArgPrefix = "--cv-job-token=" // internal first arg keeping the UUID in the kernel cmdline
 
@@ -232,33 +387,46 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		return nil, nil, 0, err
 	}
 
-	// Allocate the next id. Mkdir is the atomic step: two callers racing
-	// for the same number cannot both create the directory.
-	next := uint64(1)
-	entries, err := os.ReadDir(home)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	for _, e := range entries {
-		if n, err := strconv.ParseUint(e.Name(), 10, 63); err == nil && n >= next {
-			next = n + 1
-		}
-	}
-	var dir string
+	// The id is reserved in the ledger before anything is made under it
+	// (Ledger.ReserveJobID): one transaction gives this job an id no job
+	// has had and none will have. The directories alone do not say which
+	// ids are spent, because -clean-jobs removes them, and neither does
+	// "the highest id anything has used so far" read at some earlier
+	// moment: a launcher that read it, paused, and made its directory after
+	// another job had come and been cleaned away took that job's id, and
+	// with it that job's launch in the ledger.
+	var (
+		next uint64
+		uid  string
+		dir  string
+	)
 	for {
+		floor, err := highestJobDir(home)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if next, uid, err = reserveJobID(floor); err != nil {
+			return nil, nil, 0, err
+		}
+		if afterJobIDReserved != nil {
+			afterJobIDReserved(next)
+		}
 		dir = filepath.Join(home, strconv.FormatUint(next, 10))
-		err := os.Mkdir(dir, 0o700)
+		err = os.Mkdir(dir, 0o700)
 		if err == nil {
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, nil, 0, err
 		}
-		next++
+		// A directory nobody reserved this id for: one a hand put there
+		// after the listing above. It is not this job's. The id stays
+		// spent, and the next reservation is above it.
 	}
 
 	job := &Job{
 		ID:      strconv.FormatUint(next, 10),
+		UID:     uid,
 		Runner:  args.Runner,
 		Dir:     args.Dir,
 		Args:    args.Args,
@@ -312,6 +480,35 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 	}
 	return job, cmd, leaseID, nil
 }
+
+// highestJobDir is the highest id that has a directory in home.
+func highestJobDir(home string) (uint64, error) {
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return 0, err
+	}
+	var highest uint64
+	for _, e := range entries {
+		if n, err := strconv.ParseUint(e.Name(), 10, 63); err == nil && n > highest {
+			highest = n
+		}
+	}
+	return highest, nil
+}
+
+func reserveJobID(floor uint64) (uint64, string, error) {
+	ledger, err := OpenLedger("")
+	if err != nil {
+		return 0, "", err
+	}
+	defer ledger.Close()
+	return ledger.ReserveJobID(floor)
+}
+
+// afterJobIDReserved, when set by a test, runs between a job's id being
+// reserved and its directory being made: where a launcher can pause for as
+// long as it likes while other jobs come and go.
+var afterJobIDReserved func(id uint64)
 
 // afterSubmissionClaimed, when set by a test, runs between claiming a
 // submission key and launching its job: where a launcher that dies
@@ -409,7 +606,9 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 		}
 	}()
 
-	// A fresh attempt starts without the previous attempt's verdict.
+	// A fresh attempt starts without the previous attempt's verdict. Until
+	// the record below says this attempt, a reader takes whatever is still
+	// here for the previous one's (jobStandingIn).
 	os.Remove(filepath.Join(dir, "result"))
 	os.Remove(filepath.Join(dir, "cancelled"))
 
@@ -452,6 +651,7 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 	cmd.Env = append(append([]string{}, job.Env...),
 		jobDirEnv+"="+dir,
 		jobLeaseEnv+"="+strconv.FormatInt(leaseID, 10),
+		jobAttemptEnv+"="+strconv.Itoa(attempt),
 		jobTokenEnv+"="+token,
 		guardShellEnv+"="+guard,
 	)
@@ -489,6 +689,9 @@ func EnterJob() (finish func(exitCode int)) {
 	// is never mistaken for the job supervisor.
 	os.Unsetenv(jobDirEnv)
 	os.Unsetenv(jobLeaseEnv)
+	currentJobAttempt, _ = strconv.Atoi(os.Getenv(jobAttemptEnv))
+	currentJobToken = token
+	os.Unsetenv(jobAttemptEnv)
 	// A guarded job: every command this process starts goes through the
 	// guard shell. Said once in the job's log, which is where a failure
 	// under the guard will be read.
@@ -510,7 +713,12 @@ func EnterJob() (finish func(exitCode int)) {
 	os.Setenv(JobIDEnv, jobID)
 	var ledger *Ledger
 	var lease *Lease
-	if leaseID, err := strconv.ParseInt(leaseStr, 10, 64); err == nil && leaseID > 0 {
+	leaseID, err := strconv.ParseInt(leaseStr, 10, 64)
+	if err != nil {
+		leaseID = 0
+	}
+	currentJobLease = leaseID
+	if leaseID > 0 {
 		if l, err := OpenLedger(""); err == nil {
 			ledger = l
 			pid := os.Getpid()
@@ -524,7 +732,7 @@ func EnterJob() (finish func(exitCode int)) {
 	// The job watches how long it takes, and says so when that is longer
 	// than it should be (impatience.go).
 	stopWatch := startJobWatch(jobID, dir)
-	stopBusy := startBusySampler(dir)
+	stopBusy := startBusySampler(dir, token)
 
 	// Serialize shutdown between SIGTERM and normal return so SIGTERM never
 	// calls os.Exit mid-webhook-delivery while holding a 30 s delivery claim.
@@ -555,12 +763,30 @@ func EnterJob() (finish func(exitCode int)) {
 		close(doneCh)
 		finishMu.Lock()
 		defer finishMu.Unlock()
-		cancelled := fileExists(filepath.Join(dir, "cancelled"))
-		// Write the result before releasing the lease so the instant the
-		// lease ends, any reader sees the terminal verdict rather than
-		// "interrupted".
-		if !cancelled {
-			_ = writeJSONFile(filepath.Join(dir, "result"), &jobResult{ExitCode: exitCode, Finished: time.Now()})
+		// How it ended is written only into the directory of this launch:
+		// one that now holds another job (the registry was replaced under
+		// this process), or a later launch of this job, is not written to
+		// and not read. The result names the job by the uid in the record
+		// that names this launch's token.
+		uid, attempt, ownErr := launchOwnsDir(dir, token)
+		attempt = cmp.Or(currentJobAttempt, attempt)
+		cancelled := false
+		if ownErr != nil {
+			// Said in the job's own log, which this process still has open.
+			fmt.Fprintf(os.Stderr, "cv: job %s: how it ended (exit %d) is not written: %v\n", jobID, exitCode, ownErr)
+		} else {
+			// Cancelled in this launch: a marker that names another job or
+			// another launch is not this one's. One that cannot be read is
+			// left to say so, with no result beside it.
+			mark, marked, markErr := readJobMark(dir)
+			cancelled = marked && (markErr != nil || mark.UID == uid && (mark.Attempt == 0 || mark.Attempt == attempt))
+			// Write the result before releasing the lease so the instant the
+			// lease ends, any reader sees the terminal verdict rather than
+			// "interrupted".
+			if !cancelled {
+				_ = writeJSONFile(filepath.Join(dir, "result"), &jobResult{ExitCode: exitCode, Finished: time.Now(),
+					UID: uid, Attempt: attempt, LeaseID: leaseID})
+			}
 		}
 		if lease != nil {
 			_ = lease.Release()
@@ -624,45 +850,37 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 			return nil, errJobNotClaimed
 		}
 	}
-	running, err := jobIsRunningWithLedger(ledger, st.ID)
-	if err != nil {
-		return nil, err
-	}
 	st.Impatience = readJobImpatience(dir)
 	if st.Runner != "" {
 		st.Leg = readRunnerLeg(dir)
 	}
-	var res jobResult
-	switch {
-	case running:
-		st.State = JobRunning
+	stand, err := jobStandingIn(ledger, dir, st.ID)
+	if err != nil {
+		return nil, err
+	}
+	res := stand.Result
+	switch st.State = stand.State; stand.State {
+	case jobUnstarted:
+		st.State = JobInterrupted
+	case jobUnreadable:
+		// Shown as interrupted, and said why. It is not resumed with the
+		// interrupted jobs (resumeInterruptedProcesses): it may have run
+		// to its end.
+		st.State, st.Note, st.unreadable = JobInterrupted, stand.Why, stand.Why
+	}
+	switch st.State {
+	case JobRunning:
 		if reason := readCapacityWait(dir); reason != "" {
 			st.Note = reason
 		}
-	case fileExists(filepath.Join(dir, "cancelled")):
-		st.State = JobCancelled
-	case readJSONFile(filepath.Join(dir, "result"), &res) == nil:
+	case JobDone, JobFailed:
 		st.ExitCode = res.ExitCode
 		st.Finished = res.Finished
-		if res.ExitCode == 0 {
-			st.State = JobDone
-		} else {
-			st.State = JobFailed
+		if st.State == JobFailed {
 			if note := starvedNote(st); note != "" {
 				st.Note = note
 			}
 		}
-	case jobWorkerAlive(ledger, st.ID):
-		// Its lease lapsed while a loaded machine stalled it, but its
-		// worker lives on and will reclaim the lease (🎯T28). Calling it
-		// interrupted would notify too early and let a resume launch a
-		// second copy.
-		st.State = JobRunning
-		if reason := readCapacityWait(dir); reason != "" {
-			st.Note = reason
-		}
-	default:
-		st.State = JobInterrupted
 	}
 	if st.Runner != "" && st.State == JobRunning {
 		if fileExists(filepath.Join(dir, runnerCancelFile)) {
@@ -672,6 +890,205 @@ func readJobStatusWithLedger(ledger *Ledger, dir string) (*JobStatus, error) {
 		}
 	}
 	return st, nil
+}
+
+// A jobStanding is where a job stands, and which launch of it that is true
+// of. An ending (done, failed, cancelled) is always the ending of launch
+// Attempt, and of no other.
+type jobStanding struct {
+	State   JobState
+	Attempt int   // how many launches the ledger has for the job
+	LeaseID int64 // the lease of the latest, 0 when there is none
+	Result  jobResult
+	// Why says what cannot be believed, for jobUnreadable.
+	Why string
+}
+
+// standingTries is how many times jobStandingIn reads a job that is
+// launched again while it is being read.
+const standingTries = 5
+
+// betweenStandingReads, when set by a test, runs after a job's files have
+// been read and before the ledger is asked whether it was launched again.
+var betweenStandingReads func(id string)
+
+// jobStandingIn is the rule for where a job stands. Every reader of a
+// job's state goes through here: the status commands, the waits, and the
+// watch that cv-jobfacts publishes (jobwatch.go).
+//
+// What it reads is in two places, the ledger and the job's directory, and
+// nothing makes one read of both. So the ledger is asked first which launch
+// is the latest, then the files are read, then the ledger is asked again:
+// if the job was launched in between, what was read may be half of each
+// launch, and it is all read again. An error means the ledger could not be
+// read, or the job would not stand still: it says nothing of the job.
+//
+// A result or a cancelled marker is an ending only with proof of whose it
+// is (whoseEnding): the job, by the uid the ledger reserved its id with, and
+// the launch, by its attempt and its lease, all of which it must name. And
+// the record must say that the latest launch got as far as clearing the
+// files of the one before (launchJobProcess does that, then writes the
+// attempt). One that is there and does not carry that proof is jobUnreadable
+// and never an ending: it names no job, another job, or a launch the ledger
+// does not have. Only a job from before ids were reserved, which the ledger
+// has no reservation for and whose record has no uid, may have an ending
+// that names nothing.
+//
+// A result that is there and cannot be read is jobUnreadable, not
+// interrupted: nobody saw the job stop without one. A job the ledger has no
+// launch of is jobUnstarted, unless it is from before ids were reserved and
+// its directory holds an ending and a record that agree, which is a registry
+// older than its ledger.
+func jobStandingIn(ledger *Ledger, dir, id string) (jobStanding, error) {
+	pool := jobPool(id)
+	number, err := strconv.ParseUint(id, 10, 63)
+	if err != nil {
+		return jobStanding{}, fmt.Errorf("invalid job id %q", id)
+	}
+	for range standingTries {
+		before, err := ledger.jobLaunchState(pool)
+		if err != nil {
+			return jobStanding{}, err
+		}
+		if before.live {
+			return jobStanding{State: JobRunning, Attempt: before.count, LeaseID: before.leaseID}, nil
+		}
+		// Asked before the files are read: a worker that is gone writes
+		// nothing more, so "no result" below is final for this launch.
+		alive := before.pid > 0 && before.token != "" && processHasToken(before.pid, before.token)
+		var record struct {
+			UID      string `json:"uid"`
+			Attempts int    `json:"attempts"`
+		}
+		recordErr := readJSONFile(filepath.Join(dir, "job.json"), &record)
+		mark, marked, markErr := readJobMark(dir)
+		res, has, resErr := readJobResult(dir)
+		// The reservation is read after the record: an id is reserved before
+		// its record is written (startJobProcess), so a record that is there
+		// is never ahead of its reservation.
+		reservedUID, reserved, err := ledger.jobReservation(number)
+		if err != nil {
+			return jobStanding{}, err
+		}
+		if betweenStandingReads != nil {
+			betweenStandingReads(id)
+		}
+		after, err := ledger.jobLaunchState(pool)
+		if err != nil {
+			return jobStanding{}, err
+		}
+		if after.generation() != before.generation() {
+			continue
+		}
+		st := jobStanding{Attempt: before.count, LeaseID: before.leaseID}
+		switch {
+		case recordErr != nil:
+			st.State, st.Why = jobUnreadable, "its record cannot be read"
+			return st, nil
+		case reserved && record.UID != reservedUID:
+			// Another job's directory under this id: nothing in it says how
+			// the job the ledger gave the id to stands.
+			st.State, st.Why = jobUnreadable, "its record is not that of the job the ledger gave this id to"
+			return st, nil
+		case !reserved && record.UID != "":
+			st.State, st.Why = jobUnreadable, "the ledger has no record of giving out its id"
+			return st, nil
+		}
+		who := jobIdentity{uid: reservedUID, reserved: reserved, attempt: before.count, leaseID: before.leaseID}
+		// Whether what is in the directory is the latest launch's. With no
+		// launch in the ledger there is none to contradict it.
+		cleared := before.count == 0 || record.Attempts == before.count
+		markIs, markWhy := false, ""
+		if marked && markErr == nil {
+			markIs, markWhy = who.whoseEnding("cancelled marker", mark.UID, mark.Attempt, mark.LeaseID)
+		}
+		resIs, resWhy := false, ""
+		if has && resErr == nil {
+			resIs, resWhy = who.whoseEnding("result", res.UID, res.Attempt, res.LeaseID)
+		}
+		switch {
+		case !cleared:
+			// The files are an earlier launch's, whatever they say: the
+			// latest launch has no ending.
+			st.State = JobInterrupted
+			if alive {
+				st.State = JobRunning
+			}
+		case marked && markErr != nil:
+			st.State, st.Why = jobUnreadable, markErr.Error()
+		case marked && markWhy != "":
+			st.State, st.Why = jobUnreadable, markWhy
+		case marked && markIs:
+			st.State = JobCancelled
+		case has && resErr != nil:
+			st.State, st.Why = jobUnreadable, resErr.Error()
+		case has && resWhy != "":
+			st.State, st.Why = jobUnreadable, resWhy
+		case has && resIs:
+			st.Result = res
+			if st.State = JobDone; res.ExitCode != 0 {
+				st.State = JobFailed
+			}
+		case alive:
+			// Its lease lapsed while a loaded machine stalled it, but its
+			// worker lives on and will reclaim the lease (🎯T28). Calling it
+			// interrupted would notify too early and let a resume launch a
+			// second copy.
+			st.State = JobRunning
+		case before.count == 0:
+			st.State = jobUnstarted
+		default:
+			st.State = JobInterrupted
+		}
+		return st, nil
+	}
+	return jobStanding{}, fmt.Errorf("job %s was launched again at each of %d reads of it", id, standingTries)
+}
+
+// A jobIdentity is whose ending a reader is looking for: the job the ledger
+// reserved the id for (uid; reserved is false for an id from before ids
+// were reserved, which has none) and its latest launch.
+type jobIdentity struct {
+	uid      string
+	reserved bool
+	attempt  int
+	leaseID  int64
+}
+
+// whoseEnding judges a result or a cancelled marker (what) that names job
+// uid, launch attempt and lease leaseID. latest says it is the ending of
+// the job's latest launch. why, when not empty, says that it is there and
+// cannot be believed, so the job is unreadable; with neither, it is an
+// earlier launch's, and says nothing of the latest.
+//
+// A job whose id the ledger reserved has a uid, and everything cv writes of
+// how it ended names the uid, the attempt and the lease. Attempts and lease
+// ids are small numbers that every ledger gives out again; the uid is what
+// makes the three one launch of one job. So for such a job all three must
+// be there and be the ledger's: a file without them was not written by the
+// cv that ran the job, and one with another uid was written by another
+// job's process.
+//
+// Only a job from before ids were reserved is read by the older rule, under
+// which a result or marker may name nothing: there is no reservation for
+// its id, and (checked by the caller) no uid in its record. cv gives no
+// such job a uid, so a file that names one is not its own.
+func (j jobIdentity) whoseEnding(what, uid string, attempt int, leaseID int64) (latest bool, why string) {
+	if !j.reserved {
+		if uid != "" {
+			return false, "its " + what + " names a job, and the ledger has no record of giving out this id"
+		}
+		return (attempt == 0 || attempt == j.attempt) && (leaseID == 0 || j.leaseID == 0 || leaseID == j.leaseID), ""
+	}
+	switch {
+	case uid == "" || attempt < 1 || leaseID < 1:
+		return false, "its " + what + " does not say which job and which launch it is of"
+	case uid != j.uid:
+		return false, "its " + what + " is another job's"
+	case attempt > j.attempt || attempt == j.attempt && leaseID != j.leaseID:
+		return false, "its " + what + " names a launch the ledger does not have"
+	}
+	return attempt == j.attempt, ""
 }
 
 // starvedNote is set on a failed job whose run shared a machine whose
@@ -719,7 +1136,9 @@ func readBusyPct(dir string) (float64, bool) {
 
 // startBusySampler records the machine's CPU utilisation during the run
 // so a failed job can say it was starved from samples taken while it ran.
-func startBusySampler(dir string) func() {
+// token is the launch's: nothing is written into a directory that is no
+// longer its own (launchOwnsDir).
+func startBusySampler(dir, token string) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -732,6 +1151,9 @@ func startBusySampler(dir string) func() {
 			}
 			if pct > max {
 				max = pct
+				if _, _, err := launchOwnsDir(dir, token); err != nil {
+					return
+				}
 				_ = os.WriteFile(filepath.Join(dir, cpuBusyFile), []byte(strconv.FormatFloat(max, 'f', 1, 64)), 0o600)
 			}
 		}
@@ -768,22 +1190,26 @@ func jobStillRunning(ledger *Ledger, id string) (bool, error) {
 // is still alive, verified by its token so a reused pid never counts. A
 // worker stalled past its lease (a heavily loaded machine) shows as
 // interrupted until it reclaims the lease (🎯T22); a wait must not end
-// on that.
-func jobWorkerAlive(ledger *Ledger, id string) bool {
-	var pid int
-	var token string
-	err := ledger.db.QueryRow(`SELECT pid, token FROM lease WHERE pool = ? ORDER BY id DESC LIMIT 1`, jobPool(id)).Scan(&pid, &token)
-	return err == nil && pid > 0 && token != "" && processHasToken(pid, token)
+// on that. An error means the ledger could not be asked, which is not the
+// same as a worker that is gone.
+func jobWorkerAlive(ledger *Ledger, id string) (bool, error) {
+	launch, err := ledger.jobLaunchState(jobPool(id))
+	if err != nil {
+		return false, err
+	}
+	return launch.pid > 0 && launch.token != "" && processHasToken(launch.pid, launch.token), nil
 }
 
 // waitIsOver reports whether a wait can end with st: the job has ended
-// and its worker is gone.
+// and its worker is gone. A worker that could not be asked after is not
+// known to be gone, and the wait goes on.
 func waitIsOver(ledger *Ledger, id string, st *JobStatus) bool {
 	switch st.State {
 	case JobRunning:
 		return false
 	case JobInterrupted:
-		return !jobWorkerAlive(ledger, id)
+		alive, err := jobWorkerAlive(ledger, id)
+		return err == nil && !alive
 	}
 	return true
 }
@@ -985,7 +1411,12 @@ func CancelJob(id string) error {
 	if len(holders) == 0 {
 		return fmt.Errorf("job %s is not running", id)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "cancelled"), nil, 0o600); err != nil {
+	// The marker says which launch it cancels: the one holding the lease.
+	launches, err := ledger.Launches(jobPool(id))
+	if err != nil {
+		return err
+	}
+	if err := writeJobMark(dir, job.UID, launches, holders[len(holders)-1].ID); err != nil {
 		return err
 	}
 	for _, h := range holders {
@@ -1048,7 +1479,7 @@ func resumeInterruptedProcesses(exe string, guarded bool) ([]resumedJob, error) 
 	}
 	var resumed []resumedJob
 	for _, j := range jobs {
-		if j.State != JobInterrupted {
+		if j.State != JobInterrupted || j.unreadable != "" {
 			continue
 		}
 		cmd, leaseID, err := resumeJobProcess(exe, j.ID, true, guarded)
@@ -1104,7 +1535,7 @@ func resumeJobProcess(exe, id string, onlyInterrupted, guarded bool) (*exec.Cmd,
 		// (🎯T28): a second launch would collide with it (🎯T30).
 		return nil, 0, errJobRunning
 	}
-	if onlyInterrupted && st.State != JobInterrupted {
+	if onlyInterrupted && (st.State != JobInterrupted || st.unreadable != "") {
 		return nil, 0, errJobNotInterrupted
 	}
 	job := st.Job

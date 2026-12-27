@@ -1113,6 +1113,7 @@ process, started in its own session, and one directory per job under
 | `--cancel ID` | Stop the job and its recipes |
 | `--resume [ID...]` | Restart the given jobs, or every interrupted job |
 | `--clean-jobs` | Delete the records of jobs that are not running |
+| `--watch-jobs` | Print where every detached job stands as a line of JSON, again whenever that changes, until stopped. Read-only: it sends no notice and starts no job. `cv-jobfacts` publishes it (docs/design/job-facts.md) |
 | `--daemon` | Run the thin restart-safe daemon on `cvd.sock` |
 | `--resume-on-start` | With `--daemon`, automatically resume interrupted jobs on startup (default true) |
 | `-observe` | One notice-observer pass (`-observe-dry-run`, `-observe-grace`, `-observe-follow`) |
