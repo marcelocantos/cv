@@ -270,6 +270,12 @@ func refresh(slot string, anchor bool) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("tree.json is not a regular file")
 	}
+	// cv creates both directories before writing the record. Even a
+	// recycled inode cannot explain a later birth. Equal times are
+	// possible when creation and the write share a filesystem tick.
+	if anchor && max(dir.Birth, parent.Birth) > info.ModTime().UnixNano() {
+		return errors.New("workspace or record directory is newer than tree.json; inspect workspace before reuse")
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err

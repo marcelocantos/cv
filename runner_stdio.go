@@ -136,7 +136,7 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 				if err != nil {
 					return reply, err
 				}
-				if st.Dir != tree && st.Dir != coldRunnerTree(slot, active) {
+				if st.Dir != tree && !isColdRunnerTree(st.Dir, slot, active) {
 					return reply, errors.New("active submission belongs to a different runner workspace")
 				}
 				if st.State == JobRunning {
@@ -167,8 +167,8 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 		if errors.Is(err, errBirthUnavailable) {
 			// Never reclaim a tree we can't identify. An exclusive new
 			// directory also keeps an interrupted attempt out of reuse.
-			tree = coldRunnerTree(slot, req.Submission)
-			if err := os.Mkdir(filepath.Dir(tree), 0o700); err != nil {
+			tree, err = newColdRunnerTree(slot, req.Submission)
+			if err != nil {
 				return reply, fmt.Errorf("creating a fresh runner workspace: %w", err)
 			}
 			ws, err = OpenWorkspace(tree, filepath.Join(filepath.Dir(tree), "tree.json"))
@@ -222,7 +222,7 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 	if err != nil {
 		return reply, err
 	}
-	if st.Dir != tree && st.Dir != coldRunnerTree(slot, req.Submission) {
+	if st.Dir != tree && !isColdRunnerTree(st.Dir, slot, req.Submission) {
 		return reply, errors.New("submission belongs to a different runner workspace")
 	}
 	if active == req.Submission && st.State == JobRunning {
@@ -269,8 +269,27 @@ func handleRunnerRequest(root string, ledger *Ledger, req *runnerRequest, in io.
 	return reply, nil
 }
 
-func coldRunnerTree(slot, submission string) string {
-	return filepath.Join(slot, "cold-"+submission, "tree")
+func newColdRunnerTree(slot, submission string) (string, error) {
+	// A retry before StartJob has no ledger owner yet. Leave the
+	// interrupted attempt intact and allocate a new one.
+	attempt, err := os.MkdirTemp(slot, "cold-"+submission+"-")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(attempt, "tree"), nil
+}
+
+func isColdRunnerTree(tree, slot, submission string) bool {
+	parent := filepath.Dir(tree)
+	if filepath.Dir(parent) != slot || tree != filepath.Join(parent, "tree") {
+		return false
+	}
+	suffix, ok := strings.CutPrefix(filepath.Base(parent), "cold-"+submission)
+	if !ok || suffix == "" {
+		return ok // Older jobs have no attempt suffix.
+	}
+	digits, ok := strings.CutPrefix(suffix, "-")
+	return ok && digits != "" && strings.Trim(digits, "0123456789") == ""
 }
 
 // reservationAbandoned decides whether a running job's reservation may be

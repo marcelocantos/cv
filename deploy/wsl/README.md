@@ -30,7 +30,10 @@ can recur, and an earlier hook may already have rewritten them.
 The command checks the recorded path, both device numbers and both
 inodes. It adds `directory_birth_ns` and `record_parent_birth_ns` to
 legacy records, saving each atomically before returning. It refuses a
-changed device, a partial pair or a conflicting timestamp. An interrupted
+changed device, a partial pair or a conflicting timestamp. Neither
+directory may be newer than the last write of tree.json. Equal timestamps
+can occur within one filesystem tick, so this check cannot prove ownership
+on its own. An interrupted
 enrollment can resume on the same verified boot. If ownership is uncertain,
 preserve the old slot separately and provision a fresh workspace.
 

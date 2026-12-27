@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/marcelocantos/cv"
 	"golang.org/x/sys/unix"
@@ -105,6 +106,57 @@ func TestReusedTreeInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Keep the legacy record across a real same-device replacement.
+	path := filepath.Join(slot, "tree.json")
+	legacy := func(ino uint64) []byte {
+		return []byte(fmt.Sprintf(`{"dir":%q,"directory":{"dev":%d,"ino":%d},"record_parent":{"dev":%d,"ino":%d}}`, tree, dir.Dev, ino, parent.Dev, parent.Ino))
+	}
+	original := dir
+	before := legacy(original.Ino)
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatal("filesystem clock did not advance past the record")
+		}
+		time.Sleep(time.Millisecond)
+		if err := os.Remove(tree); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(tree, 0700); err != nil {
+			t.Fatal(err)
+		}
+		dir, err = localDir(tree)
+		if err != nil || dir.Dev != parent.Dev {
+			t.Fatal("expected replacement on same device", err)
+		}
+		if dir.Birth > info.ModTime().UnixNano() {
+			break
+		}
+	}
+	// If the allocator didn't recycle the inode, simulate only that
+	// collision, preserving the real record's original write time.
+	if original.Ino != dir.Ino {
+		before = legacy(dir.Ino)
+		if err := os.WriteFile(path, before, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := updateSlots(base, true); err == nil || !strings.Contains(err.Error(), "newer than tree.json") {
+		t.Fatalf("expected refusal for a replacement newer than the record, got %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
+		t.Fatal("changed legacy record", err)
+	}
 	for _, name := range []string{"a", "b"} {
 		if err := os.WriteFile(filepath.Join(tree, name), nil, 0600); err != nil {
 			t.Fatal(err)
@@ -114,11 +166,10 @@ func TestReusedTreeInode(t *testing.T) {
 	if err := syscall.Lstat(filepath.Join(tree, "a"), &st); err != nil {
 		t.Fatal(err)
 	}
-	// The recreated file and both directories have exactly their recorded
-	// inode numbers. Model the old births independently of allocator luck.
+	// Match the live inodes to isolate each birth check.
 	treeBirth, parentBirth := birth(t, tree), birth(t, slot)
 	for name, times := range map[string][2]int64{
-		"full collision":   {treeBirth - 1, parentBirth},
+		"full collision":   {original.Birth, parentBirth},
 		"parent collision": {treeBirth, parentBirth - 1},
 		"legacy":           {},
 		"missing parent":   {treeBirth, 0},
@@ -191,6 +242,13 @@ func TestAnchorAndRestoreDirtyWorkspace(t *testing.T) {
 	args := &cv.SyncArgs{Snapshot: s, Blobs: s.TreeBlobs(src)}
 	if _, err := ws.Sync(t.Context(), args); err != nil {
 		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if birth(t, tree) > info.ModTime().UnixNano() || birth(t, slot) > info.ModTime().UnixNano() {
+		t.Fatal("genuine workspace is newer than its synced record")
 	}
 	read := func() map[string]json.RawMessage {
 		t.Helper()

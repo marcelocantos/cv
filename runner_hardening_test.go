@@ -15,6 +15,37 @@ import (
 	"testing"
 )
 
+func TestColdRunnerRetry(t *testing.T) {
+	slot := t.TempDir()
+	submission := strings.Repeat("a", 64)
+	legacy := filepath.Join(slot, "cold-"+submission, "tree")
+	if err := os.MkdirAll(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{legacy: true}
+	for range 2 {
+		tree, err := newColdRunnerTree(slot, submission)
+		if err != nil || seen[tree] {
+			t.Fatalf("retry did not get a fresh tree: %q, %v", tree, err)
+		}
+		if _, err := OpenWorkspace(tree, filepath.Join(filepath.Dir(tree), "tree.json")); err != nil {
+			t.Fatal(err)
+		}
+		seen[tree] = true
+	}
+	for tree := range seen {
+		if _, err := os.Stat(tree); err != nil {
+			t.Fatal(err)
+		}
+		if !isColdRunnerTree(tree, slot, submission) ||
+			isColdRunnerTree(tree, slot, strings.Repeat("b", 64)) ||
+			isColdRunnerTree(tree, filepath.Dir(slot), submission) ||
+			isColdRunnerTree(filepath.Join(tree, "tree"), slot, submission) {
+			t.Fatalf("wrong workspace ownership for %q", tree)
+		}
+	}
+}
+
 func TestRunnerReplyIsValidated(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
