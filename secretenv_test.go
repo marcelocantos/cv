@@ -4,12 +4,79 @@
 package cv
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
 
+func TestJobSecretRoots(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", xdg)
+	for _, override := range []string{"", t.TempDir()} {
+		t.Setenv("CV_STATE_HOME", override)
+		home, err := JobsHome()
+		if err != nil {
+			t.Fatal(err)
+		}
+		path, err := jobSecretsPath("42")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path != filepath.Join(filepath.Dir(home), "job-secrets", "42.json") {
+			t.Error("secret storage did not follow the job registry")
+		}
+	}
+}
+
+func TestWaitingRecordAndLegacyLaunch(t *testing.T) {
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	const entry = "DEPLOY_TOKEN=canary-wait"
+	exe := buildCV(t)
+	dieAfterClaiming(t, &StartJobArgs{Exe: exe, Dir: t.TempDir(), Args: []string{"--", "true"}, Env: []string{"PATH=/usr/bin:/bin", entry}, Submission: NewSubmissionKey()})
+	st := onlyJob(t)
+	if launchesOf(t, st.ID) != 0 {
+		t.Fatal("job already launched")
+	}
+	home, err := JobsHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(home, st.ID, "job.json")
+	check := func(phase string) {
+		data, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte("canary-wait")) || !bytes.Contains(data, []byte("DEPLOY_TOKEN")) {
+			t.Errorf("%s: expected only the withheld name", phase)
+		}
+	}
+	check("waiting")
+	// An older submitter kept the value in the record. Launch must
+	// independently withhold it before writing the first attempt.
+	removeJobSecrets(st.ID)
+	job := st.Job
+	job.Withheld = nil
+	job.Env = []string{"PATH=/usr/bin:/bin", entry}
+	if err := writeJSONFile(record, &job); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := WaitJob(exe, st.ID); err != nil || got.State != JobDone {
+		t.Fatalf("launch failed: %v", err)
+	}
+	check("launched")
+}
+
 func TestSecretEnvEntry(t *testing.T) {
 	secret := []string{
+		"DB_PWD=canary", "FASTLANE_SESSION=canary", "UNITY_SERIAL=canary",
+		"SENTRY_DSN=canary", "CI_WEBHOOK_URL=https://example.invalid/path",
+		"HOOK=https://hooks.slack.com/services/canary",
+		"URL=https://discord.com/api/webhooks/123/canary",
+		"CONN=AccountName=demo;AccountKey=canary",
+		"BUS=Endpoint=demo;SharedAccessKey=canary",
 		"DEPLOY_TOKEN=canary-1",
 		"USYM_UPLOAD_AUTH_TOKEN=canary-2",
 		"SPRING_DATASOURCE_PASSWORD=canary-3",
@@ -103,5 +170,31 @@ func TestRedactJobRecordMergesWithheldNames(t *testing.T) {
 	again, secret, err := redactJobRecord(got)
 	if err != nil || len(secret) != 0 || string(again) != want {
 		t.Errorf("a clean record was changed: %v", err)
+	}
+}
+
+func TestAssignmentBeforeLaunch(t *testing.T) {
+	t.Setenv("CV_STATE_HOME", t.TempDir())
+	const arg = "--spring.datasource.password=canary-command"
+	dieAfterClaiming(t, &StartJobArgs{Dir: t.TempDir(), Args: []string{"--", "true", arg}, Label: "DB_PWD=canary-label", About: "config FASTLANE_SESSION=canary-session", Meta: map[string]string{"token": "canary-meta"}, Submission: NewSubmissionKey()})
+	st := onlyJob(t)
+	dir, err := jobDir(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "job.json"))
+	if err != nil || bytes.Contains(data, []byte("canary-")) {
+		t.Fatal("unlaunched record leaked an assignment or was unreadable")
+	}
+	if _, _, err := jobLaunchEnv(&st.Job, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(st.secretArgs, arg) {
+		t.Fatal("lost argument on launch")
+	}
+	removeJobSecrets(st.ID)
+	st = onlyJob(t)
+	if _, _, err := jobLaunchEnv(&st.Job, nil); err == nil {
+		t.Fatal("would launch a redaction marker")
 	}
 }

@@ -4,13 +4,16 @@
 package cv
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,7 +32,7 @@ import (
 // secretNameParts mark a variable as a secret wherever they appear in its
 // name.
 var secretNameParts = []string{
-	"PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN", "CREDENTIAL", "APIKEY",
+	"ACCOUNTKEY", "SHAREDACCESSKEY", "PASSWORD", "PASSWD", "PASSPHRASE", "SECRET", "TOKEN", "CREDENTIAL", "APIKEY",
 }
 
 // secretNameWords mark a variable as a secret when they are a whole word
@@ -38,7 +41,7 @@ var secretNameParts = []string{
 var secretNameWords = map[string]bool{
 	"KEY": true, "KEYS": true, "PASS": true, "AUTH": true, "AUTHORIZATION": true,
 	"OAUTH": true, "OAUTH2": true, "COOKIE": true, "COOKIES": true, "CSRF": true,
-	"XSRF": true, "BEARER": true, "PRIVATE": true, "CREDS": true,
+	"WEBHOOK": true, "DSN": true, "XSRF": true, "BEARER": true, "PRIVATE": true, "CREDS": true,
 }
 
 // plainEnvNames are variables whose names look like secrets and whose
@@ -68,6 +71,8 @@ var gitConfigKey = regexp.MustCompile(`^GIT_CONFIG_KEY_[0-9]+$`)
 // variables given on make's command line; JAVA_TOOL_OPTIONS and connection
 // strings carry -Dpassword=… and ?password=…).
 var secretValue = regexp.MustCompile(`(?i)` + strings.Join([]string{
+	`https?://(hooks\.[^/\s]+/|[^/\s]+/([^/\s]+/)*webhooks?/)`,
+	`(accountkey|sharedaccesskey)=[^\s;]`,
 	`[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@`,
 	`\b(sk|pk|rk)-[a-z0-9_-]{16,}`,
 	`\bgh[pousr]_[a-z0-9]{20,}`,
@@ -95,6 +100,9 @@ func secretEnvEntry(kv string) bool {
 		return false // a switch named after what it switches
 	}
 	upper := strings.ToUpper(name)
+	if strings.HasSuffix(upper, "_PWD") || upper == "FASTLANE_SESSION" || upper == "UNITY_SERIAL" {
+		return true
+	}
 	for _, part := range secretNameParts {
 		if strings.Contains(upper, part) {
 			return true
@@ -153,10 +161,10 @@ func envNames(entries []string, more ...string) []string {
 // jobSecretsHome is the directory of the files that hold withheld values,
 // one per job: the user's cache directory (~/Library/Caches/cv/job-secrets,
 // $XDG_CACHE_HOME/cv/job-secrets), which Time Machine and the usual backup
-// rules leave out. A state home given by CV_STATE_HOME holds them itself,
+// rules leave out. An explicit CV_STATE_HOME or XDG_STATE_HOME holds them
 // beside its jobs: whoever moved cv's state there keeps all of it there.
 func jobSecretsHome() (string, error) {
-	if d := os.Getenv("CV_STATE_HOME"); d != "" {
+	if d := jobStateOverride(); d != "" {
 		return filepath.Join(d, "job-secrets"), nil
 	}
 	cache, err := os.UserCacheDir()
@@ -170,8 +178,9 @@ func jobSecretsHome() (string, error) {
 type jobSecrets struct {
 	// UID is Job.UID: values kept for another job that had this id are
 	// not this job's.
-	UID string   `json:"uid"`
-	Env []string `json:"env"`
+	UID  string   `json:"uid"`
+	Env  []string `json:"env"`
+	Args []string `json:"args,omitempty"`
 }
 
 func jobSecretsPath(id string) (string, error) {
@@ -185,14 +194,14 @@ func jobSecretsPath(id string) (string, error) {
 	return filepath.Join(home, id+".json"), nil
 }
 
-// writeJobSecrets keeps a job's withheld values. With none, it keeps no
+// writeJobSecrets keeps a job's withheld environment and arguments. With none, it keeps no
 // file.
-func writeJobSecrets(id, uid string, env []string) error {
+func writeJobSecrets(id, uid string, env, args []string) error {
 	path, err := jobSecretsPath(id)
 	if err != nil {
 		return err
 	}
-	if len(env) == 0 {
+	if len(env) == 0 && len(args) == 0 {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -201,20 +210,17 @@ func writeJobSecrets(id, uid string, env []string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return writeJSONFile(path, &jobSecrets{UID: uid, Env: env})
+	return writeJSONFile(path, &jobSecrets{UID: uid, Env: env, Args: args})
 }
 
 // readJobSecrets returns the values kept for the job, or none.
-func readJobSecrets(id, uid string) []string {
+func readJobSecrets(id, uid string) jobSecrets {
 	path, err := jobSecretsPath(id)
-	if err != nil {
-		return nil
-	}
 	var s jobSecrets
-	if readJSONFile(path, &s) != nil || s.UID != uid {
-		return nil
+	if err != nil || readJSONFile(path, &s) != nil || s.UID != uid {
+		return jobSecrets{}
 	}
-	return s.Env
+	return s
 }
 
 // removeJobSecrets forgets a job's withheld values: the job has ended, or
@@ -304,7 +310,19 @@ func jobLaunchEnv(job *Job, offered []string) (env, missing []string, err error)
 		}
 		return took
 	}
-	take(readJobSecrets(job.ID, job.UID), false)
+	saved := readJobSecrets(job.ID, job.UID)
+	take(saved.Env, false)
+	scrubFields(job)
+	if job.secretArgs == nil {
+		job.secretArgs = saved.Args
+	}
+	if job.secretArgs == nil {
+		for _, arg := range job.Args {
+			if strings.HasSuffix(arg, "="+redacted) {
+				return nil, nil, errors.New("secret arguments no longer available; submit the job again")
+			}
+		}
+	}
 	changed := take(withholdJobEnv(job), false)
 	withheld := map[string]bool{}
 	for _, name := range job.Withheld {
@@ -327,8 +345,8 @@ func jobLaunchEnv(job *Job, offered []string) (env, missing []string, err error)
 			missing = append(missing, name)
 		}
 	}
-	if changed {
-		if err := writeJobSecrets(job.ID, job.UID, secret); err != nil {
+	if changed || (len(job.secretArgs) > 0 && len(saved.Args) == 0) {
+		if err := writeJobSecrets(job.ID, job.UID, secret, job.secretArgs); err != nil {
 			return nil, nil, fmt.Errorf("keeping job %s's withheld environment: %w", job.ID, err)
 		}
 	}
@@ -344,58 +362,244 @@ type RedactedJobs struct {
 	Kept    int // of Records, jobs that can still be resumed: their values moved to the secrets file
 }
 
-// RedactJobRecords takes secret values out of the job records written
-// before cv withheld them. Nothing else in a record changes, byte for
-// byte. A job that has ended loses the values; one that can still be
-// resumed keeps them in its secrets file, as a new job would. A running
-// job's record is left for the next call.
+// RedactJobRecords cleans old records and literal copies in their logs.
+// Check the state again under the same lock as resume. Never rewrite a
+// live log or take a launch lease just to do maintenance.
 func RedactJobRecords() (RedactedJobs, error) {
 	var n RedactedJobs
 	jobs, err := listJobs(false)
+	if err != nil || len(jobs) == 0 {
+		return n, err
+	}
+	ledger, err := OpenLedger("")
 	if err != nil {
 		return n, err
 	}
-	home, err := JobsHome()
-	if err != nil {
-		return n, err
-	}
+	defer ledger.Close()
 	for _, st := range jobs {
 		if st.State == JobRunning {
 			n.Running++
 			continue
 		}
-		path := filepath.Join(home, st.ID, "job.json")
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return n, err
-		}
-		out, secret, err := redactJobRecord(data)
-		if err != nil {
-			return n, fmt.Errorf("job %s: %w", st.ID, err)
-		}
-		if len(secret) == 0 {
+		if !slices.ContainsFunc(st.Env, secretEnvEntry) && len(scrubFields(&st.Job)) == 0 {
 			n.Clean++
 			continue
 		}
-		if !jobHasEnded(st) {
-			kept := append(readJobSecrets(st.ID, st.UID), secret...)
-			if err := writeJobSecrets(st.ID, st.UID, kept); err != nil {
-				return n, fmt.Errorf("job %s: %w", st.ID, err)
-			}
-			n.Kept++
+		if err := n.redact(ledger, st.ID); err != nil {
+			return n, fmt.Errorf("job %s: %w", st.ID, err)
 		}
-		tmp := path + ".redact.tmp"
-		if err := os.WriteFile(tmp, out, 0o600); err != nil {
-			return n, err
-		}
-		if err := os.Rename(tmp, path); err != nil {
-			os.Remove(tmp)
-			return n, err
-		}
-		n.Records++
-		n.Values += len(secret)
 	}
 	return n, nil
+}
+
+func (n *RedactedJobs) redact(ledger *Ledger, id string) error {
+	dir, err := jobDir(id)
+	if err != nil {
+		return err
+	}
+	lock, err := lockRecord(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	st, err := readJobStatusWithLedger(ledger, dir)
+	if err != nil {
+		return err
+	}
+	if st.State == JobRunning {
+		n.Running++
+		return nil
+	}
+	path := filepath.Join(dir, "job.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	out, secret, err := redactJobRecord(data)
+	if err != nil {
+		return err
+	}
+	fields := scrubFields(&st.Job)
+	if len(fields)+len(secret) == 0 {
+		n.Clean++
+		return nil
+	}
+	if len(fields) > 0 {
+		out, err = replaceFields(out, st.Job)
+		if err != nil {
+			return err
+		}
+	}
+	if (len(secret) > 0 || st.secretArgs != nil) && !jobHasEnded(st) {
+		saved := readJobSecrets(id, st.UID)
+		if st.secretArgs != nil {
+			saved.Args = st.secretArgs
+		}
+		kept := append(saved.Env, secret...)
+		if err := writeJobSecrets(id, st.UID, kept, saved.Args); err != nil {
+			return err
+		}
+		n.Kept++
+	}
+	// The record is the only source of the literals. Scrub the log first
+	// so a failed write can always be retried.
+	count := len(fields) + len(secret)
+	for _, kv := range secret {
+		_, v, _ := strings.Cut(kv, "=")
+		fields = append(fields, v)
+	}
+	if err := scrubLog(filepath.Join(dir, "log"), fields); err != nil {
+		return err
+	}
+	if err := rewritePrivate(path, func(w io.Writer) error { _, err := w.Write(out); return err }); err != nil {
+		return err
+	}
+	n.Records++
+	n.Values += count
+	return nil
+}
+
+const redacted = "<withheld>"
+
+var assignment = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_.-]*=`)
+
+// Treat the entire suffix as sensitive. An argv element can include
+// whitespace, quotes and additional equals signs inside its value.
+func scrubFields(job *Job) (values []string) {
+	scrub := func(s string) string {
+		for _, loc := range assignment.FindAllStringIndex(s, -1) {
+			name := s[loc[0] : loc[1]-1]
+			value := s[loc[1]:]
+			if value != redacted && secretEnvEntry(name+"="+value) {
+				values = append(values, value)
+				return s[:loc[1]] + redacted
+			}
+		}
+		return s
+	}
+	for i, arg := range job.Args {
+		if clean := scrub(arg); clean != arg {
+			if job.secretArgs == nil {
+				job.secretArgs = slices.Clone(job.Args)
+			}
+			job.Args[i] = clean
+		}
+	}
+	job.Label = scrub(job.Label)
+	job.About = scrub(job.About)
+	for k, v := range job.Meta {
+		if v != redacted && secretEnvEntry(k+"="+v) {
+			values = append(values, v)
+			job.Meta[k] = redacted
+		} else {
+			job.Meta[k] = scrub(v)
+		}
+	}
+	return values
+}
+
+// Keep unknown fields and the original formatting of unrelated values.
+func replaceFields(data []byte, job Job) ([]byte, error) {
+	replacements := map[string]any{"args": job.Args, "label": job.Label, "about": job.About, "meta": job.Meta}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	last := 0
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if v, ok := replacements[key.(string)]; ok {
+			b, err := json.MarshalIndent(v, "  ", "  ")
+			if err != nil {
+				return nil, err
+			}
+			end := int(dec.InputOffset())
+			out.Write(data[last : end-len(raw)])
+			out.Write(b)
+			last = end
+		}
+	}
+	out.Write(data[last:])
+	return out.Bytes(), nil
+}
+
+func rewritePrivate(path string, write func(io.Writer) error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".redact-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	err = write(tmp)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// Bound memory by the longest literal, even for a log with no newlines.
+// Look ahead across buffer and line boundaries and prefer longer matches.
+func scrubLog(path string, values []string) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	var starts [256][]string
+	for _, v := range values {
+		if len(v) > 0 {
+			starts[v[0]] = append(starts[v[0]], v)
+		}
+	}
+	r := bufio.NewReaderSize(f, max(32768, len(values[0])))
+	return rewritePrivate(path, func(dst io.Writer) error {
+		w := bufio.NewWriter(dst)
+		for {
+			b, err := r.ReadByte()
+			if err == io.EOF {
+				return w.Flush()
+			}
+			if err != nil {
+				return err
+			}
+			matched := false
+			for _, v := range starts[b] {
+				tail, err := r.Peek(len(v) - 1)
+				if err != nil && err != io.EOF {
+					return err
+				}
+				if string(tail) == v[1:] {
+					if _, err := r.Discard(len(tail)); err != nil {
+						return err
+					}
+					if _, err := w.WriteString(redacted); err != nil {
+						return err
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				if err := w.WriteByte(b); err != nil {
+					return err
+				}
+			}
+		}
+	})
 }
 
 // redactJobRecord returns a job record without the secret entries of its

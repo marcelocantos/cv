@@ -28,10 +28,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +59,7 @@ type Job struct {
 	Withheld []string `json:"env_withheld,omitempty"`
 	// offeredEnv is the environment of whoever asked for this launch: a
 	// resume takes from it the withheld values nothing else still has.
+	secretArgs []string // original arguments only while preparing a launch
 	offeredEnv []string
 	Created    time.Time `json:"created"`            // when --detach was called
 	Attempts   int       `json:"attempts"`           // how many times the job has been started
@@ -302,17 +305,39 @@ func jobPool(id string) string { return "job:" + id }
 // $CV_STATE_HOME/jobs, else $XDG_STATE_HOME/cv/jobs, else
 // ~/.local/state/cv/jobs.
 func JobsHome() (string, error) {
-	if d := os.Getenv("CV_STATE_HOME"); d != "" {
+	if d := jobStateOverride(); d != "" {
 		return filepath.Join(d, "jobs"), nil
-	}
-	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
-		return filepath.Join(d, "cv", "jobs"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("locating job registry: %w", err)
 	}
 	return filepath.Join(home, ".local", "state", "cv", "jobs"), nil
+}
+
+func jobStateOverride() string {
+	if d := os.Getenv("CV_STATE_HOME"); d != "" {
+		return d
+	}
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "cv")
+	}
+	return ""
+}
+
+// The ledger lease arbitrates attempts, but it does not protect a
+// read-modify-write against maintenance. Waiters already lock the directory,
+// so use a separate inode that survives a rename of job.json.
+func lockRecord(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, "record.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockExclusive(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func jobDir(id string) (string, error) {
@@ -435,20 +460,21 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		UID:     uid,
 		Runner:  args.Runner,
 		Dir:     args.Dir,
-		Args:    args.Args,
+		Args:    slices.Clone(args.Args),
 		Env:     args.Env,
 		Created: time.Now(),
 
 		Submission: args.Submission,
 		Label:      args.Label,
 		About:      args.About,
-		Meta:       args.Meta,
+		Meta:       maps.Clone(args.Meta),
 		Origin:     jobOriginFromEnv(args.Env),
 		Guarded:    args.Guarded,
 	}
 	// The secrets in the environment are kept apart from the record, and
 	// first: the record never holds them, and a launch finds them.
-	if err := writeJobSecrets(job.ID, job.UID, withholdJobEnv(job)); err != nil {
+	scrubFields(job)
+	if err := writeJobSecrets(job.ID, job.UID, withholdJobEnv(job), job.secretArgs); err != nil {
 		os.RemoveAll(dir)
 		return nil, nil, 0, fmt.Errorf("keeping job %s's withheld environment: %w", job.ID, err)
 	}
@@ -539,6 +565,11 @@ func launchNeverStarted(exe, id string, guarded bool) (*Job, *exec.Cmd, int64, e
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	lock, err := lockRecord(dir)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer lock.Close()
 	ledger, err := OpenLedger("")
 	if err != nil {
 		return nil, nil, 0, err
@@ -622,12 +653,6 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 		}
 	}()
 
-	// A fresh attempt starts without the previous attempt's verdict. Until
-	// the record below says this attempt, a reader takes whatever is still
-	// here for the previous one's (jobStandingIn).
-	os.Remove(filepath.Join(dir, "result"))
-	os.Remove(filepath.Join(dir, "cancelled"))
-
 	// Before the record is written: a record from before cv withheld
 	// secrets has them moved out of it here.
 	launchEnv, missingEnv, err := jobLaunchEnv(job, job.offeredEnv)
@@ -635,6 +660,9 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 		return nil, 0, err
 	}
 
+	// Do not discard the last verdict if a secret argument has expired.
+	os.Remove(filepath.Join(dir, "result"))
+	os.Remove(filepath.Join(dir, "cancelled"))
 	job.Attempts = attempt
 	job.LeaseID = leaseID
 	job.Token = token
@@ -673,7 +701,11 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 	// from os.Args before flag parsing.
 	cmdArgs := make([]string, 0, len(job.Args)+1)
 	cmdArgs = append(cmdArgs, jobTokenArgPrefix+token)
-	cmdArgs = append(cmdArgs, job.Args...)
+	if job.secretArgs != nil {
+		cmdArgs = append(cmdArgs, job.secretArgs...)
+	} else {
+		cmdArgs = append(cmdArgs, job.Args...)
+	}
 
 	cmd := exec.Command(exe, cmdArgs...)
 	cmd.Dir = job.Dir
@@ -1562,6 +1594,11 @@ func resumeJobProcessEnv(exe, id string, onlyInterrupted, guarded bool, offered 
 	if err != nil {
 		return nil, 0, err
 	}
+	lock, err := lockRecord(dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer lock.Close()
 	ledger, err := OpenLedger("")
 	if err != nil {
 		return nil, 0, err

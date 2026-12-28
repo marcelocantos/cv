@@ -14,6 +14,7 @@ import (
 
 var errJobsUnsupported = errors.New("detached jobs are not supported on this platform")
 
+func lockExclusive(*os.File) error            { return errJobsUnsupported }
 func joinNoticeWaiters(*os.File) error        { return errJobsUnsupported }
 func lastNoticeWaiter(*os.File) (bool, error) { return false, errJobsUnsupported }
 

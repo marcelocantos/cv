@@ -78,7 +78,7 @@ func realMain() int {
 		cancelID      = flag.String("cancel", "", "stop detached job `ID` and its recipes")
 		resume        = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
 		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
-		redactJobs    = flag.Bool("redact-jobs", false, "take secret environment values out of the job records written before cv withheld them; nothing else in a record changes")
+		redactJobs    = flag.Bool("redact-jobs", false, "scrub secret environment entries and assignments from idle job records and their known values from those jobs' logs")
 		watchJobs     = flag.Bool("watch-jobs", false, "print where every detached job stands as a line of JSON, again whenever that changes, until stopped; it only reads (cv-jobfacts publishes it)")
 		daemon        = flag.Bool("daemon", false, "run the thin cv daemon on cvd.sock (restart-safe over ledger.db)")
 		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")

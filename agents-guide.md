@@ -902,12 +902,15 @@ cache directory (`~/Library/Caches/cv/job-secrets`, or
 `$XDG_CACHE_HOME/cv/job-secrets`), which backups leave out, until the job
 ends, so an interrupted job is resumed with them. A job that has ended
 has lost them: `cv --resume $id` gives it the values in the resuming
-shell's environment, and its log names any it runs without. With
-`CV_STATE_HOME` set the values are kept under it, in `job-secrets/`,
-beside `jobs/`. `cv --redact-jobs` takes the secrets out of records that
-an older cv wrote, and changes nothing else in them. None of this covers
-what a recipe prints: a secret on an echoed recipe line, or printed by a
-tool, is in the job's log.
+shell's environment, and its log names any it runs without. With an explicit
+`CV_STATE_HOME` or `XDG_STATE_HOME`, cv keeps `job-secrets/` beside `jobs/`.
+It also withholds secret assignments in arguments, labels, descriptions
+and metadata. After the cache expires, resubmit a job with secret arguments.
+Prefer environment variables because arguments remain visible to process tools.
+
+`cv --redact-jobs` removes secret entries and assignments from idle job
+records and masks those exact values in each job's own log. It cannot
+recover forgotten values or detect arbitrary secrets printed by recipes.
 
 ### Job page
 

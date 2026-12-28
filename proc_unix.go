@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+func lockExclusive(f *os.File) error {
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+}
+
 // Waiters share the lock on the job directory. Upgrade without blocking
 // to find out whether this is the last waiter. Both operations run inside
 // a ledger write transaction, so concurrent departures are serialized.

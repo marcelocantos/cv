@@ -235,6 +235,66 @@ func TestAnEndedJobIsResumedWithTheResumersSecrets(t *testing.T) {
 	}
 }
 
+func TestRedactJobFieldsAndLog(t *testing.T) {
+	dir := secretProject(t)
+	if err := os.WriteFile(filepath.Join(dir, "go"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := plainCV(dir, "-d", "use").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.TrimSpace(string(out))
+	if waitJob(t, dir, id) != 0 {
+		t.Fatal("job failed")
+	}
+	root := filepath.Join(dir, ".registry", "jobs", id)
+	record := filepath.Join(root, "job.json")
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job cv.Job
+	if err := json.Unmarshal(data, &job); err != nil {
+		t.Fatal(err)
+	}
+	job.Env = append(job.Env, "API_TOKEN="+canaryToken)
+	job.Args = []string{"--spring.datasource.password=canary-arg with spaces", "--plain=value"}
+	job.About = "run API_TOKEN=canary-about"
+	job.Label = "DB_PWD=canary-label"
+	job.Meta = map[string]string{"password": "canary-meta", "debug": "visible"}
+	data, err = json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "log")
+	if err := os.WriteFile(log, []byte("before "+canaryToken+" canary-arg with spaces after\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := plainCV(dir, "-redact-jobs").Run(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(got, []byte("canary-")) || bytes.Contains(got, []byte("with spaces")) || !bytes.Contains(got, []byte("--plain=value")) || !bytes.Contains(got, []byte("visible")) {
+			t.Error("record contains a secret or lost plain text")
+		}
+		got, err = os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(got, []byte("canary-")) || !bytes.HasPrefix(got, []byte("before ")) || !bytes.HasSuffix(got, []byte(" after\n")) {
+			t.Error("log contains a secret or lost plain text")
+		}
+	}
+}
+
 // -redact-jobs takes the secrets out of a record written before cv
 // withheld them, and changes nothing else in it.
 func TestRedactJobsCleansAnOldRecord(t *testing.T) {
