@@ -304,15 +304,20 @@ func TestWatchJobsWritesALineAtEveryLook(t *testing.T) {
 		}
 		return s
 	}
-	// until reads lines up to one that carries the jobs, and returns it.
-	until := func(what string) JobSighting {
+	// until reads lines until one carries the single job in state.
+	// A look can report the record while it is still unstarted: preparing
+	// the launch environment happens before the attempt is recorded, and
+	// that window is visible on a slow runner. The first line that merely
+	// lists the job is not yet "the job started".
+	until := func(what string, state JobState) JobSighting {
 		t.Helper()
 		for deadline := time.Now().Add(testWaitLimit); time.Now().Before(deadline); {
-			if s := next(); s.Jobs != nil {
+			s := next()
+			if s.Jobs != nil && len(*s.Jobs) == 1 && (*s.Jobs)[0].State == state {
 				return s
 			}
 		}
-		t.Fatalf("no line carried the jobs after %s", what)
+		t.Fatalf("no line showed the job %s after %s", state, what)
 		return JobSighting{}
 	}
 
@@ -326,13 +331,9 @@ func TestWatchJobsWritesALineAtEveryLook(t *testing.T) {
 
 	dir := t.TempDir()
 	job := gatedJob(t, cv, dir, "", false)
-	if s := until("a job started"); len(*s.Jobs) != 1 || (*s.Jobs)[0].State != JobRunning {
-		t.Fatalf("after a job started the line is %+v", *s.Jobs)
-	}
+	until("a job started", JobRunning)
 	end(t, cv, dir, job.ID, 0)
-	if s := until("the job ended"); len(*s.Jobs) != 1 || (*s.Jobs)[0].State != JobDone {
-		t.Fatalf("after the job ended the line is %+v", *s.Jobs)
-	}
+	until("the job ended", JobDone)
 
 	cancel()
 	go io.Copy(io.Discard, r)
