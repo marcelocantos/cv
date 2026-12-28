@@ -47,6 +47,7 @@ job, pool and notice flags are still settling):
 | `--resume-on-start` | bool | `true` | with `--daemon`, resume interrupted jobs at startup |
 | `--guard-shell` | path | `~/.config/safesh/safesh` | with `--daemon`, the guard shell for jobs submitted from inside the guard |
 | `--clean-jobs` | bool | `false` | delete records of jobs that are not running |
+| `--redact-jobs` | bool | `false` | take secret environment values out of job records written before cv withheld them |
 | `--watch-jobs` | bool | `false` | print where every detached job stands as a line of JSON, again whenever that changes, until stopped; read-only (cv-jobfacts publishes it) |
 | `--open` | bool | `false` | open a job's live page in the browser |
 | `--json` | bool | `false` | JSON output for `--status` and `--pools` |

@@ -48,14 +48,20 @@ type Job struct {
 	// it reserved the id (Ledger.ReserveJobID), and a record whose uid is
 	// not the ledger's for its id is not that job. A job from before ids
 	// were reserved has none (JobUID then makes one from its creation).
-	UID      string    `json:"uid,omitempty"`
-	Dir      string    `json:"dir"`                // working directory the run starts in
-	Args     []string  `json:"args"`               // cv arguments, without --detach
-	Env      []string  `json:"env"`                // environment captured at --detach
-	Created  time.Time `json:"created"`            // when --detach was called
-	Attempts int       `json:"attempts"`           // how many times the job has been started
-	LeaseID  int64     `json:"lease_id,omitempty"` // ledger lease of the latest attempt
-	Token    string    `json:"token,omitempty"`    // UUID identifying the latest attempt's process group
+	UID  string   `json:"uid,omitempty"`
+	Dir  string   `json:"dir"`  // working directory the run starts in
+	Args []string `json:"args"` // cv arguments, without --detach
+	Env  []string `json:"env"`  // environment captured at --detach, without its secrets
+	// Withheld names the variables of that environment whose values are
+	// secrets. The record never holds the values (secretenv.go).
+	Withheld []string `json:"env_withheld,omitempty"`
+	// offeredEnv is the environment of whoever asked for this launch: a
+	// resume takes from it the withheld values nothing else still has.
+	offeredEnv []string
+	Created    time.Time `json:"created"`            // when --detach was called
+	Attempts   int       `json:"attempts"`           // how many times the job has been started
+	LeaseID    int64     `json:"lease_id,omitempty"` // ledger lease of the latest attempt
+	Token      string    `json:"token,omitempty"`    // UUID identifying the latest attempt's process group
 	// Submission is the key of the request that created the job. A job
 	// with a key exists only once the ledger says the key is its own; see
 	// startJobProcess.
@@ -440,16 +446,24 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		Origin:     jobOriginFromEnv(args.Env),
 		Guarded:    args.Guarded,
 	}
+	// The secrets in the environment are kept apart from the record, and
+	// first: the record never holds them, and a launch finds them.
+	if err := writeJobSecrets(job.ID, job.UID, withholdJobEnv(job)); err != nil {
+		os.RemoveAll(dir)
+		return nil, nil, 0, fmt.Errorf("keeping job %s's withheld environment: %w", job.ID, err)
+	}
 	// The record and its notice are written before the key is claimed, so
 	// a job that owns its key always has them, and whoever finishes a
 	// launch its launcher died in launches the job as it was submitted.
 	if err := writeJSONFile(filepath.Join(dir, "job.json"), job); err != nil {
 		os.RemoveAll(dir)
+		removeJobSecrets(job.ID)
 		return nil, nil, 0, err
 	}
 	if args.Notify != nil {
 		if err := writeJSONFile(filepath.Join(dir, jobNotifyFile), args.Notify); err != nil {
 			os.RemoveAll(dir)
+			removeJobSecrets(job.ID)
 			return nil, nil, 0, err
 		}
 	}
@@ -457,10 +471,12 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		owner, err := claimSubmission(args.Submission, job.ID)
 		if err != nil {
 			os.RemoveAll(dir)
+			removeJobSecrets(job.ID)
 			return nil, nil, 0, err
 		}
 		if owner != job.ID {
 			os.RemoveAll(dir)
+			removeJobSecrets(job.ID)
 			// The start that claimed the key may have died before
 			// launching. Then this start launches it; if that start is
 			// alive, the ledger lets only one of the two launch.
@@ -612,6 +628,13 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 	os.Remove(filepath.Join(dir, "result"))
 	os.Remove(filepath.Join(dir, "cancelled"))
 
+	// Before the record is written: a record from before cv withheld
+	// secrets has them moved out of it here.
+	launchEnv, missingEnv, err := jobLaunchEnv(job, job.offeredEnv)
+	if err != nil {
+		return nil, 0, err
+	}
+
 	job.Attempts = attempt
 	job.LeaseID = leaseID
 	job.Token = token
@@ -638,6 +661,12 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 	if job.Attempts > 1 {
 		fmt.Fprintf(log, "cv: job %s resumed (attempt %d)\n", job.ID, job.Attempts)
 	}
+	if len(missingEnv) > 0 {
+		// Names only. The job runs: most jobs never read them, and one
+		// that does fails where it reads, under this line.
+		fmt.Fprintf(log, "cv: job %s runs without these environment variables: %s. cv withholds secret values from a job's record and forgets them when the job ends. To run with them, resume the job from a shell that has them set, or submit it again.\n",
+			job.ID, strings.Join(missingEnv, ", "))
+	}
 
 	// Pass the job token as the first argument so it stays visible in the
 	// kernel process command line for PID verification; EnterJob strips it
@@ -648,7 +677,7 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 
 	cmd := exec.Command(exe, cmdArgs...)
 	cmd.Dir = job.Dir
-	cmd.Env = append(append([]string{}, job.Env...),
+	cmd.Env = append(launchEnv,
 		jobDirEnv+"="+dir,
 		jobLeaseEnv+"="+strconv.FormatInt(leaseID, 10),
 		jobAttemptEnv+"="+strconv.Itoa(attempt),
@@ -787,6 +816,9 @@ func EnterJob() (finish func(exitCode int)) {
 				_ = writeJSONFile(filepath.Join(dir, "result"), &jobResult{ExitCode: exitCode, Finished: time.Now(),
 					UID: uid, Attempt: attempt, LeaseID: leaseID})
 			}
+			// The job has ended: nothing resumes it on its own, so its
+			// withheld environment is forgotten.
+			removeJobSecrets(jobID)
 		}
 		if lease != nil {
 			_ = lease.Release()
@@ -1279,6 +1311,9 @@ func listJobs(sweep bool) ([]*JobStatus, error) {
 		}
 		jobs = append(jobs, st)
 	}
+	if sweep {
+		sweepJobSecrets(jobs)
+	}
 	return jobs, nil
 }
 
@@ -1432,6 +1467,7 @@ func CancelJob(id string) error {
 		}
 	}
 	ledger.DeliverJobNotice(id)
+	removeJobSecrets(id)
 	return nil
 }
 
@@ -1440,8 +1476,12 @@ func CancelJob(id string) error {
 //
 // guarded says the caller is inside the guard (SubmitterGuarded): the
 // job then runs under the guard from now on, whatever its record said.
+//
+// The job's record holds no secret values (secretenv.go). Those of a job
+// that has ended are gone, and the job gets the caller's own values for
+// the variables it is missing.
 func ResumeJob(exe, id string, guarded bool) error {
-	cmd, _, err := resumeJobProcess(exe, id, false, guarded)
+	cmd, _, err := resumeJobProcessEnv(exe, id, false, guarded, os.Environ())
 	if err != nil {
 		return err
 	}
@@ -1452,7 +1492,7 @@ func ResumeJob(exe, id string, guarded bool) error {
 // ids. A job another process resumes first is skipped, not started twice.
 // guarded is as for ResumeJob.
 func ResumeInterrupted(exe string, guarded bool) ([]string, error) {
-	cmds, err := resumeInterruptedProcesses(exe, guarded)
+	cmds, err := resumeInterruptedProcesses(exe, guarded, os.Environ())
 	if err != nil {
 		return nil, err
 	}
@@ -1472,7 +1512,8 @@ type resumedJob struct {
 	leaseID int64
 }
 
-func resumeInterruptedProcesses(exe string, guarded bool) ([]resumedJob, error) {
+// offered is the environment of whoever asked, as for resumeJobProcessEnv.
+func resumeInterruptedProcesses(exe string, guarded bool, offered []string) ([]resumedJob, error) {
 	jobs, err := ListJobs()
 	if err != nil {
 		return nil, err
@@ -1482,7 +1523,7 @@ func resumeInterruptedProcesses(exe string, guarded bool) ([]resumedJob, error) 
 		if j.State != JobInterrupted || j.unreadable != "" {
 			continue
 		}
-		cmd, leaseID, err := resumeJobProcess(exe, j.ID, true, guarded)
+		cmd, leaseID, err := resumeJobProcessEnv(exe, j.ID, true, guarded, offered)
 		if errors.Is(err, errAttemptTaken) || errors.Is(err, errJobNotInterrupted) || errors.Is(err, errJobRunning) {
 			continue
 		}
@@ -1510,6 +1551,13 @@ var errJobNotInterrupted = errors.New("job is no longer interrupted")
 // guarded, and the record keeps that for every later attempt. Nothing
 // here, and nothing a requester can say, takes the mark off.
 func resumeJobProcess(exe, id string, onlyInterrupted, guarded bool) (*exec.Cmd, int64, error) {
+	return resumeJobProcessEnv(exe, id, onlyInterrupted, guarded, nil)
+}
+
+// resumeJobProcessEnv is resumeJobProcess for a resume somebody asked
+// for: offered is that caller's environment, from which the job takes the
+// withheld variables whose values are no longer kept (jobLaunchEnv).
+func resumeJobProcessEnv(exe, id string, onlyInterrupted, guarded bool, offered []string) (*exec.Cmd, int64, error) {
 	dir, err := jobDir(id)
 	if err != nil {
 		return nil, 0, err
@@ -1540,6 +1588,7 @@ func resumeJobProcess(exe, id string, onlyInterrupted, guarded bool) (*exec.Cmd,
 	}
 	job := st.Job
 	job.Guarded = job.Guarded || guarded
+	job.offeredEnv = offered
 	return launchJobProcess(exe, dir, &job, launches+1)
 }
 
@@ -1561,7 +1610,11 @@ func RemoveJob(id string) error {
 	if running {
 		return fmt.Errorf("job %s is running", id)
 	}
-	return os.RemoveAll(dir)
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	removeJobSecrets(id)
+	return nil
 }
 
 func writeJSONFile(path string, v any) error {

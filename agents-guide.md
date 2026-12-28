@@ -553,6 +553,7 @@ cv --pools [--json]              # machine-wide pools, live holders, and queued 
 cv --cancel $id                  # stop the job and its recipes
 cv --resume [$id...]             # restart interrupted jobs (or given ids)
 cv --clean-jobs                  # delete records of jobs that are not running
+cv --redact-jobs                 # take secret values out of records written before cv withheld them
 cv --watch-jobs                  # every job's state as JSON lines, again at each change (read-only; cv-jobfacts reads it)
 cv --daemon                      # optional thin restart-safe daemon on cvd.sock
 cv --daemon -mcp 127.0.0.1:18748 # ...also serving the read-only MCP interface
@@ -887,6 +888,26 @@ they run again. A job's log shows each recipe's output as it runs: with
 parallel recipes, each line is prefixed with its target (`[test] ok …`),
 so `--follow` and `--log` show a node that is still running. (At a
 terminal, parallel output is shown whole when each recipe ends.)
+
+A job's record (`job.json` in the state directory) is kept, and what is
+kept gets backed up, so it holds the job's environment without its
+secrets. A variable is a secret by its name (`TOKEN`, `SECRET`,
+`PASSWORD`, `CREDENTIAL`, `APIKEY` anywhere in it; `KEY`, `PASS`, `AUTH`,
+`OAUTH`, `COOKIE`, `CSRF`, `PRIVATE` as a whole word) or by its value (a
+URL with a password, a token with a well-known prefix, a private key, an
+`Authorization` header, a `password=…` inside a longer value such as
+`MAKEFLAGS`). The record names the withheld variables in `env_withheld`.
+The job runs with them all the same: their values are kept in the user's
+cache directory (`~/Library/Caches/cv/job-secrets`, or
+`$XDG_CACHE_HOME/cv/job-secrets`), which backups leave out, until the job
+ends, so an interrupted job is resumed with them. A job that has ended
+has lost them: `cv --resume $id` gives it the values in the resuming
+shell's environment, and its log names any it runs without. With
+`CV_STATE_HOME` set the values are kept under it, in `job-secrets/`,
+beside `jobs/`. `cv --redact-jobs` takes the secrets out of records that
+an older cv wrote, and changes nothing else in them. None of this covers
+what a recipe prints: a secret on an echoed recipe line, or printed by a
+tool, is in the job's log.
 
 ### Job page
 

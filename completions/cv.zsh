@@ -37,6 +37,7 @@ _cv() {
         '--cancel[stop a detached job]:job id:'
         '--resume[restart interrupted jobs]'
         '--clean-jobs[delete records of jobs that are not running]'
+        '--redact-jobs[take secret environment values out of old job records]'
         '--watch-jobs[print every detached job’s state as JSON lines, again at each change]'
         '--daemon[run the thin restart-safe cv daemon on cvd.sock]'
         '--resume-on-start[with --daemon, automatically resume interrupted jobs on startup]'

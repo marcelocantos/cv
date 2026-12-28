@@ -78,6 +78,7 @@ func realMain() int {
 		cancelID      = flag.String("cancel", "", "stop detached job `ID` and its recipes")
 		resume        = flag.Bool("resume", false, "restart interrupted jobs, or the job ids given as arguments")
 		cleanJobs     = flag.Bool("clean-jobs", false, "delete the records of jobs that are not running")
+		redactJobs    = flag.Bool("redact-jobs", false, "take secret environment values out of the job records written before cv withheld them; nothing else in a record changes")
 		watchJobs     = flag.Bool("watch-jobs", false, "print where every detached job stands as a line of JSON, again whenever that changes, until stopped; it only reads (cv-jobfacts publishes it)")
 		daemon        = flag.Bool("daemon", false, "run the thin cv daemon on cvd.sock (restart-safe over ledger.db)")
 		resumeOnStart = flag.Bool("resume-on-start", true, "with -daemon, automatically resume interrupted jobs on startup")
@@ -224,6 +225,17 @@ func realMain() int {
 		// Stopped by a signal, or by whoever reads it going away: a write
 		// to a closed pipe ends the process.
 		if err := cv.WatchJobs(context.Background(), os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if *redactJobs {
+		n, err := cv.RedactJobRecords()
+		fmt.Fprintf(os.Stderr, "cv: took %d secret values out of %d job records (%d of them can still be resumed and keep their values outside the record); %d records held none; %d running jobs left alone\n",
+			n.Values, n.Records, n.Kept, n.Clean, n.Running)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "cv: %s\n", err)
 			return 1
 		}

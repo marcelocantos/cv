@@ -238,7 +238,7 @@ func TestANeverStartedJobIsLaunchedByExactlyOneOfItsRescuers(t *testing.T) {
 		go func() { // cv -resume, or the daemon starting up
 			defer wg.Done()
 			<-gate
-			resumed, err := resumeInterruptedProcesses(cv, false)
+			resumed, err := resumeInterruptedProcesses(cv, false, nil)
 			for _, r := range resumed {
 				record(r.cmd, nil)
 			}

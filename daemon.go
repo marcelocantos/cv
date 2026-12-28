@@ -115,6 +115,10 @@ type daemonResumeReq struct {
 	Guarded bool `json:"guarded,omitempty"`
 	// Guard is the client's guardProtocol, as on a start.
 	Guard int `json:"guard,omitempty"`
+	// Env is the secret-looking part of the caller's environment
+	// (SecretEnv). A job started again after it ended has lost its
+	// withheld values, and takes from here the ones it names.
+	Env []string `json:"env,omitempty"`
 }
 
 type daemonResumeResp struct {
@@ -327,7 +331,7 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 
 func (d *daemonState) resumeInterrupted() {
 	// cvd's own resume: each job as its record says.
-	resumed, _ := resumeInterruptedProcesses(d.exe, false)
+	resumed, _ := resumeInterruptedProcesses(d.exe, false, nil)
 	for _, r := range resumed {
 		go d.reapWorker(r.id, r.leaseID, r.cmd)
 	}
@@ -408,7 +412,7 @@ func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
 	}
 	resumed := make([]string, 0, len(req.IDs))
 	if len(req.IDs) == 0 {
-		started, err := resumeInterruptedProcesses(d.exe, req.Guarded)
+		started, err := resumeInterruptedProcesses(d.exe, req.Guarded, req.Env)
 		for _, r := range started {
 			go d.reapWorker(r.id, r.leaseID, r.cmd)
 			resumed = append(resumed, r.id)
@@ -421,7 +425,7 @@ func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, id := range req.IDs {
-		cmd, leaseID, err := resumeJobProcess(d.exe, id, false, req.Guarded)
+		cmd, leaseID, err := resumeJobProcessEnv(d.exe, id, false, req.Guarded, req.Env)
 		if err != nil {
 			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
 			return
@@ -647,7 +651,7 @@ func TryDaemonResumeJobs(ids []string, guarded bool) (resumed []string, ok bool,
 			return nil, true, errors.New("this resume was asked for from inside the guard, so the jobs must run guarded, which needs an updated cvd (svc restart cvd). Nothing was started")
 		}
 	}
-	body, err := json.Marshal(daemonResumeReq{IDs: ids, Guarded: guarded, Guard: guardProtocol})
+	body, err := json.Marshal(daemonResumeReq{IDs: ids, Guarded: guarded, Guard: guardProtocol, Env: SecretEnv(os.Environ())})
 	if err != nil {
 		return nil, false, err
 	}
