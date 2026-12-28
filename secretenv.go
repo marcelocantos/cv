@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // A job's record (job.json) is kept for as long as the job is listed, and
@@ -99,7 +100,30 @@ func secretEnvEntry(kv string) bool {
 	case "0", "1", "true", "false", "yes", "no", "on", "off":
 		return false // a switch named after what it switches
 	}
+	if option, ok := strings.CutPrefix(name, "--"); ok {
+		switch strings.ToLower(option) {
+		case "key":
+			if len(value) <= 2 && strings.Trim(value, "0123456789") == "" {
+				return false // a short numeric selector
+			}
+		case "max-tokens":
+			if strings.Trim(value, "0123456789") == "" {
+				return false // a numeric token budget
+			}
+		case "auth":
+			if strings.EqualFold(value, "none") {
+				return false
+			}
+		case "pass-through":
+			if strings.EqualFold(value, "all") {
+				return false
+			}
+		}
+	}
 	upper := strings.ToUpper(name)
+	if upper == "SORT_KEY" {
+		return secretValue.MatchString(value)
+	}
 	if strings.HasSuffix(upper, "_PWD") || upper == "FASTLANE_SESSION" || upper == "UNITY_SERIAL" {
 		return true
 	}
@@ -240,7 +264,7 @@ func jobHasEnded(st *JobStatus) bool {
 // sweepJobSecrets forgets the values of jobs that have ended or whose
 // records are gone: a job killed outright, or removed by hand, never said
 // so itself. jobs is every job that could be read.
-func sweepJobSecrets(jobs []*JobStatus) {
+func sweepJobSecrets(ledger *Ledger, jobs []*JobStatus) {
 	home, err := jobSecretsHome()
 	if err != nil {
 		return
@@ -264,7 +288,17 @@ func sweepJobSecrets(jobs []*JobStatus) {
 		}
 		if st := byID[id]; st != nil {
 			if jobHasEnded(st) {
-				removeJobSecrets(id)
+				// A resumer may have supplied fresh secrets since the list
+				// was read. Check again under the lock used for preparation.
+				dir := filepath.Join(jobsHome, id)
+				lock, err := lockRecord(dir)
+				if err == nil {
+					current, err := readJobStatusWithLedger(ledger, dir)
+					if err == nil && jobHasEnded(current) {
+						removeJobSecrets(id)
+					}
+					lock.Close()
+				}
 			}
 			continue
 		}
@@ -461,7 +495,7 @@ func (n *RedactedJobs) redact(ledger *Ledger, id string) error {
 
 const redacted = "<withheld>"
 
-var assignment = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_.-]*=`)
+var assignment = regexp.MustCompile(`(?:--)?[A-Za-z_][A-Za-z0-9_.-]*=`)
 
 // Treat the entire suffix as sensitive. An argv element can include
 // whitespace, quotes and additional equals signs inside its value.
@@ -550,6 +584,15 @@ func rewritePrivate(path string, write func(io.Writer) error) error {
 // Bound memory by the longest literal, even for a log with no newlines.
 // Look ahead across buffer and line boundaries and prefer longer matches.
 func scrubLog(path string, values []string) error {
+	// Short literals can match ordinary words and numbers throughout the
+	// log. The record still withholds them by name.
+	const minLogLiteralRunes = 8
+	values = slices.DeleteFunc(values, func(v string) bool {
+		return utf8.RuneCountInString(strings.TrimSpace(v)) < minLogLiteralRunes
+	})
+	if len(values) == 0 {
+		return nil
+	}
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -561,9 +604,7 @@ func scrubLog(path string, values []string) error {
 	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
 	var starts [256][]string
 	for _, v := range values {
-		if len(v) > 0 {
-			starts[v[0]] = append(starts[v[0]], v)
-		}
+		starts[v[0]] = append(starts[v[0]], v)
 	}
 	r := bufio.NewReaderSize(f, max(32768, len(values[0])))
 	return rewritePrivate(path, func(dst io.Writer) error {

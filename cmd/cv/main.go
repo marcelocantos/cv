@@ -756,13 +756,13 @@ func manageJobs(status, pools, jsonOut bool, logID, followID, waitID, cancelID s
 		// runs the job under the guard, whatever its record says.
 		guarded := cv.SubmitterGuarded()
 		resumed, viaDaemon, err := cv.TryDaemonResumeJobs(args, guarded)
+		for _, id := range resumed {
+			fmt.Println(id)
+		}
 		if err != nil {
 			return 1, err
 		}
 		if viaDaemon {
-			for _, id := range resumed {
-				fmt.Println(id)
-			}
 			if len(resumed) == 0 {
 				fmt.Fprintln(os.Stderr, "cv: no interrupted jobs")
 			}

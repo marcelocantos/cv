@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -251,6 +252,81 @@ func TestDaemonAutoResumesInterruptedJobsOnStart(t *testing.T) {
 	waitFor(t, "daemon to auto-resume and finish interrupted job", func() bool {
 		return m.exists("done")
 	})
+}
+
+func TestResumeRefusalPreservesStandingAndDoesNotBlockOtherJobs(t *testing.T) {
+	for _, mode := range []string{"direct", "daemon"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			m := newMachine(t)
+			sock := ""
+			if mode == "daemon" {
+				_, sock = m.startDaemon()
+			}
+			run := func(args ...string) *exec.Cmd { return m.cvWithSock(m.root, sock, args...) }
+			finish := func(args ...string) string {
+				out, err := run(append([]string{"-d", "--", "/usr/bin/true"}, args...)...).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := strings.TrimSpace(string(out))
+				if out, err := run("-wait", id).CombinedOutput(); err != nil {
+					t.Fatalf("wait for job %s: %v\n%s", id, err, out)
+				}
+				return id
+			}
+			ended := finish("--api-key=canary-ended")
+			blocked := finish("--api-key=canary-blocked")
+			ready := finish()
+			for _, id := range []string{blocked, ready} {
+				// An ended lease with no result is the on-disk state after a crash.
+				if err := os.Remove(filepath.Join(m.root, "state", "jobs", id, "result")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if out, err := run("-resume", ended).CombinedOutput(); err == nil || !strings.Contains(string(out), "secret arguments no longer available") {
+				t.Fatalf("explicit resume of job %s: %v\n%s", ended, err, out)
+			}
+			out, err := run("-status", "-json", ended).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var jobs []cv.JobStatus
+			if err := json.Unmarshal(out, &jobs); err != nil {
+				t.Fatal(err)
+			}
+			if len(jobs) != 1 {
+				t.Errorf("status returned %d jobs, want one", len(jobs))
+			} else if jobs[0].State != cv.JobDone {
+				t.Errorf("job %s is %s, want done", ended, jobs[0].State)
+			}
+
+			resume := run("-resume")
+			var stderr bytes.Buffer
+			resume.Stderr = &stderr
+			out, err = resume.Output()
+			if err == nil || !strings.Contains(stderr.String(), "job "+blocked+": secret arguments no longer available") {
+				t.Errorf("bulk resume did not identify blocked job %s: %v\n%s", blocked, err, &stderr)
+			}
+			if got := strings.TrimSpace(string(out)); got != ready {
+				t.Errorf("bulk resume printed %q, want job %s", got, ready)
+			} else if out, err := run("-wait", ready).CombinedOutput(); err != nil {
+				t.Errorf("resumed job %s did not finish: %v\n%s", ready, err, out)
+			}
+			db, err := sql.Open("sqlite3", filepath.Join(m.root, "state", "ledger.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, id := range []string{ended, blocked} {
+				var launches int
+				err := db.QueryRow(`SELECT COUNT(*) FROM lease WHERE pool = ?`, "job:"+id).Scan(&launches)
+				if err != nil || launches != 1 {
+					t.Errorf("refused job %s has %d launches, want 1 (query error: %v)", id, launches, err)
+				}
+			}
+		})
+	}
 }
 
 func TestDaemonRefusesSecondInstance(t *testing.T) {

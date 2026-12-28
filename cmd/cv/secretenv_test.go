@@ -258,8 +258,9 @@ func TestRedactJobFieldsAndLog(t *testing.T) {
 	if err := json.Unmarshal(data, &job); err != nil {
 		t.Fatal(err)
 	}
-	job.Env = append(job.Env, "API_TOKEN="+canaryToken)
-	job.Args = []string{"--spring.datasource.password=canary-arg with spaces", "--plain=value"}
+	job.Env = append(job.Env, "API_TOKEN="+canaryToken, "API_KEY=id", "SORT_KEY=name")
+	plainArgs := []string{"--plain=value", "--key=2", "--max-tokens=4096", "--auth=none", "--pass-through=all", "--auth=off"}
+	job.Args = append(slices.Clone(plainArgs), "--spring.datasource.password=canary-arg with spaces", "--password=2", "--key=123456789012")
 	job.About = "run API_TOKEN=canary-about"
 	job.Label = "DB_PWD=canary-label"
 	job.Meta = map[string]string{"password": "canary-meta", "debug": "visible"}
@@ -271,7 +272,8 @@ func TestRedactJobFieldsAndLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := filepath.Join(root, "log")
-	if err := os.WriteFile(log, []byte("before "+canaryToken+" canary-arg with spaces after\n"), 0600); err != nil {
+	const ordinaryLog = "step 2 of 12: id and name; limit 4096; call with none\n"
+	if err := os.WriteFile(log, []byte(ordinaryLog+"before "+canaryToken+" canary-arg with spaces 123456789012 after\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -285,12 +287,20 @@ func TestRedactJobFieldsAndLog(t *testing.T) {
 		if bytes.Contains(got, []byte("canary-")) || bytes.Contains(got, []byte("with spaces")) || !bytes.Contains(got, []byte("--plain=value")) || !bytes.Contains(got, []byte("visible")) {
 			t.Error("record contains a secret or lost plain text")
 		}
+		var clean cv.Job
+		if err := json.Unmarshal(got, &clean); err != nil {
+			t.Fatal(err)
+		}
+		wantArgs := append(slices.Clone(plainArgs), "--spring.datasource.password=<withheld>", "--password=<withheld>", "--key=<withheld>")
+		if !slices.Equal(clean.Args, wantArgs) || !slices.Contains(clean.Env, "SORT_KEY=name") || slices.Contains(clean.Env, "API_KEY=id") {
+			t.Errorf("redacted arguments or environment settings incorrectly: arguments %q, env_withheld %q", clean.Args, clean.Withheld)
+		}
 		got, err = os.ReadFile(log)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(got, []byte("canary-")) || !bytes.HasPrefix(got, []byte("before ")) || !bytes.HasSuffix(got, []byte(" after\n")) {
-			t.Error("log contains a secret or lost plain text")
+		if want := ordinaryLog + "before <withheld> <withheld> <withheld> after\n"; string(got) != want {
+			t.Errorf("log = %q, want %q", got, want)
 		}
 	}
 }

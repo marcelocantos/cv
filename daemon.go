@@ -136,7 +136,8 @@ type daemonHealthResp struct {
 }
 
 type daemonErrorResp struct {
-	Error string `json:"error"`
+	Error   string   `json:"error"`
+	Resumed []string `json:"resumed,omitempty"`
 }
 
 type daemonState struct {
@@ -331,9 +332,12 @@ func RunDaemon(ctx context.Context, opts *DaemonOptions) error {
 
 func (d *daemonState) resumeInterrupted() {
 	// cvd's own resume: each job as its record says.
-	resumed, _ := resumeInterruptedProcesses(d.exe, false, nil)
+	resumed, err := resumeInterruptedProcesses(d.exe, false, nil)
 	for _, r := range resumed {
 		go d.reapWorker(r.id, r.leaseID, r.cmd)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cv: resuming interrupted jobs: %v\n", err)
 	}
 }
 
@@ -418,7 +422,7 @@ func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
 			resumed = append(resumed, r.id)
 		}
 		if err != nil {
-			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
+			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error(), Resumed: resumed})
 			return
 		}
 		writeDaemonJSON(w, http.StatusOK, daemonResumeResp{Resumed: resumed})
@@ -427,7 +431,7 @@ func (d *daemonState) handleResume(w http.ResponseWriter, r *http.Request) {
 	for _, id := range req.IDs {
 		cmd, leaseID, err := resumeJobProcessEnv(d.exe, id, false, req.Guarded, req.Env)
 		if err != nil {
-			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error()})
+			writeDaemonJSON(w, http.StatusInternalServerError, daemonErrorResp{Error: err.Error(), Resumed: resumed})
 			return
 		}
 		go d.reapWorker(id, leaseID, cmd)
@@ -670,7 +674,7 @@ func TryDaemonResumeJobs(ids []string, guarded bool) (resumed []string, ok bool,
 		if er.Error == "" {
 			er.Error = fmt.Sprintf("daemon returned HTTP %d", resp.StatusCode)
 		}
-		return nil, true, errors.New(er.Error)
+		return er.Resumed, true, errors.New(er.Error)
 	}
 	var r daemonResumeResp
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {

@@ -455,6 +455,15 @@ func startJobProcess(args *StartJobArgs) (*Job, *exec.Cmd, int64, error) {
 		// spent, and the next reservation is above it.
 	}
 
+	// Hold the same lock as a waiter or resumer from before the record
+	// is visible, so only one launcher prepares its secrets at a time.
+	lock, err := lockRecord(dir)
+	if err != nil {
+		os.RemoveAll(dir)
+		return nil, nil, 0, err
+	}
+	defer lock.Close()
+
 	job := &Job{
 		ID:      strconv.FormatUint(next, 10),
 		UID:     uid,
@@ -623,6 +632,12 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 			return nil, 0, err
 		}
 	}
+	// A refused launch must leave the previous attempt and its verdict
+	// intact. Prepare the environment before adding a launch to the ledger.
+	launchEnv, missingEnv, err := jobLaunchEnv(job, job.offeredEnv)
+	if err != nil {
+		return nil, 0, err
+	}
 	ledger, err := OpenLedger("")
 	if err != nil {
 		return nil, 0, err
@@ -653,14 +668,6 @@ func launchJobProcess(exe, dir string, job *Job, attempt int) (*exec.Cmd, int64,
 		}
 	}()
 
-	// Before the record is written: a record from before cv withheld
-	// secrets has them moved out of it here.
-	launchEnv, missingEnv, err := jobLaunchEnv(job, job.offeredEnv)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// Do not discard the last verdict if a secret argument has expired.
 	os.Remove(filepath.Join(dir, "result"))
 	os.Remove(filepath.Join(dir, "cancelled"))
 	job.Attempts = attempt
@@ -1344,7 +1351,7 @@ func listJobs(sweep bool) ([]*JobStatus, error) {
 		jobs = append(jobs, st)
 	}
 	if sweep {
-		sweepJobSecrets(jobs)
+		sweepJobSecrets(ledger, jobs)
 	}
 	return jobs, nil
 }
@@ -1521,21 +1528,18 @@ func ResumeJob(exe, id string, guarded bool) error {
 }
 
 // ResumeInterrupted starts every interrupted job again and returns their
-// ids. A job another process resumes first is skipped, not started twice.
-// guarded is as for ResumeJob.
+// ids alongside any errors from jobs that could not be resumed. A job
+// another process resumes first is skipped. guarded is as for ResumeJob.
 func ResumeInterrupted(exe string, guarded bool) ([]string, error) {
-	cmds, err := resumeInterruptedProcesses(exe, guarded, os.Environ())
-	if err != nil {
-		return nil, err
-	}
+	cmds, resumeErr := resumeInterruptedProcesses(exe, guarded, os.Environ())
 	var ids []string
 	for _, c := range cmds {
 		if err := c.cmd.Process.Release(); err != nil {
-			return ids, err
+			resumeErr = errors.Join(resumeErr, fmt.Errorf("job %s: releasing process: %w", c.id, err))
 		}
 		ids = append(ids, c.id)
 	}
-	return ids, nil
+	return ids, resumeErr
 }
 
 type resumedJob struct {
@@ -1551,6 +1555,7 @@ func resumeInterruptedProcesses(exe string, guarded bool, offered []string) ([]r
 		return nil, err
 	}
 	var resumed []resumedJob
+	var failures []error
 	for _, j := range jobs {
 		if j.State != JobInterrupted || j.unreadable != "" {
 			continue
@@ -1560,11 +1565,13 @@ func resumeInterruptedProcesses(exe string, guarded bool, offered []string) ([]r
 			continue
 		}
 		if err != nil {
-			return resumed, err
+			failures = append(failures, fmt.Errorf("job %s: %w", j.ID, err))
 		}
-		resumed = append(resumed, resumedJob{j.ID, cmd, leaseID})
+		if cmd != nil {
+			resumed = append(resumed, resumedJob{j.ID, cmd, leaseID})
+		}
 	}
-	return resumed, nil
+	return resumed, errors.Join(failures...)
 }
 
 // errJobRunning: a resume found the job still running.
